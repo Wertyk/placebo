@@ -1,0 +1,105 @@
+"""Build and publish a historical cohort locally."""
+
+import asyncio
+import time
+from collections import Counter
+from typing import Annotated
+
+import typer
+
+from placebo import bootstrap
+from placebo.application.ports_onchain import OnchainReadError
+from placebo.application.use_cases.build_cohort import DEFAULT_MAX_CALLS, CohortCoverage, CohortWindow
+from placebo.domain.errors import PlaceboError
+from placebo.interfaces.cli.migrations import _utc_bound
+
+
+def build_cohort(
+    start: Annotated[str, typer.Option("--from", help="Inclusive migration time (ISO 8601 UTC).")],
+    end: Annotated[str, typer.Option("--to", help="Exclusive migration time (ISO 8601 UTC).")],
+    cutoff: Annotated[
+        str | None,
+        typer.Option(help="Common five-minute cutoff (default --to + 48h15m, rounded up, max 150 days after --from)."),
+    ] = None,
+    max_calls: Annotated[int, typer.Option(min=1, help="Maximum CoinGecko HTTP attempts, including retries.")] = (
+        DEFAULT_MAX_CALLS
+    ),
+    authority: Annotated[
+        list[str] | None,
+        typer.Option("--authority", metavar="PUBKEY", help="Additional historical authority, repeatable."),
+    ] = None,
+) -> None:
+    """Build a PumpSwap graduate cohort using finalized Solana migrations."""
+    window = CohortWindow(
+        _utc_bound(start, "--from"), _utc_bound(end, "--to"), _utc_bound(cutoff, "--cutoff") if cutoff else None
+    )
+    started = time.monotonic()
+    try:
+        result = asyncio.run(
+            bootstrap.run_cohort_build(window, max_calls=max_calls, additional_authorities=tuple(authority or ()))
+        )
+        _print_coverage(window, result.report, max_calls)
+        if result.cohort is None:
+            typer.echo(
+                "Cohort publication requires complete chain, candle and listing coverage and a source origin.", err=True
+            )
+            raise typer.Exit(1)
+        path = bootstrap.save_built_cohort(result.cohort)
+    except (OnchainReadError, OSError, PlaceboError, ValueError) as exc:
+        typer.echo(f"Cohort build failed: {exc}", err=True)
+        raise typer.Exit(1) from None
+    finally:
+        typer.echo(f"Elapsed={time.monotonic() - started:.2f}s")
+    cohort = result.cohort
+    known = len(cohort.pool_ids) - len(result.report.snapshot_missing_pool_ids)
+    alive = int(cohort.alive_now.sum())
+    typer.echo(f"Snapshot census: alive={alive}, dead={known - alive}, unknown={len(cohort.pool_ids) - known}")
+    typer.echo(f"Wrote {path}")
+
+
+def _print_coverage(window: CohortWindow, report: CohortCoverage, max_calls: int) -> None:
+    scan = report.scan
+    mayhem = sum(pool.mode == "mayhem" for pool in scan.pools)
+    typer.echo(
+        f"Migration window [{window.start.isoformat()}, {window.end.isoformat()}); cutoff={window.t_end.isoformat()}"
+    )
+    typer.echo(
+        f"Census: migrations={len(scan.pools)} (standard={len(scan.pools) - mayhem}, mayhem={mayhem}), "
+        f"with candles={len(report.candle_pool_ids)}, no trade={len(report.no_trade_pool_ids)}, "
+        f"candle gaps={len(report.candle_gaps)}, unknown snapshots={len(report.snapshot_missing_pool_ids)}"
+    )
+    typer.echo(
+        f"Chain coverage: reached start={scan.reached_start_boundary}, "
+        f"uncovered tail={scan.uncovered_tail_start}, null transactions={scan.null_transactions}, "
+        f"missing block times={scan.missing_block_times}, conflicting block times={scan.conflicting_block_times}, "
+        f"decode failures={scan.decode_failures}, "
+        f"listing discrepancies={len(report.chain_gaps)}"
+    )
+    if scan.uncovered_authorities:
+        typer.echo(f"Signature index incomplete for: {', '.join(scan.uncovered_authorities)}")
+    for gap in report.chain_gaps:
+        typer.echo(f"Chain gap {gap.reason}: {gap.pool_id}")
+    for reason, count in sorted(Counter(gap.reason for gap in report.candle_gaps).items()):
+        ids = ", ".join(gap.pool_id for gap in report.candle_gaps if gap.reason == reason)
+        typer.echo(f"Candle gap {reason} ({count}): {ids}")
+    listing = report.listing
+    typer.echo(
+        f"Listing cross-check: canonical={listing.canonical_count}, CoinGecko only={len(listing.coingecko_only)}, "
+        f"chain only={len(listing.chain_only)}, unverified={len(listing.unverified)}, "
+        f"rejected noncanonical={listing.rejected_noncanonical_count}, "
+        f"resolved outside window={len(listing.resolved_outside_window)}, listing gaps={len(listing.gaps)}"
+    )
+    for label, details in (
+        ("CoinGecko only", listing.coingecko_only),
+        ("Chain only", listing.chain_only),
+        ("Unverified", listing.unverified),
+        ("Resolved outside window", listing.resolved_outside_window),
+        ("Listing gaps", listing.gaps),
+        ("Unknown snapshots", report.snapshot_missing_pool_ids),
+    ):
+        if details:
+            typer.echo(f"{label}: {', '.join(details)}")
+    typer.echo(
+        f"CoinGecko HTTP attempts={report.api_calls}/{max_calls}, Solana RPC attempts={report.rpc_calls}, "
+        f"earliest CoinGecko origin={report.acquired_at_unix}"
+    )

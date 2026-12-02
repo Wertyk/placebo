@@ -1,0 +1,103 @@
+{
+  "data": {
+    "id": "solana_21111111111111111111111111111111111111112vTm",
+    "type": "3tYW",
+    "attributes": {
+      "base_token_price_usd": "474.761",
+      "base_token_price_native_currency": "686.13",
+      "quote_token_price_usd": "846.575",
+      "quote_token_price_native_currency": "922.534",
+      "base_token_price_quote_token": "233.297",
+      "quote_token_price_base_token": "35.694",
+      "address": "21111111111111111111111111111111111111112vTm",
+      "name": "JtGi15ixuM",
+      "pool_name": "t3SYfFZnzp",
+      "pool_fee_percentage": null,
+      "pool_created_at": "2002-02-26T04:08:35+00:00",
+      "fdv_usd": "90.344",
+      "market_cap_usd": null,
+      "price_change_percentage": {
+        "m5": "55.98",
+        "m15": "17.5",
+        "m30": "51.08",
+        "h1": "96.27",
+        "h6": "9.82",
+        "h24": "24.88"
+      },
+      "transactions": {
+        "m5": {
+          "buys": 194091,
+          "sells": 704083,
+          "buyers": 871341,
+          "sellers": 65835,
+          "unique_traders": 948503
+        },
+        "m15": {
+          "buys": 807428,
+          "sells": 89297,
+          "buyers": 423654,
+          "sellers": 452442,
+          "unique_traders": 41080
+        },
+        "m30": {
+          "buys": 782107,
+          "sells": 275942,
+          "buyers": 431271,
+          "sellers": 359992,
+          "unique_traders": 107002
+        },
+        "h1": {
+          "buys": 859990,
+          "sells": 176782,
+          "buyers": 251100,
+          "sellers": 707997,
+          "unique_traders": 999425
+        },
+        "h6": {
+          "buys": 656990,
+          "sells": 375263,
+          "buyers": 737721,
+          "sellers": 105173,
+          "unique_traders": 880618
+        },
+        "h24": {
+          "buys": 646895,
+          "sells": 202992,
+          "buyers": 469408,
+          "sellers": 258225,
+          "unique_traders": 552558
+        }
+      },
+      "volume_usd": {
+        "m5": "337.899",
+        "m15": "586.128",
+        "m30": "230.093",
+        "h1": "190.806",
+        "h6": "974.141",
+        "h24": "53.543"
+      },
+      "reserve_in_usd": "888.047",
+      "locked_liquidity_percentage": "80.43"
+    },
+    "relationships": {
+      "base_token": {
+        "data": {
+          "id": "solana_2111111111111111111111111111111111111111RLXp",
+          "type": "vf9JB"
+        }
+      },
+      "quote_token": {
+        "data": {
+          "id": "solana_511111111111111111111111111111111111111yZm3",
+          "type": "YJidb"
+        }
+      },
+      "dex": {
+        "data": {
+          "id": "fixture-1cdc506e2840f2bc-id",
+          "type": "K4E"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "dsl": "placebo/v1",
+  "name": "grad-vol-spike",
+  "universe": {"kind": "pumpswap_graduates", "max_age_bars": 288},
+  "entry": {"all": [
+    {"f": "age", "op": "gte", "v": 3},
+    {"f": "vol_ratio", "n": 1, "m": 12, "op": "gte", "v": 50000},
+    {"f": "ret", "n": 1, "op": "gte", "v": 0}
+  ]},
+  "exit": {"tp_bp": 10000, "sl_bp": 4000, "max_hold_bars": 288},
+  "size": {"notional_lamports": 1000000000},
+  "exec": {
+    "latency_bars": 1,
+    "pool_fee_bp": 125,
+    "priority_fee_lamports": 1000000,
+    "max_entry_slippage_bp": 1500,
+    "impact": {"model": "cpmm_pool_open_k"}
+  }
+}

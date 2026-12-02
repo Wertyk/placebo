@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Placebo · Phantom signing demo</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172033; background: #f5f6fa; }
+    body { margin: 0; }
+    main { max-width: 46rem; margin: auto; padding: 2rem 1rem; }
+    h1 { margin-top: 0; }
+    .warning { padding: 1rem; border: 2px solid #ae5600; border-radius: .5rem; background: #fff3da; }
+    .warning strong { display: block; font-size: 1.3rem; }
+    section { margin-top: 1.5rem; }
+    select, button { font: inherit; margin: .25rem; padding: .4rem; }
+    label[for="confirm"] { display: block; margin: 1rem 0 .5rem; }
+    code, dd, #signature { overflow-wrap: anywhere; }
+  </style>
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Placebo wallet signing</h1>
+    <div class="warning">
+      <strong>DEMO · Solana mainnet</strong>
+      Signing submits a real, permanent transaction and charges your wallet a network fee.
+      The transfer amount is 0 SOL. The payload contains synthetic hashes.
+    </div>
+    <section aria-label="Wallet">
+      <label for="wallet">Wallet</label>
+      <select id="wallet" disabled><option value="">Looking for wallets…</option></select>
+      <button id="connect" type="button" disabled>Connect</button>
+      <p>Account <code id="account">Disconnected</code></p>
+      <p id="wallet-status" role="status">Looking for compatible Wallet Standard wallets…</p>
+    </section>
+    <section aria-label="Registration">
+      <a href="./demo-payload.json" download>Download the canonical DEMO payload</a>
+      <label for="confirm">
+        <input id="confirm" type="checkbox" autocomplete="off" disabled>
+        I confirm that I want to submit the DEMO on mainnet and pay the network fee.
+      </label>
+      <button id="sign" type="button" disabled>Sign and send on mainnet</button>
+      <div id="prepared" hidden>
+        <dl>
+          <dt>Memo</dt><dd><code id="memo"></code></dd>
+          <dt>Registry</dt><dd><code id="registry"></code></dd>
+          <dt>Last valid block height</dt><dd id="height"></dd>
+        </dl>
+      </div>
+      <p id="status" role="status">Connect a wallet to begin.</p>
+      <p id="receipt" hidden>
+        Signature <code id="signature"></code><br>
+        <a id="solscan" target="_blank" rel="noopener noreferrer">View on Solscan</a>
+      </p>
+    </section>
+  </main>
+</body>
+</html>

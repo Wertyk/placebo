@@ -1,0 +1,28 @@
+{
+  "data": [
+    {
+      "id": "fixture-6b9397fe0bafe6b4-id",
+      "type": "58PLc",
+      "attributes": {
+        "block_number": 3128071,
+        "block_timestamp": "2002-02-06T04:54:30+00:00",
+        "tx_hash": "211111111111111111111111111111111111111111111111111111111111111111111111111111111111etHm",
+        "tx_from_address": "2111111111111111111111111111111111111111RLXp",
+        "kind": "buy",
+        "from_token_address": "21111111111111111111111111111111111111118FKS",
+        "to_token_address": "5111111111111111111111111111111111111116N71",
+        "from_token_amount": "256.191",
+        "to_token_amount": "585.437",
+        "price_from_in_usd": "769.095",
+        "price_to_in_usd": "445.12",
+        "price_from_in_currency_token": "827.289",
+        "price_to_in_currency_token": "251.954",
+        "volume_in_usd": "1.028",
+        "is_anomalous": false
+      }
+    }
+  ],
+  "meta": {
+    "next_cursor": "3NNJ9GC6h41evuNM4m5cMo25WeZHQ5vuJjG84TnAamSw1KkmxhnvQDLQ6uV4DmzuyJ9wP9CLfUWtCYus6gLCEEv2nTcqBnfNmnCaqT4iUmJe6tBpbQfoeb1Ss6dFF8PzsqV6FDZ1UegP85PUD5diCV4mJD1fjFo9Y15t7rdyo9yTeM89u8juN2AJNVANmofHWeU85Bkqt4oXrK7r9Ep3tdXFfDmrkLjiS1uQQms23QdJtuk7EY32fdqbawsgdvjeg5WSV8rP9v2UxPttRJq3PEb2UqQS3jVUGfBQXQij5wGygyKXS9ocQum1TzMj4H65rHyh78iLpZoCWSppJBLYECAwPg6u2WT"
+  }
+}

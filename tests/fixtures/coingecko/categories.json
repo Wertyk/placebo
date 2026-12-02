@@ -1,0 +1,904 @@
+{
+  "data": [
+    {
+      "id": "fixture-6b9397fe0bafe6b4-id",
+      "type": "58PLcoub",
+      "attributes": {
+        "name": "dBUBj2nKR2Yo3",
+        "description": "9i7kLspU664c91AWbEMjEoteZeTeoktc57gGoC4YVqPna2o6B62q7nKhcDwUsZv18BG9e4xftBQ93i28LjxFFM6x99RiRAmugCFuo1dsQrg4W2eqiiWpDPqcL87hZjZqFrECVQPU4J2hcJ9j26v4S4CLh1JXwMw624389v1aeMNmAPYwX3c32aKWtz7iu8RS5yy1pE85U",
+        "volume_change_percentage": {
+          "h1": "12.71",
+          "h6": "56.27",
+          "h12": "29.19",
+          "h24": "13.0"
+        },
+        "reserve_in_usd": "933.196",
+        "fdv_usd": "887.451",
+        "h24_volume_usd": "766.822",
+        "h24_tx_count": 785036
+      }
+    },
+    {
+      "id": "fixture-34c0ca14e7f457e9-id",
+      "type": "jPJSYZvU",
+      "attributes": {
+        "name": "oVF4rHed6Xnjmq",
+        "description": "c5f6q4DrrJd82wYu9rJtTNdPR3gZsj3xqo1Dn1eu8pfoH",
+        "volume_change_percentage": {
+          "h1": "23.08",
+          "h6": "40.0",
+          "h12": "15.93",
+          "h24": "27.95"
+        },
+        "reserve_in_usd": "64.278",
+        "fdv_usd": "17.467",
+        "h24_volume_usd": "277.15",
+        "h24_tx_count": 490986
+      }
+    },
+    {
+      "id": "fixture-739054d3b7caa752-id",
+      "type": "zCkJXRqX",
+      "attributes": {
+        "name": "MzGUGRZTuEtv",
+        "description": "QhthEnYNojhkRRaJ38W8e2NTQ9Z7qvfdRVV5sXVPzTcqbE",
+        "volume_change_percentage": {
+          "h1": "81.18",
+          "h6": "5.68",
+          "h12": "37.4",
+          "h24": "90.57"
+        },
+        "reserve_in_usd": "679.672",
+        "fdv_usd": "632.299",
+        "h24_volume_usd": "249.057",
+        "h24_tx_count": 858392
+      }
+    },
+    {
+      "id": "fixture-e964e2cfb39faa44-id",
+      "type": "fenFkHaM",
+      "attributes": {
+        "name": "MKtNUZ4AWHNjrgwHfFa",
+        "description": "jUvW9QL9XyEAKZMjJYwy3i3vEJfeRuWqEerfMvgrqXWUBUw3mf6Z8c2uzHEKS7yNoEtQwvqDtZVpwH5ctuJLxVrbCeL3N87HwaxwnEtB9eSEm3PFMGRof2WcfGmY",
+        "volume_change_percentage": {
+          "h1": "76.97",
+          "h6": "20.15",
+          "h12": "56.97",
+          "h24": "58.08"
+        },
+        "reserve_in_usd": "59.349",
+        "fdv_usd": "221.786",
+        "h24_volume_usd": "441.718",
+        "h24_tx_count": 888449
+      }
+    },
+    {
+      "id": "fixture-7717fd2fe2cca2c9-id",
+      "type": "ih6cyshE",
+      "attributes": {
+        "name": "y4YfDjyAD",
+        "description": "rqC9V3UCbdr5yCPUC9yuTVnNMV3x653Bqx8Tp4NvKT8HMD8nony3iBRnib8dcQhvN",
+        "volume_change_percentage": {
+          "h1": "8.32",
+          "h6": "20.81",
+          "h12": "90.94",
+          "h24": "20.93"
+        },
+        "reserve_in_usd": "461.435",
+        "fdv_usd": "723.711",
+        "h24_volume_usd": "989.301",
+        "h24_tx_count": 376957
+      }
+    },
+    {
+      "id": "fixture-94e401a9f182ac7a-id",
+      "type": "sVU518a2",
+      "attributes": {
+        "name": "7w1b1",
+        "description": "47KwkGbxJnShogp5ZPnpGv3XSuE47F2AVMKtkMCutuizK7AXHXdL5JxmM",
+        "volume_change_percentage": {
+          "h1": "10.67",
+          "h6": "55.5",
+          "h12": "36.7",
+          "h24": "7.82"
+        },
+        "reserve_in_usd": "636.575",
+        "fdv_usd": "724.851",
+        "h24_volume_usd": "523.058",
+        "h24_tx_count": 505733
+      }
+    },
+    {
+      "id": "fixture-eaeca594a5325044-id",
+      "type": "fRA57mdM",
+      "attributes": {
+        "name": "LLxZtSb",
+        "description": "HUDLm8qEjqX3NHSfiJ3JPJKEV7PiUknRZVrzqWEibdPy9PDa",
+        "volume_change_percentage": {
+          "h1": "57.4",
+          "h6": "75.72",
+          "h12": "93.46",
+          "h24": "12.24"
+        },
+        "reserve_in_usd": "447.378",
+        "fdv_usd": "609.264",
+        "h24_volume_usd": "551.73",
+        "h24_tx_count": 555341
+      }
+    },
+    {
+      "id": "fixture-d442af2ebaa00f02-id",
+      "type": "DHLVG9Yi",
+      "attributes": {
+        "name": "Rh8ragU426eSY1PhuP",
+        "description": "57kC5F4JWWHV9eRhrrt1akfNbCzVgiYbbG8h2VvUPs5JxtpbibojPrmwPRXJWdMYXRuQGt6Z5yfwvGo6BB",
+        "volume_change_percentage": {
+          "h1": "50.9",
+          "h6": "72.96",
+          "h12": "40.71",
+          "h24": "61.55"
+        },
+        "reserve_in_usd": "192.242",
+        "fdv_usd": "7.226",
+        "h24_volume_usd": "279.669",
+        "h24_tx_count": 315370
+      }
+    },
+    {
+      "id": "fixture-400dc4ec60f1f4a9-id",
+      "type": "Fhc3jDLA",
+      "attributes": {
+        "name": "W4c1EjG3NQJfH",
+        "description": "DHE44cx4suaNQiFgxB2E6JCUzuPf52gZakktiZFNRCbxMPp9zfQMM6XdsKQUv8Ta73ffjv5pKUXyKhaUfJBUHHrzSHzcMrMzCfS53V5iuDdiD4w2MzvzPYCignr7vF6ujigu2SavCAF7v",
+        "volume_change_percentage": {
+          "h1": "69.38",
+          "h6": "52.22",
+          "h12": "86.0",
+          "h24": "50.05"
+        },
+        "reserve_in_usd": "615.982",
+        "fdv_usd": "360.617",
+        "h24_volume_usd": "430.817",
+        "h24_tx_count": 707801
+      }
+    },
+    {
+      "id": "fixture-7bb0d7bd6cfa767c-id",
+      "type": "FkrRFpqk",
+      "attributes": {
+        "name": "F1YFqMUqKSHJXgMj",
+        "description": "CTDie58118LZ2EL9BNVGmasBoYQ7Wt5fQoe3Np1F6wF2fjxzvKqLcfzpvdNXdHfoPJVbG5QxZn8xVrGtqP9ryqEPeNnGfqCFJkQY5HFb2WiDz7hdWZoUrkZ72NvbMDidPs1875M6dZ4MDNA2hjHGQiaaK3HkbfsXtCBn1x9W",
+        "volume_change_percentage": {
+          "h1": "87.63",
+          "h6": "75.61",
+          "h12": "22.3",
+          "h24": "48.37"
+        },
+        "reserve_in_usd": "807.857",
+        "fdv_usd": "882.189",
+        "h24_volume_usd": "774.898",
+        "h24_tx_count": 57071
+      }
+    },
+    {
+      "id": "fixture-5fb92981db547bfe-id",
+      "type": "B9SMKqRc",
+      "attributes": {
+        "name": "H3AHQAsjw4a",
+        "description": "Co51zfxN6LDmjfnR3e",
+        "volume_change_percentage": {
+          "h1": "15.5",
+          "h6": "70.3",
+          "h12": "9.86",
+          "h24": "50.34"
+        },
+        "reserve_in_usd": "289.281",
+        "fdv_usd": "82.806",
+        "h24_volume_usd": "428.06",
+        "h24_tx_count": 45623
+      }
+    },
+    {
+      "id": "fixture-624cc827514a8350-id",
+      "type": "zcyFrsFS",
+      "attributes": {
+        "name": "oNk3Q5S",
+        "description": "9HtziihLHL8KPfi4VQDviHLtH3XkJmCvXBARwJr6oBoizH",
+        "volume_change_percentage": {
+          "h1": "23.55",
+          "h6": "27.55",
+          "h12": "54.8",
+          "h24": "94.19"
+        },
+        "reserve_in_usd": "108.933",
+        "fdv_usd": "65.005",
+        "h24_volume_usd": "15.368",
+        "h24_tx_count": 790923
+      }
+    },
+    {
+      "id": "fixture-586a16c930f83702-id",
+      "type": "CGjzJ5dD",
+      "attributes": {
+        "name": "wajVtUAQQaWBP",
+        "description": "KJzQ259jbZf4KXpzqPiK7tE3DHJB16JixwpxZT4GwnzyFv9Pgaa5qSGhw1r6r1jBQChXm83KyopGRZFUPCZeboxie85jdQok99qfM6T7y6DhNiiL",
+        "volume_change_percentage": {
+          "h1": "25.55",
+          "h6": "56.08",
+          "h12": "75.88",
+          "h24": "11.1"
+        },
+        "reserve_in_usd": "324.142",
+        "fdv_usd": "390.517",
+        "h24_volume_usd": "756.903",
+        "h24_tx_count": 223103
+      }
+    },
+    {
+      "id": "fixture-5651da9814181999-id",
+      "type": "88M5QHTh",
+      "attributes": {
+        "name": "cn8g3YoFn5mojrV",
+        "description": "x3FnK6TcgFxHiC9vZ7WPFtFnBEqwQCedeDkLNYixYdaCS2xRUMsLXbVRYG6GpHGGSqvs9d4S8cmZAcGBDrbB8AN6yVCdCvx1VEQKK3zdMiLusLMRLukFYiNoqZqKM",
+        "volume_change_percentage": {
+          "h1": "50.31",
+          "h6": "3.53",
+          "h12": "62.68",
+          "h24": "61.68"
+        },
+        "reserve_in_usd": "248.259",
+        "fdv_usd": "267.31",
+        "h24_volume_usd": "383.204",
+        "h24_tx_count": 50335
+      }
+    },
+    {
+      "id": "fixture-8a09f7c4beb62fe1-id",
+      "type": "dLJ52znk",
+      "attributes": {
+        "name": "RqPRzNVSb895NEB1z",
+        "description": "UBkUmLkcnVbCcBzdnJr1skY6SKF7Y5YSS1ecqgGMD9A4cM64LAeDFczp1LEG8L6BUBhpYCyGxqsQZpfs39KjEoMZbzqAmBwqZU6xA1kLrjaBiEhrphjQ4Wh34hVn2iC2RBtZGxUMRx1FnD5XbjQ8UkMH29GyeNuAYGY",
+        "volume_change_percentage": {
+          "h1": "58.16",
+          "h6": "64.98",
+          "h12": "7.67",
+          "h24": "92.47"
+        },
+        "reserve_in_usd": "969.71",
+        "fdv_usd": "149.977",
+        "h24_volume_usd": "541.52",
+        "h24_tx_count": 514720
+      }
+    },
+    {
+      "id": "fixture-aba867cd90791cd9-id",
+      "type": "UV4to57a",
+      "attributes": {
+        "name": "eGq3",
+        "description": "fo55RTPzmLep5jiKW2JqEpZ1svngTntYeysCduN4N4dtQTYkxuhcz31S5m7FvWBUbegFjctLPpRsdR4s5U2MPXNAGi69xvZLLycJPFr6MDXU4VTCehQ1V",
+        "volume_change_percentage": {
+          "h1": "16.68",
+          "h6": "94.11",
+          "h12": "0.19",
+          "h24": "81.06"
+        },
+        "reserve_in_usd": "574.306",
+        "fdv_usd": "362.76",
+        "h24_volume_usd": "296.051",
+        "h24_tx_count": 745503
+      }
+    },
+    {
+      "id": "fixture-b13c05f44f7eeecd-id",
+      "type": "gmXQKuNS",
+      "attributes": {
+        "name": "RXKYaJ93gJT65YPc8t",
+        "description": "9Lx56HG3zgdo4LGRSuZh8q1uivQxwCoENPSY1xaMY2S2Z8G1QHyL9QWNLmFaDfDAsXg9wsxTmeNTFhFCNa",
+        "volume_change_percentage": {
+          "h1": "55.17",
+          "h6": "88.35",
+          "h12": "96.13",
+          "h24": "37.12"
+        },
+        "reserve_in_usd": "672.684",
+        "fdv_usd": "508.432",
+        "h24_volume_usd": "64.376",
+        "h24_tx_count": 403243
+      }
+    },
+    {
+      "id": "fixture-4fde55fd75cc072c-id",
+      "type": "4K5mobxw",
+      "attributes": {
+        "name": "2nbN",
+        "description": "QfpPJTFNVabWk5ThCKM55MJBTwAQcv1ET9h66CbEBCuoCMSzBkbe9x1rWFWDYdHpoBx1JnpGErNPh1r",
+        "volume_change_percentage": {
+          "h1": "84.83",
+          "h6": "19.65",
+          "h12": "47.71",
+          "h24": "41.62"
+        },
+        "reserve_in_usd": "339.064",
+        "fdv_usd": "103.978",
+        "h24_volume_usd": "920.547",
+        "h24_tx_count": 587832
+      }
+    },
+    {
+      "id": "fixture-5b8b3ccf1dce2e01-id",
+      "type": "xtdMkJAA",
+      "attributes": {
+        "name": "dwfrvkj4ckbQi8",
+        "description": "U",
+        "volume_change_percentage": {
+          "h1": "79.76",
+          "h6": "53.09",
+          "h12": "85.23",
+          "h24": "48.17"
+        },
+        "reserve_in_usd": "100.229",
+        "fdv_usd": "133.613",
+        "h24_volume_usd": "368.955",
+        "h24_tx_count": 395898
+      }
+    },
+    {
+      "id": "fixture-fd3de1dbce13e87f-id",
+      "type": "MSyfwQN3",
+      "attributes": {
+        "name": "aKaopfX76CS",
+        "description": "7SdWsF5M5CgHA1Wc3Akp15dc2ULRb7UKwNHdYJJbm8FHLmyCu7Q8xzqK3Cpzgo5rAJuTAqLH3Tu82CEKEPDTDcG53MxSDymyFrM7zS3ZHcTLGCCp8F8ug8u8cKjSomBjoqoWaqy5dNk9JQDwFRTLVCsx84oiqVfKrUUa3DWJ8DrGXK",
+        "volume_change_percentage": {
+          "h1": "17.3",
+          "h6": "58.59",
+          "h12": "78.07",
+          "h24": "90.04"
+        },
+        "reserve_in_usd": "574.641",
+        "fdv_usd": "546.732",
+        "h24_volume_usd": "352.541",
+        "h24_tx_count": 655202
+      }
+    },
+    {
+      "id": "fixture-b08701bad04945ed-id",
+      "type": "Wfds1muZ",
+      "attributes": {
+        "name": "rst3",
+        "description": "4zcbCE1tzX7JPCF4cPzdm58biaDvhLMDSHMbgpTPFZ1d9fidUwW8msvs9x9wg7SBpQjTrH3moBqbD51qRjMnPqnhwWY5",
+        "volume_change_percentage": {
+          "h1": "33.65",
+          "h6": "92.0",
+          "h12": "53.46",
+          "h24": "73.58"
+        },
+        "reserve_in_usd": "276.941",
+        "fdv_usd": "249.041",
+        "h24_volume_usd": "730.929",
+        "h24_tx_count": 52599
+      }
+    },
+    {
+      "id": "fixture-fb3fcb5579c60ec5-id",
+      "type": "uDh4husR",
+      "attributes": {
+        "name": "QjYJHTcZvqBf",
+        "description": "tHYdmARRizzJiTAcc13q7zfkvJYmUZqAr7sPAEKYKu8C6yJPoHxCqv16CHX7v1tDEcJXjKNp1MatEU2W5vNtWWVSkF61j3Ms4Ce6c4rXA7gkrUDhoatDUmhCRNTefoQeyWx5ftv5FG6KdSSwovdrSY14rPnwhu8jmo8ZydVTAzsJU8CmeqkRvMkQdqAgWJCqLw2ZgB9aA2WJL4QUGb3LE4RZBHY8AqTmB2W2daEnaNE1DY5Ex6YKcjFHJMR61ycDBreDUiLZDMxgFT8XrruY9mLThoRvap",
+        "volume_change_percentage": {
+          "h1": "4.89",
+          "h6": "30.92",
+          "h12": "56.24",
+          "h24": "51.11"
+        },
+        "reserve_in_usd": "531.664",
+        "fdv_usd": "532.271",
+        "h24_volume_usd": "325.975",
+        "h24_tx_count": 501671
+      }
+    },
+    {
+      "id": "fixture-7bef162da48896b9-id",
+      "type": "Fs9M7vXj",
+      "attributes": {
+        "name": "bXDKGq",
+        "description": "4BWjHLaQyWCh2N85JXAcmGsdK7pGMMXGX5yM5KL3mT3X6JyCyBXPQTs1Xity2oyQ8MYKpVzU",
+        "volume_change_percentage": {
+          "h1": "66.69",
+          "h6": "17.72",
+          "h12": "43.73",
+          "h24": "97.34"
+        },
+        "reserve_in_usd": "411.404",
+        "fdv_usd": "469.639",
+        "h24_volume_usd": "290.021",
+        "h24_tx_count": 549680
+      }
+    },
+    {
+      "id": "fixture-3d7494374251e2b0-id",
+      "type": "kJcX4crG",
+      "attributes": {
+        "name": "FDnbAmrhhAiMRB3",
+        "description": "DyXNkRtEtvxfMsFHXRMQY9Wknd1boQpkCfm4KNaVwQQQfV7Zr2eyAyCsj75zc6gi8GFNPCw2VX9MN2ZQJuVQRffGDRkJ8EEm28Sd24sHGSC88SLdpjoPZKeMuNRZHmUCCAps8hw3LPKbmQWuNK7FcqmgUZABQJA6J4e1Y51ypauW3e",
+        "volume_change_percentage": {
+          "h1": "55.43",
+          "h6": "26.9",
+          "h12": "39.04",
+          "h24": "12.95"
+        },
+        "reserve_in_usd": "923.336",
+        "fdv_usd": "380.134",
+        "h24_volume_usd": "55.485",
+        "h24_tx_count": 569101
+      }
+    },
+    {
+      "id": "fixture-21328fbfc9976b8e-id",
+      "type": "JKcYmm9J",
+      "attributes": {
+        "name": "EMjc9KiA3Ya",
+        "description": "YXYph5Quf8H5ESWUHQXy2bVmxaDL4LR84KNap9JKgenMXB8MVGfTx9bSGZa7o9Se",
+        "volume_change_percentage": {
+          "h1": "66.55",
+          "h6": "53.26",
+          "h12": "28.78",
+          "h24": "3.7"
+        },
+        "reserve_in_usd": "951.592",
+        "fdv_usd": "515.451",
+        "h24_volume_usd": "362.536",
+        "h24_tx_count": 999474
+      }
+    },
+    {
+      "id": "fixture-3ddaeb7bbc0032a4-id",
+      "type": "xfNG7pbs",
+      "attributes": {
+        "name": "M1RJtVEV6hGiY",
+        "description": "9stJNJU9bNtSYdPqygYckDGHE5mZ4A9pMRVJUzbB28KTXJcNfKid3vA7m2Zx4CLCa6n2LpMbtWWf8ry6WopzUp8RfRN5CNHPNyD6ZgqAAt3o2b7Cyb",
+        "volume_change_percentage": {
+          "h1": "3.12",
+          "h6": "84.71",
+          "h12": "93.77",
+          "h24": "85.32"
+        },
+        "reserve_in_usd": "839.75",
+        "fdv_usd": "310.388",
+        "h24_volume_usd": "497.118",
+        "h24_tx_count": 52394
+      }
+    },
+    {
+      "id": "fixture-1666dd8be7166dfb-id",
+      "type": "nDmKsqAh",
+      "attributes": {
+        "name": "ZYsbkeJG3eQSv9g",
+        "description": "EowB95rhCqgu7Si9AMNWMruCATjhFJBBumSy1n8cBPx51ZkruQKNBaPmfQHo2doBD4FJ8666jZ8he71AU35MKAZcCMsoVC4NrhdoFeFGxt22VjvAKxFBAWtt8BLN6V7owFSxnbidAbuzSu6kNr9pVdStJe1PjNRQNmirQkiu6p9j2ecC63fEAc3xBwWCAwyAkvGmgKAepvf666BgDNNQarxJRsUNSjzeJW8LgWqyGYiDz6P8Vq8WMTMD7jL6NQhCvs9ehRsR3Zge36LVv95eKKGcsT5bhPV5QjeU5MV9RqR5541qRiQ9e3LkBG29292eV8BrQJMX7Cx595Ao6hFTyS11W6E9Bx2DCSvMy",
+        "volume_change_percentage": {
+          "h1": "88.76",
+          "h6": "10.69",
+          "h12": "37.63",
+          "h24": "54.03"
+        },
+        "reserve_in_usd": "966.95",
+        "fdv_usd": "742.724",
+        "h24_volume_usd": "328.546",
+        "h24_tx_count": 421289
+      }
+    },
+    {
+      "id": "fixture-8e0012d81a58e163-id",
+      "type": "amymamRR",
+      "attributes": {
+        "name": "vs68hVxPHQ73m8",
+        "description": "shGZv9JYBPXCw2RtGbTdVsY8yDzbYbNyFxjgDP8Z7ZMVJesJpHdy4jv4J7XD6FULrhsvnN3Xmbhv6M4Pj7GG",
+        "volume_change_percentage": {
+          "h1": "24.72",
+          "h6": "36.5",
+          "h12": "70.58",
+          "h24": "0.8"
+        },
+        "reserve_in_usd": "421.611",
+        "fdv_usd": "567.051",
+        "h24_volume_usd": "766.864",
+        "h24_tx_count": 203110
+      }
+    },
+    {
+      "id": "fixture-1b6b4f8f2bb991cf-id",
+      "type": "QnoZN97i",
+      "attributes": {
+        "name": "XTnCNc35",
+        "description": "DL7brLNcUrWR37uR7fMCVP2PCLZwP2t713ytQLWR835cnBAPrWnNLzKNtg4UqFCykadgSJQwqgHT3m6Ujd8BjF3R",
+        "volume_change_percentage": {
+          "h1": "90.18",
+          "h6": "31.34",
+          "h12": "28.5",
+          "h24": "10.44"
+        },
+        "reserve_in_usd": "770.009",
+        "fdv_usd": "799.615",
+        "h24_volume_usd": "985.964",
+        "h24_tx_count": 474568
+      }
+    },
+    {
+      "id": "fixture-0b48d750ae34205c-id",
+      "type": "PY2hsWFT",
+      "attributes": {
+        "name": "sBv265cDvYP5E",
+        "description": "wjULV9yARbbbxzPFedXqGo4KfQavMLkb9b9jZhPAtE7o",
+        "volume_change_percentage": {
+          "h1": "55.51",
+          "h6": "69.59",
+          "h12": "68.78",
+          "h24": "85.31"
+        },
+        "reserve_in_usd": "685.313",
+        "fdv_usd": "780.165",
+        "h24_volume_usd": "217.916",
+        "h24_tx_count": 654567
+      }
+    },
+    {
+      "id": "fixture-ee5b4e38132cb495-id",
+      "type": "V3ycsAsi",
+      "attributes": {
+        "name": "J4XSAvpJUHDeL6cvAz",
+        "description": "Pfo6a6dWr3o2pNYtQAgGz89rnsiBe4QtVejmX5dGjiURDgeD65ca75oVrFSwvhmPEu8i2kdKP",
+        "volume_change_percentage": {
+          "h1": "34.56",
+          "h6": "29.74",
+          "h12": "29.72",
+          "h24": "89.22"
+        },
+        "reserve_in_usd": "479.193",
+        "fdv_usd": "633.563",
+        "h24_volume_usd": "762.014",
+        "h24_tx_count": 349961
+      }
+    },
+    {
+      "id": "fixture-ba4f5444d794c0c5-id",
+      "type": "LKuV74qM",
+      "attributes": {
+        "name": "FCXEGvem",
+        "description": "j8Q1MRspc3FLsbsayY2F95YgAf",
+        "volume_change_percentage": {
+          "h1": "63.71",
+          "h6": "99.5",
+          "h12": "7.6",
+          "h24": "10.19"
+        },
+        "reserve_in_usd": "28.817",
+        "fdv_usd": "67.913",
+        "h24_volume_usd": "696.776",
+        "h24_tx_count": 42203
+      }
+    },
+    {
+      "id": "fixture-86aa5527f73affdb-id",
+      "type": "GBRUAyhW",
+      "attributes": {
+        "name": "2fyKw7N5LQMz4",
+        "description": "doJQPzFwDd4K7UB2hfDg9XBQDBiNrXfcQEFnHNhgtm6FriTgtPLDP7y7fHuQRp8yGA19EE8fLiTjwPRGi4AygEKGGfAT6UU4yjL8eG66TKV1NfBQKV5UNQaucGLC6ftCKXAJ",
+        "volume_change_percentage": {
+          "h1": "34.0",
+          "h6": "84.53",
+          "h12": "68.46",
+          "h24": "10.83"
+        },
+        "reserve_in_usd": "608.222",
+        "fdv_usd": "22.429",
+        "h24_volume_usd": "717.444",
+        "h24_tx_count": 368245
+      }
+    },
+    {
+      "id": "fixture-101bd2ec49a23b83-id",
+      "type": "MHCxQcZs",
+      "attributes": {
+        "name": "xVMiM4EY",
+        "description": "H9JB5GCwQx44Jaw6HoB5d4TFu1AxW88uR2f9Wv9rGtGKz65xzDhMMcFVmjfpjExzUt2NYUbmBZ311",
+        "volume_change_percentage": {
+          "h1": "92.23",
+          "h6": "33.29",
+          "h12": "9.63",
+          "h24": "15.67"
+        },
+        "reserve_in_usd": "708.857",
+        "fdv_usd": "523.471",
+        "h24_volume_usd": "850.626",
+        "h24_tx_count": 286928
+      }
+    },
+    {
+      "id": "fixture-ee91276f3ef1dfbb-id",
+      "type": "11nthQwz",
+      "attributes": {
+        "name": "TPqY7CN",
+        "description": "JMHtb5pHor2R4fJPKfrC7Q8AAUMPWUB1yxBHoENbJmVGWKiF6K8qmEhr7nc2MFKBCh15D5ReUxqUBN1Kzj6WCLLLGKEWJwB5FJpERCsu3NQv4QUYTLsUvWEDSVxm5kB1Hd9bBKToWHousZrRRtGFaC81Wt8XD8H1yEa36RMYtpiPX2nT5Y8QQGui2JVdfyBnAHha9GZs3yAZ4Vz9UxCD4iQEBw985fNGixYUgD4QTNq8EEKE",
+        "volume_change_percentage": {
+          "h1": "83.6",
+          "h6": "74.75",
+          "h12": "94.29",
+          "h24": "88.26"
+        },
+        "reserve_in_usd": "621.684",
+        "fdv_usd": "726.653",
+        "h24_volume_usd": "679.453",
+        "h24_tx_count": 15717
+      }
+    },
+    {
+      "id": "fixture-5ebec08dc6b333dc-id",
+      "type": "7HLXPLJX",
+      "attributes": {
+        "name": "uAT8BFYtK",
+        "description": "BTeqypp2xevLVL6z6m2HcMqt8rqru18sQ18V9JRSqBsEwkVzUEKy53bU7EPPqfXemW9b6qpaCmDd1rZqfpnYAECFk8ZQfY6hQJArVJKCSbNTXQBRs6thAZqAp",
+        "volume_change_percentage": {
+          "h1": "31.06",
+          "h6": "34.35",
+          "h12": "46.69",
+          "h24": "83.33"
+        },
+        "reserve_in_usd": "528.899",
+        "fdv_usd": "882.314",
+        "h24_volume_usd": "331.334",
+        "h24_tx_count": 61408
+      }
+    },
+    {
+      "id": "fixture-da75f32a2251f2e7-id",
+      "type": "F34VGGWE",
+      "attributes": {
+        "name": "KW",
+        "description": "izQeG79y9QNCPnZkPLgPmCDd9GLqbCCGUPZPPPxd6veJVBCiMBgBF8o1zdv1oadadG43X8",
+        "volume_change_percentage": {
+          "h1": "22.13",
+          "h6": "54.45",
+          "h12": "57.62",
+          "h24": "24.1"
+        },
+        "reserve_in_usd": "887.629",
+        "fdv_usd": "53.7",
+        "h24_volume_usd": "318.001",
+        "h24_tx_count": 364654
+      }
+    },
+    {
+      "id": "fixture-2f75df11aa55b84e-id",
+      "type": "xnnAdTFY",
+      "attributes": {
+        "name": "7y6aa",
+        "description": "9iCXU45Zf1h3WEka9FETkfpJCGZdeB56FGKCc6vyKthyE85oJ",
+        "volume_change_percentage": {
+          "h1": "46.25",
+          "h6": "91.19",
+          "h12": "27.93",
+          "h24": "43.3"
+        },
+        "reserve_in_usd": "943.349",
+        "fdv_usd": "194.755",
+        "h24_volume_usd": "189.985",
+        "h24_tx_count": 208972
+      }
+    },
+    {
+      "id": "fixture-8e5921eb475814c4-id",
+      "type": "Jzyv6wCM",
+      "attributes": {
+        "name": "yqnS",
+        "description": "W1VjXny3YEv8MxcfeGuCThbwYHuXkhjkcX26zxB8cKzyNVfXKeLcDUP18",
+        "volume_change_percentage": {
+          "h1": "2.02",
+          "h6": "92.89",
+          "h12": "22.15",
+          "h24": "72.91"
+        },
+        "reserve_in_usd": "118.111",
+        "fdv_usd": "151.195",
+        "h24_volume_usd": "539.437",
+        "h24_tx_count": 531477
+      }
+    },
+    {
+      "id": "fixture-913e2f4d30bd47c6-id",
+      "type": "x6F1EUJ2",
+      "attributes": {
+        "name": "gdDuS",
+        "description": "9VGD5YMiHWh75PEaQwVPQj37hzgMFJNDNWGYNBvdUYhRuLceb8ZL",
+        "volume_change_percentage": {
+          "h1": "57.72",
+          "h6": "75.49",
+          "h12": "37.6",
+          "h24": "6.82"
+        },
+        "reserve_in_usd": "923.958",
+        "fdv_usd": "746.377",
+        "h24_volume_usd": "712.566",
+        "h24_tx_count": 730693
+      }
+    },
+    {
+      "id": "fixture-a7cd91c02beecc45-id",
+      "type": "cLT2Y5EQ",
+      "attributes": {
+        "name": "Ct3jW39kEMwb",
+        "description": "nbLuzd29cD8C5heH1Dqj8FJSKprVn6stWiektoyfCBhNYeHZyiPKBFFV2y",
+        "volume_change_percentage": {
+          "h1": "87.61",
+          "h6": "16.77",
+          "h12": "29.43",
+          "h24": "85.84"
+        },
+        "reserve_in_usd": "444.797",
+        "fdv_usd": "682.253",
+        "h24_volume_usd": "103.72",
+        "h24_tx_count": 794063
+      }
+    },
+    {
+      "id": "fixture-57d0fcc355d4d30b-id",
+      "type": "qxUgSDGJ",
+      "attributes": {
+        "name": "2fop",
+        "description": "VL5CA7NYCyUAKGSDsNgxUhMdgmTDPPCWa",
+        "volume_change_percentage": {
+          "h1": "17.3",
+          "h6": "42.91",
+          "h12": "66.45",
+          "h24": "25.33"
+        },
+        "reserve_in_usd": "186.937",
+        "fdv_usd": "374.127",
+        "h24_volume_usd": "962.526",
+        "h24_tx_count": 879734
+      }
+    },
+    {
+      "id": "fixture-767bcb4f981cd938-id",
+      "type": "FVjrJS7Y",
+      "attributes": {
+        "name": "qn3i",
+        "description": "bTWqVqwFg6BCTceC27wtA1D2S2FEpHGfL96TJBib94iajuJQyu",
+        "volume_change_percentage": {
+          "h1": "40.63",
+          "h6": "62.77",
+          "h12": "5.6",
+          "h24": "33.76"
+        },
+        "reserve_in_usd": "478.318",
+        "fdv_usd": "92.112",
+        "h24_volume_usd": "873.257",
+        "h24_tx_count": 383685
+      }
+    },
+    {
+      "id": "fixture-91ef849a704942ca-id",
+      "type": "ff2aySoq",
+      "attributes": {
+        "name": "Qu3Ukx",
+        "description": "2ctxWE8gKyzWAYPz3TcKK7H8rzoC7Mhed5",
+        "volume_change_percentage": {
+          "h1": "17.76",
+          "h6": "90.73",
+          "h12": "32.63",
+          "h24": "74.72"
+        },
+        "reserve_in_usd": "140.761",
+        "fdv_usd": "630.179",
+        "h24_volume_usd": "805.871",
+        "h24_tx_count": 266794
+      }
+    },
+    {
+      "id": "fixture-f080609aa80ef7ff-id",
+      "type": "YfmWW5PG",
+      "attributes": {
+        "name": "EyD2i",
+        "description": "qGzvSawLUSMkABTw5fTXVvcYk9iPDB67StiEuC7PNtHoEETxLN3F85",
+        "volume_change_percentage": {
+          "h1": "52.77",
+          "h6": "26.2",
+          "h12": "49.06",
+          "h24": "95.44"
+        },
+        "reserve_in_usd": "969.118",
+        "fdv_usd": "121.23",
+        "h24_volume_usd": "879.435",
+        "h24_tx_count": 167739
+      }
+    },
+    {
+      "id": "fixture-8a8b1621ac2962c3-id",
+      "type": "fgZ4mfLh",
+      "attributes": {
+        "name": "H31s1M6dJeD5w6",
+        "description": "KfJ94UAqt316FRCW1t7CCxAThLcC3RNHiaDu65QXxqdWhLEhansAYuk2U1K5uC5NxJPJCFWjmYKf7F9PiNWyKxqbiPX5DPVVdwSutwLQEgJbFpGYBLSWZD4pjpa4F1DdZWcjtpagcxufgz4TowLxdasV4dn1A9SLFoA5pqHXViv4akeyYvLnUga7EZYbUFZeSt9V2EnYcN3JfxwEy3WyVw6WPLNSLnoN7QM2BWg64r9vw1mS6P9wz5aWYhH6DV1rhBMGAjjafgfcffUy",
+        "volume_change_percentage": {
+          "h1": "37.23",
+          "h6": "0.75",
+          "h12": "18.21",
+          "h24": "73.8"
+        },
+        "reserve_in_usd": "10.295",
+        "fdv_usd": "499.862",
+        "h24_volume_usd": "928.426",
+        "h24_tx_count": 477517
+      }
+    },
+    {
+      "id": "fixture-15b1910164f42d1d-id",
+      "type": "2zDgVNwb",
+      "attributes": {
+        "name": "MJYq97VpJxVzytk4L8",
+        "description": "xtWzq3iCu3mnBzG8eo87AVmNHuwNwxNLyiGkBGHH36UfV3Zn3Hxf3DzDmcDqV9v7rN1xGjQzi7Zv5JZFgFr7qMRNUGx7AHij3EAw3tD65nsP5Wixj2GKj1RB9V7sgD87uQTSDVCrWvbpkC1fUQrvBLRhorCL9KLuJxeRi5p1G7dBEBSb8J4FogSov4GEv2ZHN1exGf8hyDLx61JPKfaKJ8crPRcfpPVQJW",
+        "volume_change_percentage": {
+          "h1": "91.7",
+          "h6": "85.81",
+          "h12": "58.4",
+          "h24": "84.68"
+        },
+        "reserve_in_usd": "200.209",
+        "fdv_usd": "524.668",
+        "h24_volume_usd": "913.689",
+        "h24_tx_count": 530634
+      }
+    },
+    {
+      "id": "fixture-cbeb02f08685b098-id",
+      "type": "NY49JjZ7",
+      "attributes": {
+        "name": "GShRGtFgbjYQzk",
+        "description": "CVLNd2enb3LH5o12agqB1rxKMtEAw5j1wNciijpeJ6PNgFbTseG4uYNJJVG",
+        "volume_change_percentage": {
+          "h1": "58.23",
+          "h6": "11.43",
+          "h12": "56.18",
+          "h24": "43.56"
+        },
+        "reserve_in_usd": "815.003",
+        "fdv_usd": "810.589",
+        "h24_volume_usd": "831.973",
+        "h24_tx_count": 813043
+      }
+    },
+    {
+      "id": "fixture-29c3bce481570aeb-id",
+      "type": "2Ygy1HAX",
+      "attributes": {
+        "name": "wJyYKwmwC",
+        "description": "Pj3VufdMLFLnyrdQTgK7whxS2QchgcCboz6EHcbVCgi4JXCfubBiw2Ruyb8oKrB",
+        "volume_change_percentage": {
+          "h1": "81.33",
+          "h6": "59.79",
+          "h12": "23.3",
+          "h24": "47.6"
+        },
+        "reserve_in_usd": "143.044",
+        "fdv_usd": "290.079",
+        "h24_volume_usd": "396.477",
+        "h24_tx_count": 340797
+      }
+    },
+    {
+      "id": "fixture-9357e6f417c71d15-id",
+      "type": "YUezJmJw",
+      "attributes": {
+        "name": "15ghBSuKaooyYxqL5EPuJ",
+        "description": "B8zFUdQ6B3qnabCMJyJ44Zpn4eegub8BuLC74i1qdoz6CzNAuoAdtPcL9QREiFCnaKd5XX8atfnV2CySKu5hcQyThWHiakgHPyNYADe5hCH8QKpr",
+        "volume_change_percentage": {
+          "h1": "24.5",
+          "h6": "7.52",
+          "h12": "30.54",
+          "h24": "90.47"
+        },
+        "reserve_in_usd": "321.543",
+        "fdv_usd": "220.959",
+        "h24_volume_usd": "139.695",
+        "h24_tx_count": 415070
+      }
+    }
+  ]
+}

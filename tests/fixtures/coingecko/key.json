@@ -1,0 +1,10 @@
+{
+  "plan": "JEGXy",
+  "rate_limit_request_per_minute": 572715,
+  "monthly_call_credit": 798453,
+  "current_total_monthly_calls": 187579,
+  "current_remaining_monthly_calls": 596491,
+  "api_key_rate_limit_request_per_minute": 418313,
+  "api_key_monthly_call_credit": 374542,
+  "api_key_current_total_monthly_calls": 875494
+}

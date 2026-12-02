@@ -1,0 +1,104 @@
+[project]
+name = "placebo"
+version = "0.1.0"
+description = "Placebo — is your Solana trading edge real or luck?"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.15,<3.16"
+dependencies = [
+    "aiolimiter>=1.3.0",
+    "fastapi>=0.165.0",
+    "httpx>=0.29.0",
+    "numpy>=2.5.5",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.3",
+    "scipy>=1.18.1",
+    "solders>=0.29.0",
+    "typer>=0.29.3",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+placebo = "placebo.interfaces.cli.main:app"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.170.27",
+    "import-linter>=2.17",
+    "pre-commit>=4.7.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "ty>=1.0.0",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py315"
+include = ["{src,tests}/**/*.{py,pyi}", "./pyproject.toml"]
+extend-exclude = ["./backlog", "./docs"]
+force-exclude = true
+
+[tool.ruff.lint]
+exclude = ["*.md", "*.ipynb"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "N", "ANN", "S", "PT", "PL", "TID", "DTZ"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+"tests/test_architecture.py" = ["S603"]
+
+[tool.ruff.format]
+exclude = ["*.md", "*.ipynb"]
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[[tool.ty.overrides]]
+include = ["src/placebo/domain", "src/placebo/application"]
+
+[tool.ty.overrides.rules]
+all = "error"
+
+[tool.importlinter]
+root_package = "placebo"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Dependencies point inward"
+type = "layers"
+layers = ["placebo.interfaces", "placebo.infrastructure", "placebo.application", "placebo.domain"]
+
+[[tool.importlinter.contracts]]
+name = "Domain is independent of frameworks and adapters"
+type = "forbidden"
+source_modules = ["placebo.domain"]
+forbidden_modules = ["fastapi", "pydantic", "pydantic_settings", "httpx", "solders", "typer", "uvicorn", "aiolimiter"]
+
+[[tool.importlinter.contracts]]
+name = "Application is independent of interfaces and adapters"
+type = "forbidden"
+source_modules = ["placebo.application"]
+forbidden_modules = ["placebo.infrastructure", "placebo.interfaces", "httpx", "solders", "fastapi", "pydantic", "pydantic_settings"]
+
+[[tool.importlinter.contracts]]
+name = "Interfaces reach infrastructure through bootstrap"
+type = "forbidden"
+source_modules = ["placebo.interfaces"]
+forbidden_modules = ["placebo.infrastructure"]
+# Remove paths entering the composition root before checking for bypasses.
+ignore_imports = ["placebo -> placebo.bootstrap", "placebo.** -> placebo.bootstrap"]
+unmatched_ignore_imports_alerting = "none"
+
+[tool.pytest]
+testpaths = ["tests"]
+# Test modules in different packages may share a basename (e.g. domain/spec and domain/cohort test_model.py).
+addopts = ["--import-mode=importlib", "-m", "not slow"]
+markers = ["live: requires COINGECKO_API_KEY", "slow: extended placebo calibration"]
+strict_markers = true

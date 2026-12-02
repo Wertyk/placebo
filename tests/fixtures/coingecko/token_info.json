@@ -1,0 +1,54 @@
+{
+  "data": {
+    "id": "solana_21111111111111111111111111111111111111112vTm",
+    "type": "3tYW1",
+    "attributes": {
+      "address": "21111111111111111111111111111111111111112vTm",
+      "name": "JtGi15ix",
+      "symbol": "3G3d",
+      "decimals": 16,
+      "image_url": "XfiFdzEPA48njkow6AvpoQEiwowjP7vzxaY1zmdEAFqJxX1ms9uZkMCk4zzdo",
+      "image": {
+        "thumb": "eYYEBSFGzgmSkBwzTPPJ2oJgt86CtJpfZgZQa2iWLRDD1xtAHAZkmULkZ5GTE",
+        "small": "ELi4LTFsPSFd6ynhZWUpkdYEcYa6HxSydfUYPi2ua5ZSehvFvpYMLPJE3ZaSC",
+        "large": "4mi5YezBteD2XiVFdwtT9EEFT2rnRH2vMyhXNbMTFzN7nLp1mnJxCSmh1UfQi"
+      },
+      "banner_image_url": null,
+      "coingecko_coin_id": null,
+      "websites": [],
+      "discord_url": null,
+      "farcaster_url": null,
+      "zora_url": null,
+      "telegram_handle": null,
+      "twitter_handle": "hw3u3yQjHE4",
+      "description": null,
+      "gt_score": 35.88,
+      "gt_score_details": {
+        "pool": 74.83,
+        "transaction": 49.85,
+        "creation": 76.23,
+        "info": 43.1,
+        "holders": 25.65
+      },
+      "gt_verified": true,
+      "categories": [],
+      "gt_category_ids": [],
+      "holders": {
+        "count": 47624,
+        "distribution_percentage": {
+          "top_10": "50",
+          "11_20": "19",
+          "21_40": "25",
+          "rest": "6"
+        },
+        "last_updated": "2002-08-14T17:15:58+00:00"
+      },
+      "mint_authority": "2n",
+      "freeze_authority": "8a",
+      "is_honeypot": "QuE9CKx",
+      "is_nsfw": false,
+      "developer_address": "2111111111111111111111111111111111111111RLXp",
+      "developer_holding_percentage": "60.84"
+    }
+  }
+}

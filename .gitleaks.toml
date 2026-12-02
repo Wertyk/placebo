@@ -1,0 +1,26 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Verified public address-table account key in two finalized Solana fixtures"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['(?:^|/)tests/fixtures/solana/pump_migration_(?:mayhem|no_op)\.json$']
+regexTarget = "secret"
+regexes = ['^Hyif6eWb8x88RVrvjPfabsgRYnwkVnyByEXTVTXbUcyP$']
+
+[[allowlists]]
+description = "Verified public address-table account key in the cutoff transaction fixture"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['(?:^|/)tests/fixtures/solana/pump_migration_cutoff\.json$']
+regexTarget = "secret"
+regexes = ['^7XGNMW6upU9QHyaxbvV7LMiEBdejdYsnxGdQ1zgy3tTm$']
+
+[[allowlists]]
+description = "Verified public transaction account key in the December 1 fixture"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['(?:^|/)tests/fixtures/solana/pump_migration_dec1\.json$']
+regexTarget = "secret"
+regexes = ['^HgNZ3jyMQ97kC7TVzqK5amQ6AVsvz8zsvdyrMBX4hayd$']
