@@ -37,6 +37,7 @@ class Ledger:
         self.untimed = False
         self.index_block_time: int | None = None
         self.slot_time_missing = False
+        self.slot_time_unavailable = False
         self.slot_times: dict[int, int] = {}
         self.newer_body: dict[str, Any] | None = None
         self.interrupt = False
@@ -59,6 +60,8 @@ class Ledger:
         call = json.loads(request.content)
         method, params = call["method"], call["params"]
         self.requests.append((method, params))
+        if method == "getBlockTime" and self.slot_time_unavailable and params[0] == self.body["slot"]:
+            return httpx.Response(503, json={"error": "unavailable"})
         match method:
             case "getGenesisHash":
                 result = self.genesis
@@ -66,13 +69,7 @@ class Ledger:
                 assert params == [{"commitment": "finalized"}]
                 result = self.tip
             case "getBlockTime":
-                slot = params[0]
-                if slot == self.tip:
-                    result = self.tip_time
-                elif slot == self.body["slot"]:
-                    result = None if self.slot_time_missing else self.slot_times.get(slot, self.body["blockTime"])
-                else:
-                    result = int(self.start.timestamp()) - {4: 1}.get(slot, 2)
+                result = self.slot_time(params[0])
             case "getAccountInfo":
                 assert params == [str(GLOBAL), {"commitment": "finalized", "encoding": "base64"}]
                 data = bytes.fromhex("a7e8e8b1c86c727f") + bytes(105) + bytes(Pubkey.from_string(self.authority))
@@ -90,6 +87,13 @@ class Ledger:
             case _:
                 raise AssertionError(method)
         return httpx.Response(200, json={"result": result})
+
+    def slot_time(self, slot: int) -> int | None:
+        if slot == self.tip:
+            return self.tip_time
+        if slot == self.body["slot"]:
+            return None if self.slot_time_missing else self.slot_times.get(slot, self.body["blockTime"])
+        return int(self.start.timestamp()) - {4: 1}.get(slot, 2)
 
     def page(self, config: dict[str, str | int]) -> list[dict[str, object]]:
         before = config.get("before")
@@ -567,6 +571,29 @@ def test_dec1_outside_slot_time_with_null_index_needs_body_confirmation(
     assert result.reached_start_boundary
 
     ledger.slot_times[slot] = ledger.body["blockTime"] = block_time
+    retried = ledger.scan()
+    assert retried.complete
+    assert [(row.slot, row.block_time) for row in retried.pools] == [(slot, ledger.start)]
+
+
+def test_dec1_null_index_time_and_unavailable_slot_time_never_trust_the_body_alone(tmp_path: Path) -> None:
+    # Re-audit of fix 5: with no index time and an exhausted getBlockTime, a body time at the exclusive end must not
+    # silently exclude a migration that actually happened at the window start.
+    ledger = Ledger(tmp_path, FIXTURE.with_name("pump_migration_dec1.json"))
+    slot = ledger.body["slot"]
+    block_time = ledger.body["blockTime"]
+    ledger.end = ledger.start + timedelta(seconds=110)
+    ledger.untimed = True
+    ledger.slot_time_unavailable = True
+    ledger.body["blockTime"] = int(ledger.end.timestamp())
+    no_op = Ledger(tmp_path, FIXTURE.with_name("pump_migration_no_op.json")).body
+    ledger.newer_body = {**no_op, "slot": slot + 1, "blockTime": block_time + 1}
+
+    with pytest.raises(OnchainReadError):
+        ledger.scan()
+
+    ledger.slot_time_unavailable = False
+    ledger.body["blockTime"] = block_time
     retried = ledger.scan()
     assert retried.complete
     assert [(row.slot, row.block_time) for row in retried.pools] == [(slot, ledger.start)]

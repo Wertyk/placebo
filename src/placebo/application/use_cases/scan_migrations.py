@@ -210,7 +210,10 @@ def _scan_slot(
         return _read_slot(source, hits, None, bounds, coverage, index_time=index_time)
 
     calls_before = source.rpc_calls
-    block_time = _probe_slot_time(source, hits[0].slot, coverage)
+    # Without an index time the finalized slot time is the only independent witness for the body time, so an
+    # exhausted getBlockTime must fail the scan (retryable) instead of letting the body decide alone.
+    block_time = source.block_time(hits[0].slot)
+    coverage.observe_time(hits[0].slot, block_time)
     if block_time is not None and not start <= block_time < end:
         confirmed = _corroborate_boundary_with_bodies(source, hits, block_time, coverage)
         coverage.boundary_rpc_calls += source.rpc_calls - calls_before
