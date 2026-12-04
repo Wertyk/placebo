@@ -15,6 +15,6 @@ media/
 data/
 **/*.npz
 **/*keypair*
-**/wallet*.json
+wallet*.json
 **/*.sqlite3*
 **/id.json

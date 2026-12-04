@@ -15,6 +15,8 @@ RUN test -d .git \
     && { test -z "$EXPECTED_SHA" || test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"; } \
     && test "$(cat .python-version)" = "$(python -c 'import platform; print(platform.python_version())')" \
     && git sparse-checkout set --no-cone '/*' '!/media/' \
+    && { dirty="$(git status --porcelain)"; test -z "$dirty" \
+         || { printf 'The build context must be a clean checkout; changed paths:\n%s\n' "$dirty" >&2; exit 1; }; } \
     && UV_NO_CACHE=1 uv sync --frozen --no-dev
 
 ENV PATH="/app/.venv/bin:${PATH}" \
