@@ -7,7 +7,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from placebo.domain.cohort.model import COHORT_ARRAY_FIELDS, Cohort, Provenance, compute_fingerprint
+from placebo.domain.cohort.model import COHORT_ARRAY_FIELDS, CandleProvider, Cohort, Provenance, compute_fingerprint
 
 
 def build_cohort(**overrides: object) -> Cohort:
@@ -113,7 +113,7 @@ def test_arrays_and_metadata_are_immutable_snapshots() -> None:
     params = {"trial": 1}
     cohort = build_cohort(
         g0=original,
-        provenance=Provenance(synthetic=True, source="fixture", seed=1, params=params, candle_provider="fixture"),
+        provenance=Provenance(synthetic=True, source="fixture", seed=1, params=params, candle_provider="synthetic"),
     )
     original[0] = 1
     params["trial"] = 2
@@ -129,14 +129,14 @@ def test_arrays_and_metadata_are_immutable_snapshots() -> None:
 
 @given(st.dictionaries(st.text(min_size=1), st.integers(), min_size=2, max_size=5))
 def test_fingerprint_ignores_mapping_and_memory_layout(params: dict[str, int]) -> None:
-    provenance = Provenance(synthetic=True, source="fixture", seed=3, params=params, candle_provider="fixture")
+    provenance = Provenance(synthetic=True, source="fixture", seed=3, params=params, candle_provider="synthetic")
     first = build_cohort(provenance=provenance)
     second = build_cohort(
         open=np.asfortranarray(first.open.astype(first.open.dtype.newbyteorder("S"))),
         provenance=replace(provenance, params=dict(reversed(list(params.items())))),
     )
     assert compute_fingerprint(first) == first.provenance.fingerprint == second.provenance.fingerprint
-    switched_label = build_cohort(provenance=replace(provenance, synthetic=False))
+    switched_label = build_cohort(provenance=replace(provenance, synthetic=False, candle_provider="fixture"))
     assert first.provenance.fingerprint != switched_label.provenance.fingerprint
     shifted_grid = build_cohort(t0_unix=900, provenance=provenance)
     assert first.provenance.fingerprint != shifted_grid.provenance.fingerprint
@@ -229,3 +229,28 @@ def test_coingecko_builder_uses_interval_start_opens_and_missing_bars() -> None:
     opening[0, 2] = 2.5  # A first-trade proxy differs from the last spot.
     with pytest.raises(ValueError, match="interval opens"):
         build_cohort(provenance=provenance, open=opening)
+
+
+@pytest.mark.parametrize(
+    ("synthetic", "provider", "source"),
+    [
+        (False, "synthetic", "synthetic/v1"),
+        (True, "coingecko", "coingecko"),
+        (False, "fixture", "Synthetic/v1"),
+    ],
+)
+def test_provenance_rejects_contradictory_labels(synthetic: bool, provider: CandleProvider, source: str) -> None:
+    with pytest.raises(ValueError, match="provenance"):
+        Provenance(synthetic, source, None, {}, provider, acquired_at_unix=300)
+
+
+@pytest.mark.parametrize("source", ["PumpSwap migrations", "solana-rpc"])
+def test_coingecko_provider_is_independent_of_aggregate_source(source: str) -> None:
+    provenance = Provenance(False, source, None, {}, "coingecko", acquired_at_unix=300)
+    assert provenance.is_coingecko
+    with pytest.raises(ValueError, match="requires its original acquisition timestamp"):
+        Provenance(False, source, None, {}, "coingecko")
+
+
+def test_fixture_provider_can_describe_synthetic_data() -> None:
+    assert Provenance(True, "fixture", None, {}, "fixture").synthetic

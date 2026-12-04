@@ -2,10 +2,10 @@
 useDefault = true
 
 [[allowlists]]
-description = "Verified public address-table account key in two finalized Solana fixtures"
+description = "Verified public address-table account key in three finalized Solana fixtures"
 targetRules = ["generic-api-key"]
 condition = "AND"
-paths = ['(?:^|/)tests/fixtures/solana/pump_migration_(?:mayhem|no_op)\.json$']
+paths = ['(?:^|/)tests/fixtures/solana/pump_migration_(?:mayhem|no_op|fee_quote)\.json$']
 regexTarget = "secret"
 regexes = ['^Hyif6eWb8x88RVrvjPfabsgRYnwkVnyByEXTVTXbUcyP$']
 
@@ -24,3 +24,11 @@ condition = "AND"
 paths = ['(?:^|/)tests/fixtures/solana/pump_migration_dec1\.json$']
 regexTarget = "secret"
 regexes = ['^HgNZ3jyMQ97kC7TVzqK5amQ6AVsvz8zsvdyrMBX4hayd$']
+
+[[allowlists]]
+description = "Public browser localStorage key for the Placebo trial journal"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['^web/app\.js$']
+regexTarget = "secret"
+regexes = ['^placebo\.journal\.v1$']

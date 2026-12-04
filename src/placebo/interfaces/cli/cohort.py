@@ -11,7 +11,7 @@ from placebo import bootstrap
 from placebo.application.ports_onchain import OnchainReadError
 from placebo.application.use_cases.build_cohort import DEFAULT_MAX_CALLS, CohortCoverage, CohortWindow
 from placebo.domain.errors import PlaceboError
-from placebo.interfaces.cli.migrations import _utc_bound
+from placebo.interfaces.cli.migrations import _print_authority_history, _utc_bound
 
 
 def build_cohort(
@@ -51,9 +51,13 @@ def build_cohort(
     finally:
         typer.echo(f"Elapsed={time.monotonic() - started:.2f}s")
     cohort = result.cohort
-    known = len(cohort.pool_ids) - len(result.report.snapshot_missing_pool_ids)
-    alive = int(cohort.alive_now.sum())
-    typer.echo(f"Snapshot census: alive={alive}, dead={known - alive}, unknown={len(cohort.pool_ids) - known}")
+    threshold = int(cohort.provenance.params["survivor_volume_24h_usd"])
+    unknown = len(result.report.snapshot_missing_pool_ids)
+    survivors = int(cohort.alive_now.sum())
+    others = len(cohort.pool_ids) - survivors - unknown
+    typer.echo(
+        f"Survivor snapshot (24h volume >= ${threshold:,}): survivors={survivors}, others={others}, unknown={unknown}"
+    )
     typer.echo(f"Wrote {path}")
 
 
@@ -72,9 +76,11 @@ def _print_coverage(window: CohortWindow, report: CohortCoverage, max_calls: int
         f"Chain coverage: reached start={scan.reached_start_boundary}, "
         f"uncovered tail={scan.uncovered_tail_start}, null transactions={scan.null_transactions}, "
         f"missing block times={scan.missing_block_times}, conflicting block times={scan.conflicting_block_times}, "
+        f"unconfirmed boundary slots={scan.unconfirmed_boundary_slots}, "
         f"decode failures={scan.decode_failures}, "
         f"listing discrepancies={len(report.chain_gaps)}"
     )
+    _print_authority_history(scan)
     if scan.uncovered_authorities:
         typer.echo(f"Signature index incomplete for: {', '.join(scan.uncovered_authorities)}")
     for gap in report.chain_gaps:
@@ -87,7 +93,8 @@ def _print_coverage(window: CohortWindow, report: CohortCoverage, max_calls: int
         f"Listing cross-check: canonical={listing.canonical_count}, CoinGecko only={len(listing.coingecko_only)}, "
         f"chain only={len(listing.chain_only)}, unverified={len(listing.unverified)}, "
         f"rejected noncanonical={listing.rejected_noncanonical_count}, "
-        f"resolved outside window={len(listing.resolved_outside_window)}, listing gaps={len(listing.gaps)}"
+        f"resolved outside window={len(listing.resolved_outside_window)}, listing gaps={len(listing.gaps)}, "
+        f"slice retries={listing.slice_retries}"
     )
     for label, details in (
         ("CoinGecko only", listing.coingecko_only),
@@ -103,3 +110,6 @@ def _print_coverage(window: CohortWindow, report: CohortCoverage, max_calls: int
         f"CoinGecko HTTP attempts={report.api_calls}/{max_calls}, Solana RPC attempts={report.rpc_calls}, "
         f"earliest CoinGecko origin={report.acquired_at_unix}"
     )
+    if report.coingecko_endpoint_calls:
+        calls = ", ".join(f"{endpoint}={count}" for endpoint, count in report.coingecko_endpoint_calls)
+        typer.echo(f"CoinGecko HTTP attempts by endpoint: {calls}")

@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from math import isfinite
 from typing import Any
 
@@ -31,7 +32,7 @@ def utc_timestamp(value: int | str) -> datetime:
     return ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
 
 
-def _required_float(value: str | int | float) -> float:
+def _required_float(value: str | int | float | Decimal) -> float:
     if isinstance(value, bool):
         raise ValueError("Invalid market value")
     number = float(value)
@@ -40,12 +41,64 @@ def _required_float(value: str | int | float) -> float:
     return number
 
 
-def _float(value: str | int | float | None) -> float | None:
+def _float(value: str | int | float | Decimal | None) -> float | None:
     return None if value is None else _required_float(value)
+
+
+def _snapshot_metric(value: str | int | float | Decimal | None) -> float | None:
+    try:
+        return _float(value)
+    except ValueError, OverflowError, TypeError:
+        return None
 
 
 def _int(value: str | int | None) -> int | None:
     return int(value) if value is not None else None
+
+
+def nonnegative_integer(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if not isinstance(value, (str, float, Decimal)):
+        return None
+    try:
+        # Older cache entries may represent transaction counts as decimal strings or floats.
+        number = Decimal(value)
+    except InvalidOperation:
+        return None
+    # Avoid expanding a huge exponent into an integer that cannot be a market count or error code.
+    if not number.is_finite() or not isfinite(number) or number < 0 or number != number.to_integral_value():
+        return None
+    return int(number)
+
+
+_VOLUME_PARENT = "volume_usd"
+_FLAT_VOLUME_FIELD = "h24_volume_usd"
+
+
+def _is_volume_field(parent: str, name: str) -> bool:
+    """Volume values live under volume_usd or in the flat h24 alias."""
+    return parent == _VOLUME_PARENT or name == _FLAT_VOLUME_FIELD
+
+
+def normalize_json_numbers(value: object, field: str = "", *, volume: bool = False) -> object:
+    """Keep exact volume values in the JSON cache and validate integer fields before rounding."""
+    if isinstance(value, dict):
+        return {
+            name: normalize_json_numbers(item, name, volume=_is_volume_field(field, name))
+            for name, item in value.items()
+        }
+    if isinstance(value, list):
+        return [normalize_json_numbers(item) for item in value]
+    if isinstance(value, Decimal):
+        if volume:
+            return str(value)
+        if field in {"buys", "sells", "error_code"}:
+            return nonnegative_integer(value)
+        return float(value)
+    return value
 
 
 def _bool(value: object) -> bool | None:
@@ -105,23 +158,67 @@ def pool_refs(payload: Payload, network: str) -> tuple[PoolRef, ...]:
     return tuple(_pool_ref(row, network) for row in _rows(payload))
 
 
+def _volume_decimal(value: object) -> Decimal | None:
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() and number >= 0 else None
+
+
+def _volume_24h(fields: WireObject) -> Decimal | None:
+    volume = fields.get("volume_usd")
+    if volume is not None and not isinstance(volume, dict):
+        return None
+    nested = (volume or {}).get("h24")
+    flat = fields.get("h24_volume_usd")
+    value = _volume_decimal(flat if nested is None else nested)
+    if nested is not None and flat is not None and _volume_decimal(flat) != value:
+        return None
+    return value
+
+
 def _pool(row: WireObject, network: str | None) -> PoolSnapshot:
     ref = _pool_ref(row, network)
     fields = row["attributes"]
-    transactions = (fields.get("transactions") or {}).get("h24") or {}
-    volume = (fields.get("volume_usd") or {}).get("h24")
+    counts = fields.get("transactions")
+    transactions = counts.get("h24") if isinstance(counts, dict) else None
+    if not isinstance(transactions, dict):
+        transactions = {}
     return PoolSnapshot(
         ref=ref,
-        reserve_usd=_float(fields.get("reserve_in_usd")),
-        volume_24h=_float(fields.get("h24_volume_usd") if volume is None else volume),
-        base_price_usd=_float(fields.get("base_token_price_usd")),
-        buys_24h=_int(transactions.get("buys")),
-        sells_24h=_int(transactions.get("sells")),
+        reserve_usd=_snapshot_metric(fields.get("reserve_in_usd")),
+        volume_24h=_snapshot_metric(_volume_24h(fields)),
+        base_price_usd=_snapshot_metric(fields.get("base_token_price_usd")),
+        buys_24h=nonnegative_integer(transactions.get("buys")),
+        sells_24h=nonnegative_integer(transactions.get("sells")),
     )
 
 
 def _address_key(address: str) -> str:
     return address.lower() if address[:2].lower() == "0x" else address
+
+
+def survivor_volumes(
+    payload: Payload, network: str, addresses: Sequence[str]
+) -> tuple[tuple[str, Decimal | None], ...]:
+    rows = _rows(payload)
+    requested = {_address_key(address): address for address in addresses}
+    result: list[tuple[str, Decimal | None]] = []
+    for row in rows:
+        try:
+            fields = row["attributes"]
+            address = _address(fields["address"], network)
+            _resource_network(row, address, network)
+        except ValueError, KeyError, TypeError, AttributeError:
+            continue
+        if (matched := requested.get(_address_key(address))) is not None:
+            result.append((matched, _volume_24h(fields)))
+    if rows and not result:
+        raise ValueError("Multi-pool response contains no valid requested rows")
+    return tuple(result)
 
 
 def pool(payload: Payload, network: str, address: str) -> PoolSnapshot:
@@ -134,12 +231,22 @@ def pool(payload: Payload, network: str, address: str) -> PoolSnapshot:
 def pools(
     payload: Payload, network: str | None = None, addresses: Sequence[str] | None = None
 ) -> tuple[PoolSnapshot, ...]:
-    result = tuple(_pool(row, network) for row in _rows(payload))
-    if addresses is not None:
-        requested = {_address_key(address) for address in addresses}
-        if any(_address_key(pool.ref.address) not in requested for pool in result):
-            raise ValueError("Multi-pool response contains an unrequested address")
-    return result
+    rows = _rows(payload)
+    if addresses is None:
+        return tuple(_pool(row, network) for row in rows)
+
+    requested = {_address_key(address) for address in addresses}
+    result: list[PoolSnapshot] = []
+    for row in rows:
+        try:
+            snapshot = _pool(row, network)
+        except ValueError, KeyError, TypeError, OverflowError, AttributeError, OSError:
+            continue
+        if _address_key(snapshot.ref.address) in requested:
+            result.append(snapshot)
+    if rows and not result:
+        raise ValueError("Multi-pool response contains no valid requested rows")
+    return tuple(result)
 
 
 def categories(payload: Payload) -> tuple[Category, ...]:

@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
+from decimal import Decimal
 from urllib.parse import quote
 
 from placebo.domain.market.models import (
@@ -36,6 +37,13 @@ def _segment(value: str) -> str:
 
 def _pool_path(network: str, pool: str) -> str:
     return f"/onchain/networks/{_segment(network)}/pools/{_segment(pool)}"
+
+
+def _multi_pool_path(network: str, addresses: Sequence[str]) -> str:
+    if len(addresses) > MAX_MULTI_POOLS:
+        raise ValueError("CoinGecko multi pool requests accept at most 50 addresses")
+    ids = ",".join(_segment(address) for address in addresses)
+    return f"{_pool_path(network, 'multi')}/{ids}"
 
 
 def _epoch(ts: datetime) -> int:
@@ -127,6 +135,18 @@ class CoinGecko:
     def last_receipt_unix(self) -> float | None:
         return self._client.last_receipt_unix
 
+    @property
+    def last_received_at_unix(self) -> float | None:
+        return self._client.last_received_at_unix
+
+    @property
+    def last_response_age_seconds(self) -> int | None:
+        return self._client.last_response_age_seconds
+
+    @property
+    def last_response_date_unix(self) -> float | None:
+        return self._client.last_response_date_unix
+
     async def _get[T](
         self, path: str, mapper: Callable[[Payload], T], params: dict[str, QueryValue] | None = None
     ) -> T:
@@ -169,13 +189,23 @@ class CoinGecko:
     async def pools_multi(self, network: str, addresses: Sequence[str]) -> tuple[PoolSnapshot, ...]:
         if not addresses:
             return ()
-        if len(addresses) > MAX_MULTI_POOLS:
-            raise ValueError("CoinGecko multi pool requests accept at most 50 addresses")
         requested = tuple(addresses)
-        ids = ",".join(_segment(address) for address in requested)
-        path = f"/onchain/networks/{_segment(network)}/pools/multi/{ids}"
         return await self._client.get(
-            path, mapper=lambda body: mappers.pools(body, network, requested), fresh=self._fresh_snapshots
+            _multi_pool_path(network, requested),
+            mapper=lambda body: mappers.pools(body, network, requested),
+            fresh=self._fresh_snapshots,
+        )
+
+    async def pool_survivor_volumes(
+        self, network: str, addresses: Sequence[str]
+    ) -> tuple[tuple[str, Decimal | None], ...]:
+        if not addresses:
+            return ()
+        requested = tuple(addresses)
+        return await self._client.get(
+            _multi_pool_path(network, requested),
+            mapper=lambda body: mappers.survivor_volumes(body, network, requested),
+            fresh=True,
         )
 
     async def pool_ohlcv(  # noqa: PLR0913

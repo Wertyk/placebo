@@ -15,6 +15,7 @@ from placebo.interfaces.cli.cohort import build_cohort
 from placebo.interfaces.cli.migrations import app as migrations_app
 from placebo.interfaces.cli.registry import app as registry_app
 from placebo.interfaces.cli.registry import register
+from placebo.interfaces.cli.run import run
 from placebo.interfaces.cli.semantics import app as semantics_app
 from placebo.interfaces.cli.spec import app as spec_app
 
@@ -24,6 +25,7 @@ app.add_typer(spec_app, name="spec")
 app.add_typer(registry_app, name="registry")
 app.command("register")(register)
 app.command("build-cohort")(build_cohort)
+app.command("run")(run)
 app.add_typer(migrations_app, name="migrations")
 dev = typer.Typer(help="Development tools.")
 app.add_typer(dev, name="dev")

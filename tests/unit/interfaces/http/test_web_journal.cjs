@@ -1,0 +1,180 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const source = fs.readFileSync(path.join(__dirname, "../../../../web/app.js"), "utf8");
+const journalStorageName = "placebo.journal.v1";
+const unsaved = "Not saved in this browser — export the journal";
+const conflict = "The journal changed in another tab. Reload it, then run again.";
+
+function append(journal, name) {
+  const entry = {
+    seq: journal.entries.length,
+    prev_hash: journal.entries.at(-1)?.entry_hash ?? "genesis",
+    spec_sha256: name,
+    status: "ok",
+    cohort_fingerprint: "cohort",
+    semantics_hash: "semantics",
+    entry_hash: name,
+  };
+  return { entries: [...journal.entries, entry], specs: { ...journal.specs, [name]: {} } };
+}
+
+function browser(storage, { locks, evaluate = append } = {}) {
+  const submitted = [];
+  const listeners = {};
+  let exported;
+  let lab;
+  vm.runInNewContext(source, {
+    document: {
+      addEventListener(_name, listener) { listener(); },
+      createElement() { return { click() {} }; },
+    },
+    window: { addEventListener(name, listener) { listeners[name] = listener; } },
+    navigator: { locks },
+    localStorage: storage,
+    ResizeObserver: class {},
+    Alpine: { data(_name, factory) { lab = factory(); } },
+    Blob,
+    URL: {
+      createObjectURL(blob) { exported = blob.text().then(JSON.parse); return "blob:test"; },
+      revokeObjectURL() {},
+    },
+    setTimeout() {},
+    async fetch(url, options) {
+      const responses = {
+        "/api/status": { cohorts: [], limits: { max_journal_entries: 512, max_journal_bytes: 262144 } },
+        "/api/spec/examples": { examples: [] },
+        "/api/spec/schema": { schema: {} },
+      };
+      if (url === "/api/run") {
+        const { journal, spec } = JSON.parse(options.body);
+        submitted.push(journal.entries.map(row => row.spec_sha256));
+        return { ok: true, json: async () => ({ journal_out: await evaluate(journal, spec.name) }) };
+      }
+      if (url === "/api/journal/validate") return { ok: true, json: async () => ({ journal_out: options.body }) };
+      return { ok: true, json: async () => responses[url] };
+    },
+  });
+  lab.display = () => {};
+  lab.loadTrades = () => {};
+  return {
+    lab, submitted,
+    notify() { listeners.storage({ key: journalStorageName }); },
+    async run(name) {
+      lab.specText = JSON.stringify({ name });
+      await lab.run();
+    },
+    export() { lab.exportJournal(); return exported; },
+  };
+}
+
+function memoryStorage(initial = null) {
+  return {
+    value: initial,
+    getItem() { return this.value; },
+    setItem(_key, value) { this.value = value; },
+  };
+}
+
+test("failed writes preserve the trial count and export until storage recovers", async () => {
+  const storage = memoryStorage();
+  const write = storage.setItem;
+  storage.setItem = () => { throw new Error("quota exceeded"); };
+  const tab = browser(storage);
+  await tab.lab.init();
+  await tab.run("A");
+  assert.match(tab.lab.journalSummary, /N = 1$/);
+  await tab.run("B");
+  assert.deepEqual(tab.submitted, [[], ["A"]]);
+  assert.match(tab.lab.journalSummary, /N = 2$/);
+  assert.equal(tab.lab.journalStorageWarning, unsaved);
+  assert.deepEqual((await tab.export()).entries.map(row => row.spec_sha256), ["A", "B"]);
+  storage.setItem = write;
+  await tab.run("C");
+  assert.deepEqual(JSON.parse(storage.value).entries.map(row => row.spec_sha256), ["A", "B", "C"]);
+  assert.equal(tab.lab.journalStorageWarning, "");
+});
+
+test("denied reads keep the in-memory journal usable for runs and exports", async () => {
+  const tab = browser({
+    getItem() { throw new Error("storage denied"); },
+    setItem() { assert.fail("writing without reading the stored head"); },
+  });
+  await tab.lab.init();
+  await tab.run("A");
+  await tab.run("B");
+  assert.deepEqual(tab.submitted, [[], ["A"]]);
+  assert.match(tab.lab.journalSummary, /N = 2$/);
+  assert.equal(tab.lab.journalStorageWarning, unsaved);
+  assert.deepEqual((await tab.export()).entries.map(row => row.spec_sha256), ["A", "B"]);
+});
+
+for (const withLocks of [false, true]) {
+  test(`stale journal writes detect a conflict ${withLocks ? "inside Web Locks" : "without Web Locks"}`, async () => {
+    const storage = memoryStorage();
+    let finishB;
+    const pending = new Promise(resolve => { finishB = resolve; });
+    let acquired = false;
+    const locks = withLocks ? {
+      async request(_key, action) {
+        acquired = true;
+        try { return await action(); } finally { acquired = false; }
+      },
+    } : undefined;
+    const tabB = browser(storage, {
+      locks,
+      async evaluate(journal, name) {
+        await pending;
+        return append(journal, name);
+      },
+    });
+    const tabA = browser(storage);
+    await Promise.all([tabA.lab.init(), tabB.lab.init()]);
+    const runB = tabB.run("B");
+    await tabA.run("A");
+    if (withLocks) {
+      const read = storage.getItem;
+      storage.getItem = function () {
+        assert.equal(acquired, true);
+        return read.call(this);
+      };
+    }
+    finishB();
+    await runB;
+    assert.deepEqual(tabB.submitted, [[]]);
+    assert.deepEqual(JSON.parse(storage.value).entries.map(row => row.spec_sha256), ["A"]);
+    assert.equal(tabB.lab.runError, conflict);
+    assert.equal(tabB.lab.journalHead, "A");
+  });
+}
+
+test("reading malformed stored rows leaves rendering, import and clear usable", async () => {
+  const storage = memoryStorage('{"entries":[{}],"specs":{}}');
+  const tab = browser(storage);
+  await tab.lab.init();
+  assert.doesNotThrow(() => tab.lab.journalRows);
+  assert.match(tab.lab.journalError, /stored journal is invalid/i);
+  assert.equal(tab.lab.journalLocked, false);
+  assert.deepEqual(await tab.export(), { entries: [], specs: {} });
+  const imported = append({ entries: [], specs: {} }, "imported");
+  await tab.lab.importJournal({ target: { files: [imported] } });
+  if (tab.lab.pendingImport) await tab.lab.confirmImport();
+  assert.equal(tab.lab.journalHead, "imported");
+  storage.value = JSON.stringify({ ...imported, entries: [{ ...imported.entries[0], seq: "0" }] });
+  tab.notify();
+  assert.equal(tab.lab.journalHead, "imported");
+  assert.match(tab.lab.journalError, /stored journal is invalid/i);
+  tab.lab.requestClear();
+  await tab.lab.clearJournal();
+  assert.equal(tab.lab.journalHead, "none");
+  assert.equal(tab.lab.journalError, "");
+});
+
+test("the validated seed is displayed as decimal text", () => {
+  const tab = browser(memoryStorage());
+  tab.lab.result = { placebo: { seed: "5427326730394985615", replicates: 10000, t_obs: 0 } };
+  assert.match(tab.lab.histogramSummary, /Seed 5427326730394985615/);
+});

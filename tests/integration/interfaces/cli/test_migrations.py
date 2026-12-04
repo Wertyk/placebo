@@ -84,6 +84,7 @@ def test_coverage_gap_requires_opt_in_and_reports_authority_history(
         assert "boundary RPC calls=1" in result.stdout
         assert "monotonicity fallbacks=1" in result.stdout
     assert f"Withdrawal authorities scanned: {CURRENT}, {HISTORICAL}, {OTHER_HISTORICAL}" in result.stdout
+    assert "authority_history_verified=0" in result.stdout
     assert "WARNING: Withdrawal authority history for this window is unverified." in result.stderr
     assert not out.exists()
     if allow_partial:

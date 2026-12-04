@@ -4,7 +4,13 @@ from datetime import UTC, datetime
 
 import pytest
 
-from placebo.application.ports_onchain import FinalizedHead, MigrationTransaction, SignatureHit, TransactionMigrations
+from placebo.application.ports_onchain import (
+    FinalizedHead,
+    MigrationTransaction,
+    OnchainReadError,
+    SignatureHit,
+    TransactionMigrations,
+)
 from placebo.application.use_cases.scan_migrations import scan_migrations
 from placebo.domain.universe.migration import WSOL_MINT, Migration
 
@@ -110,6 +116,44 @@ def _pool(hit: SignatureHit, block_time: datetime | None) -> TransactionMigratio
         pool, "base", WSOL_MINT, hit.signature, hit.slot, block_time, 20, 10, 6, 9, "standard", "migrate", "authority"
     )
     return TransactionMigrations(block_time, (migration,))
+
+
+@pytest.mark.parametrize("slot_time_error", [False, True])
+def test_body_time_alone_cannot_end_the_scan(slot_time_error: bool) -> None:
+    untimed_slot = 3
+
+    class ThreeSlots(Source):
+        def signature_page(
+            self, authority: str, before: str | None, *, end: datetime, head: FinalizedHead
+        ) -> tuple[SignatureHit, ...]:
+            return (
+                (
+                    SignatureHit("untimed", untimed_slot, None),
+                    SignatureHit("migration", 2, at(12)),
+                    SignatureHit("old", 1, at(8)),
+                )
+                if before is None
+                else ()
+            )
+
+        def block_time(self, slot: int) -> datetime | None:
+            if slot == untimed_slot and slot_time_error:
+                raise OnchainReadError("slot time unavailable")
+            return {1: at(8), untimed_slot: None}[slot]
+
+        def transaction(self, hit: SignatureHit) -> MigrationTransaction:
+            self.reads.append(hit.signature)
+            body_time = at(9) if hit.signature == "untimed" else hit.block_time
+            return Evidence(body_time, lambda time: _pool(hit, time))
+
+    source = ThreeSlots()
+    result = scan_migrations(source, at(10), at(20))
+
+    assert source.reads == ["untimed", "migration"]
+    assert [row.migration_signature for row in result.pools] == ["migration"]
+    assert result.reached_start_boundary
+    assert result.unconfirmed_boundary_slots == 1
+    assert not result.complete
 
 
 def test_window_pages_through_boundary_slot_and_reports_gaps() -> None:

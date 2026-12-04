@@ -3,7 +3,7 @@
 import logging
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Container, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -58,7 +58,11 @@ class SolanaRpc:
         self._last_request: float | None = None
         self.calls = 0
 
-    def call(self, method: str, params: list[object]) -> object:
+    def sleep(self, seconds: float) -> None:
+        """Use the same sleeper as RPC pacing and transport retries."""
+        self._sleep(seconds)
+
+    def call(self, method: str, params: list[object], *, raise_on_codes: Container[int] = ()) -> object:
         for attempt in range(self._max_retries + 1):
             last_attempt = attempt == self._max_retries
             try:
@@ -68,7 +72,7 @@ class SolanaRpc:
                     raise OnchainReadError(f"{method} request failed ({type(exc).__name__})") from None
                 retry_delay = 0.0
             except RpcResponseError as exc:
-                if exc.code not in _TRANSIENT_RPC_ERRORS or last_attempt:
+                if last_attempt or exc.code not in _TRANSIENT_RPC_ERRORS or exc.code in raise_on_codes:
                     raise
                 retry_delay = 0.0
             else:

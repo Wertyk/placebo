@@ -153,6 +153,7 @@ class _MigrationContext:
     instructions: tuple[_Invocation, ...]
     vault_decimals: dict[str, set[tuple[str, int]]]
     post_amounts: dict[str, int]
+    conflicted_accounts: set[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,9 +285,8 @@ def prepare_transaction(
             return PreparedTransaction(block_time, failed=failed, evidence_gaps=evidence_gaps)
         if failed:
             return PreparedTransaction(block_time, failed=True)
-        context = _MigrationContext(
-            slot, tuple(node for node, _ in trace), _vault_decimals(meta, keys), _post_amounts(meta, keys)
-        )
+        vault_decimals, post_amounts, conflicts = _vault_balances(meta, keys)
+        context = _MigrationContext(slot, tuple(node for node, _ in trace), vault_decimals, post_amounts, conflicts)
     except _DECODE_ERRORS:
         return PreparedTransaction(block_time, failed=failed, evidence_gaps=1)
 
@@ -464,14 +464,20 @@ def _decode_migration(migrate: _Invocation, context: _MigrationContext) -> tuple
     if tuple(migrate.accounts[i] for i in positions) != accounts:
         raise ValueError("migrate and create_pool accounts differ")
     _check_evidence_scopes(migrate, create, descendants)
-    mode, base_decimals, quote_decimals, b0, q0 = _creation_event(create, index, (base_in, quote_in), context.slot)
+    inputs = (base_in, quote_in)
+    mode, base_decimals, quote_decimals, b0, q0 = _creation_event(create, index, inputs, context.slot)
     curve = migrate.accounts[curve_position]
-    _check_migration_event(migrate, str(pool), str(base), curve, (b0, q0))
+    # The completion event reports gross deposits, which can differ from the credited reserves.
+    _check_migration_event(migrate, str(pool), str(base), curve, inputs)
     if not is_canonical_pool(pool, index, creator, base, quote):
         return None, False
     if quote != WSOL:
         return None, True
 
+    if (b0, q0) != inputs:
+        raise ValueError("CreatePoolEvent reserves differ from WSOL pool inputs")
+    if context.conflicted_accounts.intersection(accounts[-2:]):
+        raise ValueError("conflicting token balance evidence for migration vault")
     _check_vault_decimals(context.vault_decimals, accounts, (base_decimals, quote_decimals))
     quote_vault = accounts[-1]
     q0 = _effective_quote(migrate, create, (str(pool), str(base), curve, quote_vault), q0, context)
@@ -586,7 +592,10 @@ def _effective_quote(
         raise ValueError("unexplained quote-vault movement during migration")
 
     later_delta = sum(_vault_delta(node, vault) for node in context.instructions[migrate.stop :])
-    if (post_quote := context.post_amounts.get(vault)) is not None and real + later_delta != post_quote:
+    post_quote = context.post_amounts.get(vault)
+    if post_quote is None:
+        raise ValueError("final quote vault balance is missing")
+    if real + later_delta != post_quote:
         raise ValueError("quote vault balance does not reconcile with later transfers")
     return real + virtual
 
@@ -638,15 +647,32 @@ def _account_keys(result: _Result) -> list[str]:
     return keys
 
 
-def _vault_decimals(meta: _Meta, keys: list[str]) -> dict[str, set[tuple[str, int]]]:
+def _vault_balances(meta: _Meta, keys: list[str]) -> tuple[dict[str, set[tuple[str, int]]], dict[str, int], set[str]]:
     balances: dict[str, set[tuple[str, int]]] = {}
-    for balance in [*(meta.get("preTokenBalances") or []), *(meta.get("postTokenBalances") or [])]:
-        vault = _account(keys, balance["accountIndex"])
-        decimals = balance["uiTokenAmount"]["decimals"]
-        if type(decimals) is not int:
-            raise ValueError("token balance decimals must be integers")
-        balances.setdefault(vault, set()).add((balance["mint"], decimals))
-    return balances
+    post_amounts: dict[str, int] = {}
+    conflicts: set[str] = set()
+    for rows, amounts in ((meta.get("preTokenBalances"), {}), (meta.get("postTokenBalances"), post_amounts)):
+        for balance in rows or []:
+            vault = _account(keys, balance["accountIndex"])
+            try:
+                token_amount = balance["uiTokenAmount"]
+                mint, decimals = balance["mint"], token_amount["decimals"]
+                if not isinstance(mint, str) or type(decimals) is not int:
+                    raise ValueError("invalid token balance mint or decimals")
+                identities = balances.setdefault(vault, set())
+                identities.add((mint, decimals))
+                if len(identities) > 1:
+                    conflicts.add(vault)
+                if "amount" in token_amount:
+                    raw_amount = token_amount["amount"]
+                    if not isinstance(raw_amount, str) or not raw_amount.isascii() or not raw_amount.isdecimal():
+                        raise ValueError("token balance amount must be an unsigned integer string")
+                    amount = int(raw_amount)
+                    if amounts.setdefault(vault, amount) != amount:
+                        conflicts.add(vault)
+            except KeyError, TypeError, ValueError:
+                conflicts.add(vault)
+    return balances, post_amounts, conflicts
 
 
 def _check_vault_decimals(
@@ -655,16 +681,8 @@ def _check_vault_decimals(
     if decimals[1] != WSOL_DECIMALS:
         raise ValueError("WSOL creation must use nine quote decimals")
     for vault, mint, precision in zip(accounts[-2:], accounts[2:4], decimals, strict=True):
-        if vault in balances and balances[vault] != {(mint, precision)}:
+        if balances.get(vault) != {(mint, precision)}:
             raise ValueError("CreatePoolEvent decimals or mint differ from vault balance metadata")
-
-
-def _post_amounts(meta: _Meta, keys: list[str]) -> dict[str, int]:
-    return {
-        _account(keys, balance["accountIndex"]): int(amount)
-        for balance in meta.get("postTokenBalances") or []
-        if (amount := balance["uiTokenAmount"].get("amount")) is not None
-    }
 
 
 def _invocations(result: _Result, keys: list[str]) -> tuple[_Invocation, ...]:

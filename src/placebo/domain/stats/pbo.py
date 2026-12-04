@@ -1,8 +1,8 @@
 """Probability of backtest overfitting via combinatorially symmetric cross-validation."""
 
 from dataclasses import dataclass
-from itertools import batched, combinations
-from math import comb
+from itertools import batched, combinations, pairwise
+from math import comb, fsum
 from typing import Literal
 
 import numpy as np
@@ -15,6 +15,7 @@ _HALF_BLOCKS = _N_BLOCKS // 2
 _N_SPLITS = comb(_N_BLOCKS, _HALF_BLOCKS)
 _MIN_TRIALS = 10
 _BATCH_SIZE = 256
+_PURGE_QUALIFICATION = "purge dependency starts at the pool's first traded bar; data-dependent (see methodology)"
 
 type PBOStatus = Literal["ok", "insufficient_trials", "insufficient_periods", "insufficient_activity"]
 
@@ -26,6 +27,18 @@ class PBOResult:
     logits: tuple[float | None, ...] = ()
     dropped_periods: int = 0
     inactive_is_splits: int = 0
+    subset_estimate: bool = False
+    covered_digests: int = 0
+    missing_digests: int = 0
+    qualification: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SettledFill:
+    dependency_start_bar: int
+    entry_bar: int
+    settlement_bar: int
+    pnl_sol: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,12 +69,7 @@ def probability_of_backtest_overfitting(pnl: ArrayLike, activity: ArrayLike) -> 
     block_size, dropped_periods = divmod(n_periods, _N_BLOCKS)
     active = np.ascontiguousarray(activity_array[dropped_periods:] > 0)
     if not active.any():
-        return PBOResult(
-            "insufficient_activity",
-            logits=(None,) * _N_SPLITS,
-            dropped_periods=dropped_periods,
-            inactive_is_splits=_N_SPLITS,
-        )
+        return _pbo_result([None] * _N_SPLITS, dropped_periods)
 
     # Python integers preserve every float64 observation in binary units, including subnormal PnL.
     exact = np.array([dyadic_integers(trial) for trial in values[dropped_periods:].T], dtype=object)
@@ -71,10 +79,104 @@ def probability_of_backtest_overfitting(pnl: ArrayLike, activity: ArrayLike) -> 
     block_activity = active.reshape(_N_BLOCKS, block_size, n_trials).any(axis=1)
     logits = _cscv_logits(block_sums, block_squares, block_activity)
 
+    return _pbo_result(logits, dropped_periods)
+
+
+def purged_probability_of_backtest_overfitting(
+    trials: tuple[tuple[SettledFill, ...], ...], n_periods: int, bucket_bars: int
+) -> PBOResult:
+    """Run 16-block CSCV with interval purging (López de Prado).
+
+    Include a fill only if the entire interval from the pool's first traded bar
+    through settlement belongs to the half being scored. Establishing the first
+    signal uses the pool's history up to that decision. Settlement is the
+    exit fill or the last cohort bar for a write-off. Book PnL at the entry
+    fill and keep empty buckets for equal sample lengths. Dependencies touching
+    dropped leading periods or an excluded partial period fall outside the grid.
+    """
+    if len(trials) < _MIN_TRIALS:
+        return PBOResult("insufficient_trials", qualification=_PURGE_QUALIFICATION)
+    if n_periods < _N_BLOCKS:
+        return PBOResult("insufficient_periods", qualification=_PURGE_QUALIFICATION)
+    block_size, dropped_periods = divmod(n_periods, _N_BLOCKS)
+    first_bar = dropped_periods * bucket_bars
+    stop_bar = n_periods * bucket_bars
+    spans = tuple(
+        (start, stop)
+        for start in range(_N_BLOCKS)
+        for stop in range(start + 1, min(start + _HALF_BLOCKS, _N_BLOCKS) + 1)
+    )
+    shape = (_N_BLOCKS, _N_BLOCKS + 1, len(trials))
+    sums, squares = np.zeros(shape, dtype=object), np.zeros(shape, dtype=object)
+    activity = np.zeros(shape, dtype=np.bool_)
+
+    # Every interval contained in a half belongs to one contiguous run of
+    # blocks. Precompute that run's bucket moments once for all splits using it.
+    for index, fills in enumerate(trials):
+        buckets: dict[int, list[tuple[int, int, float]]] = {}
+        for fill in fills:
+            if first_bar <= fill.dependency_start_bar <= fill.entry_bar <= fill.settlement_bar < stop_bar:
+                entry_period = fill.entry_bar // bucket_bars - dropped_periods
+                dependency_block = (fill.dependency_start_bar // bucket_bars - dropped_periods) // block_size
+                settlement_block = (fill.settlement_bar // bucket_bars - dropped_periods) // block_size
+                buckets.setdefault(entry_period, []).append((dependency_block, settlement_block, fill.pnl_sol))
+        by_span = [_span_pnl(buckets, start, stop, block_size) for start, stop in spans]
+        values = np.asarray([pnl for series in by_span for pnl in series], dtype=np.float64)
+        if not values.size:
+            continue
+        exact = iter(dyadic_integers(values))
+        for (start, stop), series in zip(spans, by_span, strict=True):
+            integers = [next(exact) for _ in series]
+            sums[start, stop, index] = sum(integers)
+            squares[start, stop, index] = sum(value * value for value in integers)
+            activity[start, stop, index] = bool(series)
+
+    if not activity.any():
+        return _pbo_result([None] * _N_SPLITS, dropped_periods, qualification=_PURGE_QUALIFICATION)
+    logits = []
+    blocks = set(range(_N_BLOCKS))
+    for batch in batched(combinations(range(_N_BLOCKS), _HALF_BLOCKS), _BATCH_SIZE, strict=False):
+        halves = (batch, [tuple(sorted(blocks.difference(half))) for half in batch])
+        scores = []
+        for half in halves:
+            indices = np.asarray([_contiguous_runs(split) for split in half], dtype=np.intp)
+            starts, stops = indices[..., 0], indices[..., 1]
+            scores.append(
+                _half_scores(
+                    sums[starts, stops].sum(axis=1),
+                    squares[starts, stops].sum(axis=1),
+                    activity[starts, stops].any(axis=1),
+                )
+            )
+        logits.extend(_split_logits(*scores))
+    return _pbo_result(logits, dropped_periods, qualification=_PURGE_QUALIFICATION)
+
+
+def _span_pnl(buckets: dict[int, list[tuple[int, int, float]]], start: int, stop: int, block_size: int) -> list[float]:
+    pnl = []
+    for period, fills in buckets.items():
+        if start * block_size <= period < stop * block_size:
+            eligible = [value for dependency, settlement, value in fills if start <= dependency and settlement < stop]
+            if eligible:
+                pnl.append(fsum(eligible))
+    return pnl
+
+
+def _contiguous_runs(blocks: tuple[int, ...]) -> list[tuple[int, int]]:
+    boundaries = [(a + 1, b) for a, b in pairwise(blocks) if a + 1 != b]
+    starts = [blocks[0], *(b for _, b in boundaries)]
+    stops = [*(a for a, _ in boundaries), blocks[-1] + 1]
+    return [*zip(starts, stops, strict=True), *([(0, 0)] * (_HALF_BLOCKS - len(starts)))]
+
+
+def _pbo_result(logits: list[float | None], dropped_periods: int, *, qualification: str | None = None) -> PBOResult:
     # Eq. (2.4) and section 3.1. Integrate the empirical logit distribution through zero.
     active_logits = [value for value in logits if value is not None]
-    probability = sum(value <= 0.0 for value in active_logits) / len(active_logits)
-    return PBOResult("ok", probability, tuple(logits), dropped_periods, _N_SPLITS - len(active_logits))
+    probability = sum(value <= 0.0 for value in active_logits) / len(active_logits) if active_logits else None
+    status = "ok" if active_logits else "insufficient_activity"
+    return PBOResult(
+        status, probability, tuple(logits), dropped_periods, _N_SPLITS - len(active_logits), qualification=qualification
+    )
 
 
 def _cscv_logits(

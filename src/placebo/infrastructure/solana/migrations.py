@@ -22,8 +22,13 @@ from placebo.infrastructure.solana.rpc import RpcResponseError, SolanaRpc
 _PAGE_LIMIT = 50
 _CREATION_PAGE_LIMIT = 1000
 _CREATION_PAGE_CAP = 10
-_UNAVAILABLE_BLOCK = {-32001, -32004, -32007, -32009, -32014}
+_BLOCK_STATUS_NOT_AVAILABLE_YET = -32014
+_UNAVAILABLE_BLOCK = {-32001, -32004, -32007, -32009, _BLOCK_STATUS_NOT_AVAILABLE_YET}
+# SolanaRpc already retries -32014 with backoff as a transient error; the other codes are retried here.
+_RETRIED_BY_SOURCE = _UNAVAILABLE_BLOCK - {_BLOCK_STATUS_NOT_AVAILABLE_YET}
 _UNSUPPORTED_TRANSACTION_VERSION = -32015
+_TRANSACTION_ATTEMPTS = 3
+_TRANSACTION_BACKOFF_SECONDS = 0.75
 
 
 class _Signature(TypedDict):
@@ -165,26 +170,30 @@ class SolanaMigrationSource:
             if _reusable_transaction(prepared):
                 return prepared
             self._cache.discard("transactions", hit.signature)
-        try:
-            value = self._rpc.call(
-                "getTransaction",
-                [
-                    hit.signature,
-                    {"commitment": "finalized", "encoding": "json", "maxSupportedTransactionVersion": 1},
-                ],
-            )
-        except RpcResponseError as exc:
-            if exc.code == _UNSUPPORTED_TRANSACTION_VERSION:
-                return PreparedTransaction(evidence_gaps=1)
-            if exc.code in _UNAVAILABLE_BLOCK:
-                return None
-            raise
-        if value is None:
-            return None
-        prepared = prepare_transaction(value, expected_signature=hit.signature, expected_slot=hit.slot)
-        if _reusable_transaction(prepared):
-            self._cache.put(value, "transactions", hit.signature)
-        return prepared
+        params: list[object] = [
+            hit.signature,
+            {"commitment": "finalized", "encoding": "json", "maxSupportedTransactionVersion": 1},
+        ]
+        for attempt in range(_TRANSACTION_ATTEMPTS):
+            if attempt:
+                self._rpc.sleep(_TRANSACTION_BACKOFF_SECONDS * attempt)
+            try:
+                # Count unavailable-block responses against the same limit as null results.
+                value = self._rpc.call("getTransaction", params, raise_on_codes=_RETRIED_BY_SOURCE)
+            except RpcResponseError as exc:
+                if exc.code == _UNSUPPORTED_TRANSACTION_VERSION:
+                    return PreparedTransaction(evidence_gaps=1)
+                if exc.code == _BLOCK_STATUS_NOT_AVAILABLE_YET:
+                    return None  # SolanaRpc exhausted its transient retries.
+                if exc.code not in _UNAVAILABLE_BLOCK:
+                    raise
+                continue
+            if value is not None:
+                prepared = prepare_transaction(value, expected_signature=hit.signature, expected_slot=hit.slot)
+                if _reusable_transaction(prepared):
+                    self._cache.put(value, "transactions", hit.signature)
+                return prepared
+        return None
 
     def discard_transaction_evidence(self, hit: SignatureHit) -> None:
         self._cache.discard("transactions", hit.signature)

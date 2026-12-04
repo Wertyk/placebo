@@ -15,6 +15,120 @@ Compare the manifest with the payload's `semantics` object. In the registry outp
 finalized transaction's memo matches the canonical payload, the forward window is valid, and the manifest and every
 spec hash check out against the named commit. [Evaluation semantics v1](SEMANTICS_v1.md#s15-registration-manifest)
 
+## Run a strategy
+
+From the source checkout, run the age-six control on generated candles. Both the terminal report and the JSON
+identify the cohort as synthetic.
+
+```sh
+uv run placebo run --spec specs/examples/control.json --synthetic-seed 123 --json .cache/synthetic-run.json
+```
+
+For a cached cohort, replace `--synthetic-seed 123` with `--cohort COHORT_FINGERPRINT` or
+`--cohort /path/to/cohort.npz`. The command uses the existing 24-hour acquisition ceiling and makes zero
+CoinGecko calls. Cohort archives are trusted local build artifacts. Reportable runs use 10,000 replicates.
+Use `--diagnostic --replicates N` for a shorter check. The terminal and JSON mark these runs as
+**diagnostic — not reportable**.
+
+With `--journal journal.json`, supply an object with these fields.
+
+| Field | Value |
+|---|---|
+| `entries` | Ordered array of `TrialEntry` objects with `seq`, `prev_hash`, `spec_sha256`, `status`, `cohort_fingerprint`, `semantics_hash`, and `entry_hash`. |
+| `specs` | Optional object mapping each trial's canonical spec SHA-256 to its strategy spec JSON object. The command supplies the spec from `--spec` automatically. |
+| `expected_head` | Optional checkpoint with `entry_count` and `entry_hash`. Take it from an independently trusted copy of the head. |
+
+A bare array of entries is also accepted. Use the manifest's `semantics_sha256` for `semantics_hash`.
+For entries written by the run, `cohort_fingerprint` is the **evaluation fingerprint** of the calendar grid,
+pool IDs and offsets, observed OHLC, volumes, tradeability and opening facts. It is independent of survivor
+snapshots and acquisition metadata. Run provenance includes both fingerprints. Older journal entries match
+when they carry the exact full fingerprint of the archive being evaluated. Their entry hashes are preserved.
+
+The CLI requires the current spec to appear somewhere in the chain. After verification, the run appends the current
+evaluation unless the tail already matches its spec, cohort, semantics and status. Repeats leave **N**
+unchanged. Every digest counts in N, including failed-only trials. The DSR trial variance, N_eff and PBO use
+comparable successful trials, including no-trade evaluations. Missing preimages for those trials make DSR
+`incomplete_trial_panel` and mark N_eff and PBO as subset estimates with coverage counts. A successful retry can
+supply the series. PBO needs at least 10 recomputed trials as well as enough periods and activity.
+
+Provenance records the submitted and resulting journal heads. The anchor describes the submitted head.
+It is `registered:<batch>` when a verified published payload names that head and a finalized Solana registration
+memo matches the payload's SHA-256 digest. Other submitted chains are `self_reported` with a
+`registration_unverified` or `not_registered` reason. Without a journal the anchor is `none`. The Šidák and DSR
+adjustments carry the anchor label. A matching `expected_head` confirms consistency with the submitted checkpoint.
+Files are limited to
+64 KiB for a spec and 256 KiB for a journal. A run allows up to 512 journal entries, 64 evaluated trial series
+and 43,200 five-minute bars (150 days).
+
+All series share the cohort's calendar window. A filled trade contributes its net SOL PnL at fixed notional to
+`(g0 + entry_fill_bar) // 48`. Filled entries count as activity even for write-offs and zero-PnL trades.
+Unfilled and slippage-rejected attempts still count in the placebo denominator. The final partial bucket is
+retained for PnL reconciliation and excluded from PSR, DSR, N_eff and PBO. PBO purges fills whose inclusive
+dependency interval crosses between its in-sample and out-of-sample blocks. The interval starts at the pool's
+first bar and ends at the exit fill or the last cohort bar for a write-off. For each S17 stratum, the placebo
+report shows population and tercile sizes, fallback use, and attempts exposed to a later matching window
+anywhere in the eligible ranking population.
+
+`run_id` is the lower-case SHA-256 of compact, ASCII JSON with sorted keys and separators `,` and `:`.
+The object contains `spec_sha256`, `cohort_fingerprint`, `evaluation_fingerprint`, `semantics` (the complete
+manifest), `submitted_journal_head` and `journal_head` (head objects or null), `journal_spec_hashes` (sorted
+available preimage hashes, including the current spec when a journal is present), `journal_anchor`,
+`journal_anchor_reason`, `diagnostic`, `replicates`, `git_sha`, and `source_sha256`. The process hashes the
+sources when importing `placebo` and checks the digest before each run. It records the Git revision and dirty
+flag on the first run. The digest hashes each `*.py` under `src/placebo` in sorted
+package-relative POSIX path order. For each file, feed the 8-byte big-endian path length, UTF-8 path,
+8-byte big-endian content length, and file bytes. A display-name edit preserves the canonical spec hash.
+
+For older CoinGecko archives, `coingecko_endpoints_complete` indicates whether provenance can establish all
+endpoint families used during acquisition. This includes the optional trade-range check for a late first candle.
+Run JSON includes the calendar series and the trade ledger with execution prices computed by Placebo.
+Use `--demo PATH` for an allowlisted snapshot with provenance, aggregates, the placebo histogram and evidence
+statistics. Demo exports require a reportable run.
+
+## Strategy lab
+
+Start with `uv run placebo serve` and open http://127.0.0.1:8000. Check a spec, run the honesty ladder and
+placebo test, and inspect evidence and filled trades. The HTTP API never calls CoinGecko. It uses unexpired
+local archives or a synthetic seed and runs 10,000 placebo replicates per evaluation.
+
+The lab allows two concurrent runs with a 15-second slot wait. Per IP, it allows 10 runs/minute (burst 3),
+60 checks/minute and 120 reads/minute. The run request cap is 384 KiB, with 64 KiB for the spec and 256 KiB for
+the journal. The browser starts a local journal on the first run, counts distinct specs, and exports a
+`{entries, specs}` JSON file for `placebo run --journal`. The journal holds up to 512 entries.
+Every chart and table built from market data carries CoinGecko and GeckoTerminal attribution, and Placebo's own metrics
+are labelled as computed by Placebo. The logos in `web/assets/` are CoinGecko trademarks, not covered by the MIT license.
+
+## Register a strategy from the browser
+
+Run a strategy in the lab, then open **Register on Solana**. Choose a label, a UTC report time and up to 16 journal
+strategies, then connect Phantom or another Solana Wallet Standard wallet. Registration is permanent on Solana
+mainnet, and your wallet pays the transaction fee. The memo commits to a payload hash covering the selected specs,
+report cutoff, frozen semantics, Git commit and trial journal. The registration API prepares unsigned bytes and keeps
+no copy of your input.
+
+Download the registration bundle and keep it safe. The browser saves a copy before requesting wallet approval and
+updates it with the signature after submission. Before opening the wallet prompt, the browser decodes the transaction
+and checks its memo, fee payer and 0-lamport transfer to the registry. The bundle contains the canonical payload,
+strategy preimages and trial journal. Without it, nobody, including you, can later prove what was registered.
+If 50 bundles are saved, download and remove one from the registry page before preparing another.
+
+Set `PLACEBO_WALLET_REGISTRATION=true` to enable the lab's `POST /api/registry/payload` on a clean checkout with the
+frozen v1 manifest. The default is `false`. The legacy `POST /api/registry/unsigned` used by the spike still prepares the
+DEMO payload and official batches whose preimages are committed in Git. Use a finalized Solana mainnet RPC with
+registry history back to the activation slot.
+
+## Registry page
+
+Open **Solana registry** from the lab to browse finalized memos, inspect duplicates and check which official
+batches verified. The index is cached for 60 seconds and can refresh in the background. If the RPC fails, the
+page marks the previous scan stale and can show it for up to 10 minutes from its fetch time. Opening a registry
+link or selecting a memo is read-only and never sends bundle contents. To send a bundle for verification,
+explicitly verify a saved bundle or import a bundle file. The server checks chain and source provenance, and the
+browser independently recomputes payload and strategy hashes with WebCrypto. Use HTTPS or localhost for WebCrypto.
+
+The pages load local ES modules and Alpine CSP. The lab's `registration.js` exposes its registration state factory
+on `window` before loading Alpine, and the registry registers its own Alpine component before loading the same runtime.
+
 ## Development
 
 ```sh
@@ -76,10 +190,14 @@ Listings can display WSOL on either side. An unmatched canonical pool blocks pub
 creation transaction, signature index and slot time agree it was created outside the window.
 Repeat `--authority PUBKEY` to scan additional historical withdrawal authorities.
 
-Reserve snapshots use one multi-pool call per batch of up to 50. A reported reserve at or below $1 counts as
-dead. A reserve older than 15 minutes at build time counts as unknown. Unknown statuses are recorded in the
-archive and excluded from the naive-survivors step. Replay prints the census and withholds the archive because
-the fresh listing is unavailable. Eligibility comes from finalized migrations.
+Eligibility comes from finalized migrations. Cohort completeness relies on scanning the current withdrawal authority
+and any supplied historical authorities, plus an independent CoinGecko listing cross-check with zero CoinGecko-only
+canonical pools in the window. Standard Solana RPC supplies the current authority. The archive records the scanned
+authorities and flags their history as unverified. Survivor snapshots use one multi-pool call per batch of up to 50.
+A pool survives with at least $1,000 in 24-hour USD volume. Missing, invalid, conflicting, or more than 15-minute-old
+volume counts as unknown. The archive records unknown statuses and excludes them from the naive-survivors step.
+The historical reserve rule counted reserves of $1 or less as dead. Replay prints the census and withholds the
+archive because the fresh listing is unavailable.
 
 The live run for the window above found the same 19 canonical pools in both sources, all with candles and
 zero coverage gaps. It used 51 CoinGecko HTTP attempts and 4 Solana RPC attempts.

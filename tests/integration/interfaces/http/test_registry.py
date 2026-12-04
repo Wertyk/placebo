@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import Response
 from solders.compute_budget import set_compute_unit_limit, set_compute_unit_price
 from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
@@ -17,7 +18,7 @@ from solders.transaction import Transaction
 
 from placebo.application.ports_registry import WalletInstruction
 from placebo.domain.registry.payload import MEMO_PROGRAM_ADDRESS, REGISTRY_ADDRESS, RegistrationPayload
-from placebo.interfaces.http.app import app
+from placebo.interfaces.http.app import create_app
 
 if TYPE_CHECKING:
     from tests.integration.interfaces.conftest import RegistryRpcMock
@@ -33,7 +34,15 @@ WEB = Path(__file__).resolve().parents[4] / "web"
 
 @pytest.fixture
 def client() -> TestClient:
-    return TestClient(app)
+    return TestClient(create_app())
+
+
+def _assert_error(response: Response, detail: str) -> None:
+    document = response.json()
+    assert set(document) == {"detail", "provenance", "attribution"}
+    assert document["detail"] == detail
+    assert document["provenance"]["computed_by"] == "Placebo"
+    assert document["attribution"] == []
 
 
 @pytest.fixture
@@ -87,7 +96,7 @@ def test_rejects_bad_payer_without_rpc(
 ) -> None:
     response = client.post(UNSIGNED_URL, json={"payer": payer, "payload": json.loads(payload.canonical_bytes())})
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
-    assert response.json() == {"detail": "Invalid Solana fee payer."}
+    _assert_error(response, "Invalid Solana fee payer.")
     assert registry_rpc.methods == []
 
 
@@ -97,7 +106,7 @@ def test_rejects_bad_payer_without_rpc(
 def test_rejects_bad_payload_without_echo(client: TestClient, registry_rpc: RegistryRpcMock, body: bytes) -> None:
     response = client.post(UNSIGNED_URL, content=body, headers=JSON_HEADERS)
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
-    assert response.json() == {"detail": "Invalid registration payload or request."}
+    _assert_error(response, "Invalid registration payload or request.")
     assert registry_rpc.methods == []
 
 
@@ -107,7 +116,7 @@ def test_rejects_oversize_body(client: TestClient, registry_rpc: RegistryRpcMock
     body = iter([chunk, chunk]) if chunked else chunk * 2
     response = client.post(UNSIGNED_URL, content=body, headers=JSON_HEADERS)
     assert response.status_code == HTTPStatus.CONTENT_TOO_LARGE
-    assert response.json() == {"detail": "Registration request exceeds 16 KiB."}
+    _assert_error(response, "Registration request exceeds 16 KiB.")
     assert registry_rpc.methods == []
 
 
@@ -119,7 +128,7 @@ def test_refuses_non_mainnet_rpc(
         UNSIGNED_URL, json={"payer": str(PAYER.pubkey()), "payload": json.loads(payload.canonical_bytes())}
     )
     assert response.status_code == HTTPStatus.BAD_GATEWAY
-    assert response.json() == {"detail": "Solana mainnet RPC is unavailable or returned invalid data."}
+    _assert_error(response, "Solana mainnet RPC is unavailable or returned invalid data.")
     assert registry_rpc.methods == ["getGenesisHash"]
 
 
@@ -145,7 +154,7 @@ def test_status_waits_for_finality(client: TestClient, registry_rpc: RegistryRpc
 def test_rejects_invalid_signature_without_rpc(client: TestClient, registry_rpc: RegistryRpcMock) -> None:
     response = client.get("/api/registry/sensitive-invalid/status")
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
-    assert response.json() == {"detail": "Invalid Solana transaction signature."}
+    _assert_error(response, "Invalid Solana transaction signature.")
     assert registry_rpc.methods == []
 
 

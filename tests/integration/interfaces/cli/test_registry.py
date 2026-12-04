@@ -26,7 +26,7 @@ from placebo.domain.registry.payload import MEMO_PROGRAM_ADDRESS, REGISTRY_ADDRE
 from placebo.domain.registry.record import RegistrationRecord, verify_registration
 from placebo.domain.spec.canonical import spec_sha256
 from placebo.interfaces.cli.main import app
-from placebo.interfaces.http.app import app as http_app
+from placebo.interfaces.http.app import create_app
 from placebo.interfaces.spec_input import parse_spec_json
 
 if TYPE_CHECKING:
@@ -782,7 +782,7 @@ def test_committed_journal_is_required_for_preparation_and_readback(
     if defect is not None:
         assert "journal" in result.stderr
         assert not rpc.methods
-    response = TestClient(http_app).post(
+    response = TestClient(create_app()).post(
         "/api/registry/unsigned",
         json={"payer": str(Keypair().pubkey()), "payload": json.loads(registration.canonical_bytes())},
     )
@@ -801,7 +801,7 @@ def test_wallet_prepares_real_payload_with_verified_provenance(
 ) -> None:
     if expired:
         payload = replace(payload, report_at=BLOCK_TIME, t_end=BLOCK_TIME // 300 * 300)
-    response = TestClient(http_app).post(
+    response = TestClient(create_app()).post(
         "/api/registry/unsigned",
         json={"payer": str(Keypair().pubkey()), "payload": json.loads(payload.canonical_bytes())},
     )
@@ -849,7 +849,7 @@ def test_null_journal_cannot_inflate_the_four_spec_batch_trial_count(
         assert "n_trials" in result.stderr
         assert not rpc.methods
     elif entry_point == "wallet":
-        response = TestClient(http_app).post(
+        response = TestClient(create_app()).post(
             "/api/registry/unsigned", json={"payer": str(Keypair().pubkey()), "payload": invalid}
         )
         assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
@@ -891,7 +891,7 @@ def test_preparation_refuses_an_already_finalized_payload(
         assert "signature=" not in result.stdout
         assert "unsigned_transaction_base64=" not in result.stdout
     else:
-        response = TestClient(http_app).post(
+        response = TestClient(create_app()).post(
             "/api/registry/unsigned",
             json={"payer": str(Keypair().pubkey()), "payload": json.loads(payload.canonical_bytes())},
         )
@@ -911,7 +911,7 @@ def test_only_a_finalized_matching_registration_blocks_wallet_preparation(
     mock_finalized_registration(rpc, indexed.canonical_bytes(), "nonzero" if shape == "nonzero" else "valid")
     if shape == "failed":
         rpc.index_error = rpc.transaction_error = {"InstructionError": [0, "GenericError"]}
-    response = TestClient(http_app).post(
+    response = TestClient(create_app()).post(
         "/api/registry/unsigned",
         json={"payer": str(Keypair().pubkey()), "payload": json.loads(payload.canonical_bytes())},
     )
@@ -932,7 +932,7 @@ def test_wallet_preparation_refuses_contradictory_status_for_matching_memo(
     else:
         rpc.transaction_error = error
 
-    response = TestClient(http_app).post(
+    response = TestClient(create_app()).post(
         "/api/registry/unsigned",
         json={"payer": str(Keypair().pubkey()), "payload": json.loads(payload.canonical_bytes())},
     )

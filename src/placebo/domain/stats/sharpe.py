@@ -15,7 +15,9 @@ from placebo.domain.stats._arrays import centered_pnl, finite_pnl
 _MAX_ABS_SKEWNESS = 5.0
 _MAX_RAW_KURTOSIS = 20.0
 _MIN_PERIODS = 2
-type SharpeStatus = Literal["ok", "undefined_sharpe", "undefined_variance", "insufficient_trial_sharpes"]
+type SharpeStatus = Literal[
+    "ok", "undefined_sharpe", "undefined_variance", "insufficient_trial_sharpes", "incomplete_trial_panel"
+]
 
 
 @dataclass(frozen=True, slots=True)

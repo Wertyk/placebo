@@ -6,6 +6,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from random import random
@@ -25,6 +26,7 @@ from placebo.domain.errors import (
 )
 from placebo.infrastructure.cache.sqlite_ttl import MAX_AGE_SECONDS, Payload, QueryValue, SQLiteTTLCache, request_key
 from placebo.infrastructure.coingecko.credentials import KEY_HEADER, CredentialGuard
+from placebo.infrastructure.coingecko.mappers import nonnegative_integer, normalize_json_numbers
 
 BASE_URL = "https://pro-api.coingecko.com/api/v3"
 PLAN_UNAVAILABLE = 10005
@@ -151,6 +153,9 @@ class _Result:
     plan_unavailable: bool
     payload: Payload | None
     origin_at: float
+    received_at: float
+    age_seconds: int = 0
+    date_at: float | None = None
 
 
 def _validated[T](mapper: Callable[[Payload], T], payload: Payload) -> T | None:
@@ -197,6 +202,9 @@ class CoinGeckoClient:
         self._jitter = jitter
         self._attempts = 0
         self.last_receipt_unix: float | None = None
+        self.last_received_at_unix: float | None = None
+        self.last_response_age_seconds: int | None = None
+        self.last_response_date_unix: float | None = None
         self._http = httpx.AsyncClient(
             base_url=BASE_URL,
             timeout=timeout_seconds,
@@ -239,11 +247,11 @@ class CoinGeckoClient:
         await _rate_limit.acquire(self._rpm)
         if not self._has_budget(path):
             return None
-        self._attempts += 1
         token = _in_request.set(True)
         try:
             request = self._http.build_request("GET", path, params=params)
             sent_at = self._now()
+            self._attempts += 1
             response = await self._http.send(request, stream=True)
             received_at = self._now()
             status = response.status_code
@@ -253,9 +261,9 @@ class CoinGeckoClient:
                 _rate_limit.defer(retry_wait)
             try:
                 await response.aread()
-                return self._inspect_response(response, retry_wait, sent_at)
+                return self._inspect_response(response, retry_wait, sent_at, self._now())
             except httpx.HTTPError:
-                return _Result(status, retry_wait, False, None, received_at)
+                return _Result(status, retry_wait, False, None, sent_at, received_at)
             finally:
                 await response.aclose()
         except httpx.HTTPError, httpx.InvalidURL, ValueError, OverflowError, OSError:
@@ -279,34 +287,45 @@ class CoinGeckoClient:
     @staticmethod
     def _json(response: httpx.Response) -> Payload | None:
         try:
-            payload = response.json()
-        except ValueError, RecursionError:
+            payload = normalize_json_numbers(response.json(parse_float=Decimal))
+        except ValueError, InvalidOperation, RecursionError:
             return None
         return payload if isinstance(payload, dict) else None
 
-    def _inspect_response(self, response: httpx.Response, retry_wait: float, sent_at: float) -> _Result:
+    def _inspect_response(
+        self, response: httpx.Response, retry_wait: float, sent_at: float, received_at: float
+    ) -> _Result:
         payload = self._json(response)
         error_status = payload.get("status") if payload is not None else None
         error_fields = error_status if isinstance(error_status, dict) else payload or {}
-        error_code = error_fields.get("error_code")
-        unavailable = error_code == PLAN_UNAVAILABLE or error_code == str(PLAN_UNAVAILABLE)
+        unavailable = nonnegative_integer(error_fields.get("error_code")) == PLAN_UNAVAILABLE
         safe = payload if response.is_success and not self._credential.contains(payload) else None
-        origin = self._origin_time(response, sent_at) if safe is not None else sent_at
-        return _Result(response.status_code, retry_wait, unavailable, safe, origin)
+        if safe is None:
+            return _Result(response.status_code, retry_wait, unavailable, None, sent_at, received_at)
+        age_seconds = self._response_age(response)
+        date_at = self._response_date(response)
+        # RFC 9111 corrected initial age adds the time spent waiting for the response.
+        origin = sent_at - age_seconds
+        if date_at is not None:
+            origin = min(origin, date_at)
+        return _Result(response.status_code, retry_wait, unavailable, safe, origin, received_at, age_seconds, date_at)
 
     @staticmethod
-    def _origin_time(response: httpx.Response, sent_at: float) -> float:
+    def _response_age(response: httpx.Response) -> int:
         age = response.headers.get("Age", "0").split(",", 1)[0].strip()
         if not age.isascii() or not age.isdecimal():
             raise ValueError("invalid Age header")
-        # RFC 9111 corrected initial age adds the time spent waiting for the response.
-        origin = sent_at - int(age)
-        if (date := response.headers.get("Date")) is not None:
-            when = parsedate_to_datetime(date)
-            if when.tzinfo is None:
-                raise ValueError("invalid Date header")
-            origin = min(origin, when.timestamp())
-        return origin
+        return int(age)
+
+    @staticmethod
+    def _response_date(response: httpx.Response) -> float | None:
+        date = response.headers.get("Date")
+        if date is None:
+            return None
+        when = parsedate_to_datetime(date)
+        if when.tzinfo is None:
+            raise ValueError("invalid Date header")
+        return when.timestamp()
 
     @overload
     async def get(
@@ -347,18 +366,22 @@ class CoinGeckoClient:
         if self._mode == "replay":
             raise UpstreamError(f"GET {path} (replay miss)")
 
-        payload, status, origin = await self._fetch(path, query)
+        payload, result = await self._fetch(path, query)
         mapped = payload if mapper is None else _validated(mapper, payload)
         if mapped is None:
-            raise UpstreamError(f"GET {path} (invalid response, {status})")
+            raise UpstreamError(f"GET {path} (invalid response, {result.status})")
+        origin = result.origin_at
         if origin < 0 or not 0 <= self._now() - origin <= MAX_AGE_SECONDS:
             raise UpstreamError(f"GET {path} (response origin outside 24 hours)")
         if cache is not None and (cache_min_origin_unix is None or origin >= cache_min_origin_unix):
             await asyncio.to_thread(cache.put, key, payload, origin_at=origin)
         self.last_receipt_unix = origin
+        self.last_received_at_unix = result.received_at
+        self.last_response_age_seconds = result.age_seconds
+        self.last_response_date_unix = result.date_at
         return mapped
 
-    async def _fetch(self, path: str, query: Mapping[str, QueryValue]) -> tuple[Payload, int, float]:
+    async def _fetch(self, path: str, query: Mapping[str, QueryValue]) -> tuple[Payload, _Result]:
         attempts = 1 if path == "/key" and self._reserve_usage else self._max_attempts
         for attempt in range(attempts):
             if not self._has_budget(path):
@@ -371,7 +394,7 @@ class CoinGeckoClient:
             if result.plan_unavailable:
                 raise PlanUnavailable(f"GET {path} ({result.status})")
             if result.payload is not None:
-                return result.payload, result.status, result.origin_at
+                return result.payload, result
             retryable = result.status == THROTTLED or result.status >= SERVER_ERROR
             if not retryable or attempt + 1 == attempts or not self._has_budget(path):
                 error = RateLimited if result.status == THROTTLED else UpstreamError
@@ -390,6 +413,9 @@ class CoinGeckoClient:
         mapped = _validated(mapper, hit.payload) if not self._credential.contains(hit.payload) else None
         if mapped is not None and cache.is_fresh(hit.stored_at):
             self.last_receipt_unix = hit.stored_at
+            self.last_received_at_unix = None
+            self.last_response_age_seconds = None
+            self.last_response_date_unix = None
             return mapped
         await asyncio.to_thread(cache.discard, query_key, hit)
         return None

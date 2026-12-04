@@ -194,11 +194,15 @@ def test_origin_is_preserved_in_cache(
         ) as client:
             await client.get(path, mapper=dict)
             assert client.last_receipt_unix == origin
+            assert client.last_received_at_unix == clock
+            assert client.last_response_date_unix == date
             cached = cache.lookup(request_key("GET", path, {}))
             assert cached is not None
             assert cached.stored_at == origin
             await client.get(path, mapper=dict)
             assert client.last_receipt_unix == origin
+            assert client.last_received_at_unix is None
+            assert client.last_response_date_unix is None
             assert client.attempts == 1
 
     asyncio.run(run())

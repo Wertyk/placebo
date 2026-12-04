@@ -36,6 +36,7 @@ class MigrationScan:
     unconfirmed_boundary_slots: int = 0
     boundary_rpc_calls: int = 0
     monotonicity_fallbacks: int = 0
+    authority_history_verified: bool = False
 
     @property
     def complete(self) -> bool:
@@ -210,15 +211,29 @@ def _scan_slot(
         return _read_slot(source, hits, None, bounds, coverage, index_time=index_time)
 
     calls_before = source.rpc_calls
-    # Without an index time the finalized slot time is the only independent witness for the body time, so an
-    # exhausted getBlockTime must fail the scan (retryable) instead of letting the body decide alone.
-    block_time = source.block_time(hits[0].slot)
+    try:
+        block_time = source.block_time(hits[0].slot)
+    except OnchainReadError:
+        # A prospective lower boundary remains a gap even when the finalized time lookup fails.
+        try:
+            transactions = _slot_transactions(source, hits)
+        finally:
+            _unconfirmed_boundary(source, hits, coverage)
+        body_time = _agreed_time(tx.block_time for tx in transactions.values() if tx is not None)
+        if body_time is not None and body_time < start:
+            coverage.boundary_rpc_calls += source.rpc_calls - calls_before
+            return None
+        raise
     coverage.observe_time(hits[0].slot, block_time)
     if block_time is not None and not start <= block_time < end:
         confirmed = _corroborate_boundary_with_bodies(source, hits, block_time, coverage)
         coverage.boundary_rpc_calls += source.rpc_calls - calls_before
         return confirmed
-    return _read_slot(source, hits, block_time, bounds, coverage)
+    gaps_before = coverage.unconfirmed_boundary_slots
+    result = _read_slot(source, hits, block_time, bounds, coverage)
+    if coverage.unconfirmed_boundary_slots > gaps_before:
+        coverage.boundary_rpc_calls += source.rpc_calls - calls_before
+    return result
 
 
 def _probe_slot_time(source: MigrationSource, slot: int, coverage: _Coverage) -> datetime | None:
@@ -336,6 +351,7 @@ def _read_slot(  # noqa: PLR0913
     recover_newer: bool = False,
 ) -> datetime | None:
     start, end = bounds
+    finalized_time = block_time
     transactions = _slot_transactions(source, hits)
     body_times = {tx.block_time for tx in transactions.values() if tx is not None}
     body_time = _agreed_time(body_times)
@@ -374,6 +390,13 @@ def _read_slot(  # noqa: PLR0913
                 ),
             )
         )
+    if (
+        block_time is not None
+        and block_time < start
+        and not (block_time == finalized_time or any(hit.block_time == block_time for hit in hits))
+    ):
+        _unconfirmed_boundary(source, hits, coverage)
+        return None
     if block_time is None or start <= block_time < end:
         _record_slot_migrations(hits, transactions, rejected, block_time, coverage)
     return None if conflicts and not recover_newer else block_time

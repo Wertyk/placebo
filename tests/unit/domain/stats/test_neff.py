@@ -6,7 +6,7 @@ from placebo.domain.stats.neff import effective_trial_count
 
 def test_identical_trials_have_one_effective_trial() -> None:
     sample = np.random.default_rng(42).normal(size=(200, 1))
-    assert effective_trial_count(np.repeat(sample, 10, axis=1)) == pytest.approx(1.0)
+    assert effective_trial_count(np.repeat(sample, 10, axis=1)) == 1.0
 
 
 def test_independent_trials_have_nearly_full_effective_count() -> None:

@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Literal
 
@@ -12,6 +12,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 BAR_SECONDS = 300
+COINGECKO_COHORT_MAX_AGE_SECONDS = 24 * 60 * 60
 MAX_GLOBAL_BARS = int(np.iinfo(np.int64).max)
 _BAR_NDIM = 2
 _MAX_BASE_DECIMALS = 18
@@ -49,8 +50,7 @@ class Provenance:
     snapshot_missing_pool_ids: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
-        if type(self.synthetic) is not bool or not isinstance(self.source, str) or not self.source:
-            raise ValueError("provenance requires a boolean synthetic label and a nonempty source")
+        self._validate_source()
         if self.seed is not None and type(self.seed) is not int:
             raise ValueError("provenance seed must be an integer or None")
         if not isinstance(self.params, Mapping):
@@ -63,8 +63,6 @@ class Provenance:
                 raise ValueError("provenance float params must be finite")
         if not isinstance(self.fingerprint, str):
             raise ValueError("provenance fingerprint must be a string")
-        if type(self.candle_provider) is not str or self.candle_provider not in ("coingecko", "synthetic", "fixture"):
-            raise ValueError("invalid candle_provider")
         acquired = self.acquired_at_unix
         if acquired is None:
             if self.is_coingecko:
@@ -77,6 +75,17 @@ class Provenance:
             _validate_pool_ids(missing, "snapshot_missing_pool_ids")
             object.__setattr__(self, "snapshot_missing_pool_ids", tuple(sorted(missing)))
         object.__setattr__(self, "params", MappingProxyType(params))
+
+    def _validate_source(self) -> None:
+        if type(self.synthetic) is not bool or not isinstance(self.source, str) or not self.source:
+            raise ValueError("provenance requires a boolean synthetic label and a nonempty source")
+        if type(self.candle_provider) is not str or self.candle_provider not in ("coingecko", "synthetic", "fixture"):
+            raise ValueError("invalid candle_provider")
+        synthetic_source = self.source.casefold().startswith("synthetic")
+        if not self.synthetic and (self.candle_provider == "synthetic" or synthetic_source):
+            raise ValueError("contradictory synthetic provenance labels")
+        if self.synthetic and self.is_coingecko:
+            raise ValueError("contradictory synthetic provenance labels")
 
     @property
     def is_coingecko(self) -> bool:
@@ -102,6 +111,11 @@ class Cohort:
     bars after death. Opening reserves are fixed at migration, in effective
     WSOL lamports and raw base token units.
 
+    For CoinGecko cohorts with the provenance parameter
+    ``survivor_volume_24h_usd``, alive_now is true when the pool's fresh
+    build-time 24-hour USD volume meets or exceeds that threshold ($1,000).
+    Unknown snapshots are false and listed in provenance.snapshot_missing_pool_ids.
+
     WARNING: alive_now is a snapshot for the naive-survivors ladder step
     only. NEVER use it for historical eligibility, features, signals or fills.
     """
@@ -123,6 +137,7 @@ class Cohort:
     base_decimals: NDArray[np.int64]
     mayhem: NDArray[np.bool_]
     provenance: Provenance
+    evaluation_fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
         self._validate_grid()
@@ -154,6 +169,7 @@ class Cohort:
         if self.provenance.fingerprint and self.provenance.fingerprint != fingerprint:
             raise ValueError("cohort fingerprint does not match its arrays and metadata")
         object.__setattr__(self, "provenance", replace(self.provenance, fingerprint=fingerprint))
+        object.__setattr__(self, "evaluation_fingerprint", _evaluation_fingerprint(self))
 
     @property
     def t_end_unix(self) -> int:
@@ -254,4 +270,21 @@ def compute_fingerprint(cohort: Cohort) -> str:
     for _, array in arrays:
         canonical = np.ascontiguousarray(array, dtype=array.dtype.newbyteorder("<"))
         digest.update(canonical.reshape(-1).data)
+    return digest.hexdigest()
+
+
+def _evaluation_fingerprint(cohort: Cohort) -> str:
+    """Hash the grid, observed bars and opening facts used by historical evaluation."""
+    metadata = ("evaluation/v1", cohort.t0_unix, cohort.n_global, cohort.pool_ids)
+    encoded = json.dumps(metadata, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    digest = hashlib.sha256(len(encoded).to_bytes(8, "little"))
+    digest.update(encoded)
+    for name in (*_POOL_INT_FIELDS, "mayhem", *_PRICE_FIELDS, "volume_usd", "tradeable"):
+        array = getattr(cohort, name)
+        canonical = np.asarray(array, dtype=array.dtype.newbyteorder("<"), order="C")
+        if canonical.ndim == _BAR_NDIM:
+            for row, n_bars in zip(canonical, cohort.n_bars, strict=True):
+                digest.update(row[:n_bars].data)
+        else:
+            digest.update(canonical.data)
     return digest.hexdigest()

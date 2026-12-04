@@ -1,0 +1,665 @@
+"""Public HTTP models and adapters for the application result."""
+
+import json
+from collections.abc import Mapping
+from dataclasses import asdict, fields
+from datetime import UTC, datetime, timedelta
+from math import isfinite
+from typing import Annotated, Literal, Self
+from urllib.parse import quote
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    PlainSerializer,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+
+from placebo.application.use_cases.record_demo import ladder_step_details, normalized_spec_document
+from placebo.application.use_cases.run_strategy import (
+    CalendarGrid,
+    JournalAnchorReason,
+    RunCounts,
+    RunResult,
+    SemanticsManifest,
+)
+from placebo.domain.cohort.model import BAR_SECONDS, COINGECKO_COHORT_MAX_AGE_SECONDS
+from placebo.domain.engine.ladder import BreakEvenStatus, StepLabel
+from placebo.domain.journal.chain import JournalHead, TrialEntry
+from placebo.domain.semantics.reference_v1 import Trade
+from placebo.domain.semantics.version import PLACEBO_B
+from placebo.domain.stats.pbo import PBOStatus
+from placebo.domain.stats.placebo import StratumDisclosure
+from placebo.domain.stats.sharpe import SharpeStatus
+from placebo.interfaces.run_output import _modeled_trade
+from placebo.interfaces.schemas.spec import ExecutionSchema, NonnegativeInt, PositiveInt, StrategySpecSchema
+
+type Label = Literal["real", "synthetic"]
+
+
+class FingerprintCohort(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    fingerprint: Annotated[str, Field(pattern=r"^[a-fA-F0-9]{64}$")]
+
+
+class SyntheticCohort(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    synthetic_seed: Annotated[int, Field(ge=0, lt=2**32)]
+
+
+class RunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    spec: dict[str, JsonValue]
+    cohort: FingerprintCohort | SyntheticCohort
+    journal: dict[str, JsonValue] | list[JsonValue] | None = None
+
+    @property
+    def reference(self) -> str | int:
+        return (
+            self.cohort.fingerprint.lower()
+            if isinstance(self.cohort, FingerprintCohort)
+            else self.cohort.synthetic_seed
+        )
+
+
+class Attribution(BaseModel):
+    text: str
+    url: str
+
+
+MARKET_ATTRIBUTION = (
+    Attribution(text="Powered by CoinGecko API", url="https://www.coingecko.com/en/api"),
+    Attribution(text="On-chain data provided by GeckoTerminal", url="https://www.geckoterminal.com"),
+)
+
+
+def attribution(label: Label) -> tuple[Attribution, ...]:
+    return MARKET_ATTRIBUTION if label == "real" else ()
+
+
+class Provenance(BaseModel):
+    computed_by: Literal["Placebo"] = "Placebo"
+    semantics_version: str
+    git_sha: str | None
+    dirty: bool | None
+
+
+class RunMetadata(Provenance):
+    label: Label
+    run_id: str
+    spec_sha256: str
+    cohort_fingerprint: str
+    semantics: SemanticsManifest
+    source_sha256: str
+    coingecko_endpoints: tuple[str, ...]
+    coingecko_dispatched_endpoints: tuple[str, ...]
+    coingecko_calls: int
+    coingecko_endpoints_complete: bool
+    fetched_at: int | float | None
+    expires_at: int | float | None
+    submitted_journal_head: JournalHead | None
+    journal_head: JournalHead | None
+    journal_spec_hashes: tuple[str, ...]
+    evaluation_fingerprint: str
+    journal_anchor: str
+    journal_anchor_reason: str | None
+    diagnostic: bool
+    status: str
+
+
+class LedgerMetadata(Provenance):
+    run_id: str
+    label: Label
+    cohort_fingerprint: str
+
+
+class Envelope[P: Provenance = Provenance](BaseModel):
+    provenance: P
+    attribution: tuple[Attribution, ...] = ()
+
+
+class ErrorResponse(Envelope):
+    detail: str | dict[str, str]
+
+
+class NormalizedResponse(Envelope):
+    spec: dict[str, JsonValue]
+    canonical_bytes: str
+    spec_sha256: str
+    spec_name: str | None
+    semantics: SemanticsManifest
+
+
+class SchemaResponse(Envelope):
+    schema_document: dict[str, JsonValue] = Field(serialization_alias="schema")
+
+
+class SpecExample(BaseModel):
+    file: str
+    name: str
+    spec: dict[str, JsonValue]
+
+
+class ExamplesResponse(Envelope):
+    examples: list[SpecExample]
+
+
+class CohortSummaryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    fingerprint: str
+    label: Label
+    window_start: int
+    window_end: int
+    acquired_at: int | float | None
+    expires_at: int | float | None
+    pools_with_candles: int
+    survivors: int
+    dead: int
+    no_trade_pools: int
+
+
+class RateResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    per_minute: int
+    burst: int
+
+
+class LimitsResponse(BaseModel):
+    rates: dict[str, RateResponse]
+    run_slots: int
+    run_wait_seconds: float
+    max_spec_bytes: int
+    max_run_bytes: int
+    max_journal_bytes: int
+    max_journal_entries: int
+    max_recomputed_trials: int
+    max_calendar_bars: int
+    max_demo_bytes: int
+    max_registry_bytes: int
+    max_registry_payload_bytes: int
+    max_registry_verify_bytes: int
+    max_registration_specs: int
+    registry_ttl_seconds: int
+    registry_stale_seconds: int
+    max_trades_page_size: int
+    run_store_capacity: int
+    run_store_ttl_seconds: float
+
+
+class WalletRegistrationStatus(BaseModel):
+    enabled: bool = False
+    git_commit: str | None = None
+    reason: str | None = None
+
+
+class StatusResponse(Envelope):
+    source_sha256: str | None
+    semantics: SemanticsManifest | None
+    wallet_registration: WalletRegistrationStatus
+    PLACEBO_B: int
+    limits: LimitsResponse
+    cohorts: list[CohortSummaryResponse]
+    coingecko_calls: Literal[0] = 0
+    note: str = "The HTTP API never calls CoinGecko."
+
+
+class Verdict(BaseModel):
+    status: Literal[
+        "inconclusive", "edge_survives_placebo", "beats_placebo_unprofitable", "indistinguishable_from_luck"
+    ]
+    reason: str | None = None
+    text: str
+
+
+class ReportModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class Assumption(ReportModel):
+    key: str
+    value: str | int
+    source: str
+
+
+class LadderStepResponse(ReportModel):
+    label: StepLabel
+    mean_pnl_sol: float | None
+    mean_fraction_of_notional: float | None
+    total_pnl_sol: float | None
+    attempts: int
+    decisions: int
+    filled: int
+    unfilled: int
+    slippage_rejected: int
+    written_off: int
+    censored: int
+    pools_excluded: int
+    assumptions: list[Assumption]
+
+
+class StrataSummary(BaseModel):
+    count: int
+    fallback_count: int
+    fallback_strata: tuple[StratumDisclosure, ...]
+    truncated: bool
+
+
+class HistogramResponse(ReportModel):
+    bin_edges: list[float | None]
+    counts: list[int]
+
+
+class MinimumDetectableEffect(ReportModel):
+    sol_per_attempt: float | None
+    fraction_of_notional: float | None
+    sidak_alpha: float | None
+    sidak_sol_per_attempt: float | None
+    sidak_fraction_of_notional: float | None
+    method: Literal["normal approximation"]
+
+
+class PlaceboSummary(ReportModel):
+    t_obs: float | None
+    n_attempts: int
+    replicates: int
+    n_trials: int
+    p_value: float | None
+    adjusted_p_value: float | None
+    mde: MinimumDetectableEffect | None
+    degenerate_null: bool
+    raw_significance_unattainable: bool
+    adjusted_significance_unattainable: bool
+    histogram: HistogramResponse
+    collisions: int
+    collision_rate: float | None
+    status: str | None
+    null_description: str
+    later_matching_attempts: int
+    later_matching_share: float | None
+    sidak_journal_anchor: str
+
+
+class PlaceboResponse(PlaceboSummary):
+    seed: str
+    strata: StrataSummary
+
+
+class CostSensitivityResponse(ReportModel):
+    mean_at_zero: float | None
+    mean_at_one: float | None
+    mean_at_two: float | None
+    break_even_multiple: float | None
+    break_even_status: BreakEvenStatus
+
+
+class LadderResponse(ReportModel):
+    steps: Annotated[list[LadderStepResponse], Field(min_length=3, max_length=3)]
+    cost_sensitivity: CostSensitivityResponse
+    no_trade_pool_count: int
+
+
+class EvidenceResponse(BaseModel):
+    moments: dict[str, JsonValue]
+    psr: dict[str, JsonValue]
+    dsr: dict[str, JsonValue]
+    n_trials: int
+    n_recomputed: int
+    n_eff: float | None
+    n_eff_status: str
+    pbo: dict[str, JsonValue]
+    excluded_partial_bars: int
+    subset_estimate: bool
+    covered_digests: int
+    missing_digests: int
+    dsr_journal_anchor: str
+
+
+class JournalDocument(BaseModel):
+    entries: tuple[TrialEntry, ...]
+    specs: dict[str, dict[str, JsonValue]]
+
+
+class JournalResponse[P: Provenance = Provenance](Envelope[P]):
+    journal_out: JournalDocument
+
+
+class TradesLink(BaseModel):
+    count: int
+    url: str
+
+
+class RunResponse(JournalResponse[RunMetadata]):
+    label: Label
+    spec_name: str | None
+    spec_sha256: str
+    verdict: Verdict
+    ladder: LadderResponse
+    placebo: PlaceboResponse
+    evidence: EvidenceResponse
+    counts: RunCounts
+    calendar: CalendarGrid
+    series: dict[str, JsonValue]
+    trades: TradesLink
+    non_finite: dict[str, Literal["non_finite"]] = {}
+
+
+type Sha256 = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class RecordedExecution(ExecutionSchema):
+    latency_bars: PositiveInt = Field()
+    priority_fee_lamports: NonnegativeInt = Field()
+
+
+class RecordedSpec(StrategySpecSchema):
+    exec: RecordedExecution
+
+
+class RecordedSemantics(ReportModel):
+    semantics_version: str
+    semantics_sha256: Sha256
+    reference_sha256: Sha256
+    version_sha256: Sha256
+    spec_schema_sha256: Sha256
+    canonicalizer_sha256: Sha256
+
+
+class RecordedJournalHead(ReportModel):
+    entry_count: int
+    entry_hash: Sha256
+
+
+class RecordedProvenance(ReportModel):
+    label: Label
+    run_id: Sha256
+    spec_sha256: Sha256
+    cohort_fingerprint: Sha256
+    evaluation_fingerprint: Sha256
+    journal_anchor: str
+    journal_anchor_reason: JournalAnchorReason | None
+    diagnostic: bool
+    status: Literal["ok"]
+    git_sha: str
+    dirty: bool
+    source_sha256: Sha256
+    coingecko_endpoints: list[str]
+    coingecko_dispatched_endpoints: list[str]
+    coingecko_calls: int
+    coingecko_endpoints_complete: bool
+    fetched_at: int | float | None
+    expires_at: int | float | None
+    journal_spec_hashes: list[Sha256]
+    semantics: RecordedSemantics
+    submitted_journal_head: RecordedJournalHead | None
+    journal_head: RecordedJournalHead | None
+
+    @model_validator(mode="after")
+    def check_label(self) -> Self:
+        expiry = None if self.fetched_at is None else self.fetched_at + COINGECKO_COHORT_MAX_AGE_SECONDS
+        if self.expires_at != expiry or (self.label == "real" and expiry is None):
+            raise ValueError("Invalid recording acquisition timestamps")
+        if self.label == "synthetic" and (
+            self.coingecko_endpoints
+            or self.coingecko_dispatched_endpoints
+            or self.coingecko_calls
+            or not self.coingecko_endpoints_complete
+        ):
+            raise ValueError("Synthetic recording contains CoinGecko activity")
+        return self
+
+
+class RecordedStratum(ReportModel):
+    launch_bucket: int
+    age: int
+    population_size: int
+    tercile_sizes: Annotated[list[int], Field(min_length=3, max_length=3)]
+    used_fallback: bool
+    attempts: int
+    later_matching_attempts: int
+
+
+class RecordedPlacebo(PlaceboSummary):
+    seed: Annotated[int, Field(ge=0, lt=2**64), PlainSerializer(str, return_type=str, when_used="json")]
+    strata: list[RecordedStratum]
+
+
+class RecordedMoments(ReportModel):
+    n_periods: int
+    sharpe: float | None
+    skewness: float | None
+    kurtosis: float | None
+    degenerate: bool
+
+
+class RecordedSharpe(ReportModel):
+    probability: float | None
+    benchmark: float | None
+    moments_unstable: bool
+    status: SharpeStatus
+
+
+class RecordedPBO(ReportModel):
+    status: PBOStatus
+    probability: float | None
+    dropped_periods: int
+    inactive_is_splits: int
+    qualification: str | None
+    subset_estimate: bool
+    covered_digests: int
+    missing_digests: int
+
+
+class RecordedEvidence(ReportModel):
+    n_trials: int
+    n_recomputed: int
+    n_eff: float | None
+    n_eff_status: Literal["ok", "insufficient_series", "insufficient_periods"]
+    excluded_partial_bars: int
+    subset_estimate: bool
+    covered_digests: int
+    missing_digests: int
+    dsr_journal_anchor: str
+    moments: RecordedMoments
+    psr: RecordedSharpe
+    dsr: RecordedSharpe
+    pbo: RecordedPBO
+
+
+class RecordedCounts(ReportModel):
+    pools_with_candles: int
+    no_trade_pools: int
+    survivors: int
+    unknown_snapshots: int | None
+    decisions: int
+    attempts: int
+    filled: int
+    unfilled: int
+    slippage_rejected: int
+    written_off: int
+    censored: int
+
+
+class RecordedPayload[P: RecordedProvenance = RecordedProvenance](ReportModel):
+    spec_name: str | None
+    spec_sha256: Sha256
+    spec: RecordedSpec
+    recorded_at: str
+    provenance: P
+    ladder: LadderResponse
+    placebo: RecordedPlacebo
+    evidence: RecordedEvidence
+    counts: RecordedCounts
+
+    @field_validator("recorded_at")
+    @classmethod
+    def check_recorded_at(cls, value: str) -> str:
+        if datetime.fromisoformat(value).utcoffset() != timedelta(0):
+            raise ValueError("Recording time must be in UTC")
+        return value
+
+    @model_validator(mode="after")
+    def check_reportability(self) -> Self:
+        if self.provenance.diagnostic or self.placebo.replicates != PLACEBO_B:
+            raise ValueError("Recording is not reportable")
+        return self
+
+
+class RecordedMetadata(RecordedProvenance):
+    computed_by: Literal["Placebo"] = "Placebo"
+    semantics_version: str
+
+
+class RecordedResponse(RecordedPayload[RecordedMetadata]):
+    label: Label
+    verdict: Verdict
+    attribution: tuple[Attribution, ...]
+    recorded: Literal[True] = True
+    non_finite: dict[str, Literal["non_finite"]] = Field(default_factory=dict)
+
+    @field_serializer("spec")
+    def serialize_spec(self, spec: RecordedSpec) -> dict[str, object]:
+        return spec.model_dump(exclude_unset=True)
+
+
+class TradeRow(BaseModel):
+    pool_id: str
+    geckoterminal_url: str | None
+    entry_fill_time: datetime
+    exit_fill_time: datetime | None
+    outcome: str
+    execution_prices_computed_by: Literal["Placebo"] = "Placebo"
+    entry_price: float
+    exit_price: float | None
+    tokens: float
+    entry_fee_sol: float
+    exit_fee_sol: float
+    pool_fee_sol: float
+    entry_base_fee_sol: float
+    exit_base_fee_sol: float
+    entry_priority_fee_sol: float
+    exit_priority_fee_sol: float
+    net_pnl_sol: float
+
+
+class TradeLedger(BaseModel):
+    provenance: LedgerMetadata
+    rows: tuple[TradeRow, ...]
+
+
+class TradesResponse(Envelope[LedgerMetadata]):
+    offset: int
+    limit: int
+    total: int
+    rows: tuple[TradeRow, ...]
+
+
+MAX_FALLBACK_STRATA = 50
+
+
+def run_metadata(result: RunResult) -> RunMetadata:
+    metadata = result.provenance
+    return RunMetadata.model_validate({**asdict(metadata), "semantics_version": metadata.semantics.semantics_version})
+
+
+def compact_json(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def journal_document(entries: tuple[TrialEntry, ...], specs: object) -> JournalDocument:
+    return JournalDocument.model_validate({"entries": entries, "specs": specs})
+
+
+def run_journal(result: RunResult, preimages: dict[str, JsonValue]) -> JournalDocument:
+    if result.journal is None:
+        raise RuntimeError("recorded run is missing its journal")
+    entries = tuple(row.entry for row in result.journal.entries)
+    return journal_document(
+        entries, {**preimages, result.provenance.spec_sha256: normalized_spec_document(result.spec)}
+    )
+
+
+def run_report(result: RunResult) -> dict[str, object]:
+    placebo = result.placebo
+    fallback = tuple(row for row in placebo.strata if row.used_fallback)
+    anchor = result.provenance.journal_anchor
+    return {
+        "ladder": {
+            "steps": [{**asdict(step), **ladder_step_details(step, result.spec)} for step in result.ladder.steps],
+            "cost_sensitivity": asdict(result.ladder.cost_sensitivity),
+            "no_trade_pool_count": result.ladder.no_trade_pool_count,
+        },
+        "placebo": {
+            **{
+                field.name: getattr(placebo, field.name)
+                for field in fields(placebo)
+                if field.name not in {"replicate_means", "strata", "mde", "histogram", "seed"}
+            },
+            "seed": str(placebo.seed),
+            "mde": asdict(placebo.mde) if placebo.mde is not None else None,
+            "histogram": asdict(placebo.histogram),
+            "strata": StrataSummary(
+                count=len(placebo.strata),
+                fallback_count=len(fallback),
+                fallback_strata=fallback[:MAX_FALLBACK_STRATA],
+                truncated=len(fallback) > MAX_FALLBACK_STRATA,
+            ),
+            "sidak_journal_anchor": anchor,
+        },
+        "evidence": {**asdict(result.evidence), "dsr_journal_anchor": anchor},
+        "counts": result.counts,
+        "calendar": result.calendar,
+        "series": asdict(result.series),
+    }
+
+
+def finite_report(report: Mapping[str, object]) -> dict[str, object]:
+    """Record the paths of non-finite results alongside their JSON nulls."""
+    statuses = {}
+
+    def visit(value: object, path: str) -> object:
+        if isinstance(value, float) and not isfinite(value):
+            statuses[path] = "non_finite"
+            return None
+        if isinstance(value, dict):
+            return {key: visit(item, f"{path}.{key}") for key, item in value.items()}
+        if isinstance(value, (tuple, list)):
+            return [visit(item, f"{path}[{index}]") for index, item in enumerate(value)]
+        return value
+
+    clean = {key: visit(item, key) for key, item in report.items()}
+    return {**clean, "non_finite": statuses}
+
+
+def build_ledger(result: RunResult, metadata: RunMetadata) -> TradeLedger:
+    rows = []
+    for attempt in result.strategy.attempts:
+        trade = attempt.settlement
+        if not isinstance(trade, Trade):
+            continue
+        launch = attempt.global_decision_bar - attempt.decision_bar
+        t0 = result.calendar.t0_unix + launch * BAR_SECONDS
+        rows.append(
+            TradeRow.model_validate(
+                {
+                    **_modeled_trade(trade),
+                    "entry_fill_time": datetime.fromtimestamp(t0 + trade.entry_fill_bar * BAR_SECONDS, UTC),
+                    "exit_fill_time": (
+                        datetime.fromtimestamp(t0 + trade.exit_fill_bar * BAR_SECONDS, UTC)
+                        if trade.exit_fill_bar is not None
+                        else None
+                    ),
+                    "geckoterminal_url": (
+                        f"https://www.geckoterminal.com/solana/pools/{quote(trade.pool_id, safe='')}"
+                        if metadata.label == "real"
+                        else None
+                    ),
+                    "pool_fee_sol": trade.entry_fee_sol + trade.exit_fee_sol,
+                }
+            )
+        )
+    rows.sort(key=lambda row: row.entry_fill_time)
+    return TradeLedger(provenance=LedgerMetadata.model_validate(metadata.model_dump()), rows=tuple(rows))

@@ -1,12 +1,20 @@
 import json
 import subprocess
 import sys
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
+from lzma import LZMAError
+from os import utime
 from pathlib import Path
 from selectors import EVENT_READ, DefaultSelector
+from struct import pack
 from threading import Event
+from tokenize import TokenError
+from typing import IO, Literal
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, BadZipFile, ZipExtFile, ZipFile, ZipInfo
 
 import numpy as np
 import pytest
@@ -15,15 +23,18 @@ from typer.testing import CliRunner
 from placebo.domain.cohort.model import COHORT_ARRAY_FIELDS, Provenance
 from placebo.infrastructure.storage import npz_cohort_store
 from placebo.infrastructure.storage.npz_cohort_store import load_cohort, save_cohort
+from placebo.infrastructure.storage.run_cohort_loader import load_run_cohort
 from placebo.infrastructure.synthetic.generator import SyntheticParams, generate_cohort
 from placebo.interfaces.cli.main import app
+
+_EXPIRY_MEMBER = "placebo-expiry-v1.bin"
 
 
 @pytest.fixture
 def cohort_file(tmp_path: Path) -> Path:
     params = SyntheticParams(n_pools=5, n_global=12, min_pool_bars=8, max_pool_bars=12, mayhem_share=0.6)
     cohort, _ = generate_cohort(params, seed=45)
-    path = tmp_path / "cohort.npz"
+    path = tmp_path / f"{cohort.provenance.fingerprint}.npz"
     save_cohort(path, cohort)
     return path
 
@@ -41,6 +52,524 @@ def test_round_trip(cohort_file: Path) -> None:
         assert not data.flags.writeable
 
 
+@pytest.mark.parametrize("used_recorded", [False, True])
+@pytest.mark.parametrize("dispatched_recorded", [False, True])
+def test_run_uses_recorded_coin_gecko_endpoints(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch, used_recorded: bool, dispatched_recorded: bool
+) -> None:
+    cohort = load_cohort(cohort_file)
+    acquired = 1_800_000_000
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: acquired)
+    listing = "/onchain/pools/megafilter"
+    chart = "/onchain/networks/solana/pools/{pool}/ohlcv/minute"
+    snapshot = "/onchain/networks/solana/pools/multi/{addresses}"
+    params: dict[str, str | int] = {"trade_range_checked": 0}
+    if used_recorded:
+        params["coingecko_endpoints"] = json.dumps([chart, listing], separators=(",", ":"))
+    if dispatched_recorded:
+        params["coingecko_dispatched_endpoints"] = json.dumps([snapshot, chart, listing], separators=(",", ":"))
+    archive = replace(
+        cohort,
+        provenance=Provenance(
+            False, "solana-mainnet-pump-migrations+coingecko", None, params, "coingecko", acquired_at_unix=acquired
+        ),
+    )
+    save_cohort(cohort_file, archive)
+
+    loaded = load_run_cohort(str(cohort_file))
+
+    assert loaded.coingecko_endpoints_complete is (used_recorded and dispatched_recorded)
+    assert loaded.coingecko_endpoints == ((chart, listing) if used_recorded else ())
+    assert loaded.coingecko_dispatched_endpoints == ((snapshot, chart, listing) if dispatched_recorded else ())
+
+
+@pytest.fixture
+def materialized_arrays(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    members: list[str] = []
+    read_array = np.lib.format.read_array
+
+    def observe_read(
+        stream: ZipExtFile,
+        allow_pickle: bool = False,
+        pickle_kwargs: dict[str, object] | None = None,
+        *,
+        max_header_size: int = 10_000,
+    ) -> np.ndarray:
+        if stream.name != "metadata.npy":
+            members.append(stream.name)
+        return read_array(stream, allow_pickle, pickle_kwargs, max_header_size=max_header_size)
+
+    monkeypatch.setattr(np.lib.format, "read_array", observe_read)
+    return members
+
+
+def test_run_rejects_oversized_calendar_before_materializing_cohort_arrays(
+    cohort_file: Path, materialized_arrays: list[str]
+) -> None:
+    with np.load(cohort_file, allow_pickle=False) as archive:
+        contents = dict(archive)
+    metadata = json.loads(contents["metadata"].item())
+    metadata["n_global"] = 43_201
+    contents["metadata"] = np.array(json.dumps(metadata))
+    np.savez_compressed(cohort_file, **contents)
+    materialized_arrays.clear()
+
+    with pytest.raises(ValueError, match="calendar exceeds 43200 five-minute bars"):
+        load_run_cohort(str(cohort_file))
+    assert materialized_arrays == []
+
+
+@pytest.mark.parametrize(
+    ("n_pools", "n_bars", "message"),
+    [(50_001, 4, "pool count exceeds 50000"), (1, 43_201, "calendar exceeds 43200")],
+)
+def test_save_rejects_cohort_outside_reader_limits(tmp_path: Path, n_pools: int, n_bars: int, message: str) -> None:
+    params = SyntheticParams(n_pools=n_pools, n_global=n_bars, min_pool_bars=n_bars, max_pool_bars=n_bars)
+    cohort, _ = generate_cohort(params, seed=45)
+    path = tmp_path / "oversized.npz"
+
+    with pytest.raises(ValueError, match=message):
+        save_cohort(path, cohort)
+
+    assert not path.exists()
+
+
+def test_save_checks_total_uncompressed_size_before_replacing_target(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = load_cohort(cohort_file)
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: 1_800_000_000.0)
+    save_cohort(cohort_file, cohort)
+    previous = cohort_file.read_bytes()
+    with ZipFile(cohort_file) as archive:
+        total = sum(member.file_size for member in archive.infolist())
+    monkeypatch.setattr(npz_cohort_store, "_MAX_ARCHIVE_UNCOMPRESSED_BYTES", total - 1)
+
+    with pytest.raises(ValueError, match="uncompressed size exceeds"):
+        save_cohort(cohort_file, cohort)
+
+    assert cohort_file.read_bytes() == previous
+    assert list(cohort_file.parent.glob("*.npz")) == [cohort_file]
+
+
+@pytest.fixture(scope="module")
+def large_no_trade_census() -> tuple[str, ...]:
+    return tuple(f"pool-{index:039d}" for index in range(180_000))
+
+
+def test_save_rejects_180000_no_trade_ids_when_metadata_exceeds_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, large_no_trade_census: tuple[str, ...]
+) -> None:
+    generated, _ = generate_cohort(SyntheticParams(n_pools=1), seed=45)
+    acquired = 1_800_000_000.0
+    cohort = replace(
+        generated,
+        provenance=Provenance(
+            False,
+            "CoinGecko",
+            None,
+            {},
+            "coingecko",
+            acquired_at_unix=acquired,
+            no_trade_pool_ids=large_no_trade_census,
+        ),
+    )
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: acquired)
+    path = tmp_path / "oversized.npz"
+
+    with pytest.raises(ValueError, match="metadata exceeds the uncompressed size limit"):
+        save_cohort(path, cohort)
+
+    assert not path.exists()
+
+
+def test_purge_removes_oversized_headerless_archive_with_recent_mtime(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch, large_no_trade_census: tuple[str, ...]
+) -> None:
+    with np.load(cohort_file, allow_pickle=False) as archive:
+        arrays = {name: archive[name] for name in COHORT_ARRAY_FIELDS}
+        metadata = json.loads(archive["metadata"].item())
+    acquired = 1_800_000_000.0
+    metadata["provenance"].update(
+        synthetic=False,
+        source="CoinGecko",
+        candle_provider="coingecko",
+        acquired_at_unix=acquired,
+        no_trade_pool_ids=large_no_trade_census,
+    )
+    np.savez_compressed(cohort_file, metadata=np.array(json.dumps(metadata, separators=(",", ":"))), **arrays)
+    with ZipFile(cohort_file) as archive:
+        assert archive.getinfo("metadata.npy").file_size > 32 * 1024**2
+    utime(cohort_file, (acquired + 23 * 3600, acquired + 23 * 3600))
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: acquired + 25 * 3600)
+    with pytest.raises(ValueError, match="metadata exceeds the uncompressed size limit"):
+        load_cohort(cohort_file)
+
+    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 1
+    assert not cohort_file.exists()
+
+
+@pytest.mark.parametrize("compression", [ZIP_STORED, ZIP_DEFLATED, ZIP_BZIP2, ZIP_LZMA])
+def test_header_only_purge_reads_only_the_bounded_expiry_member(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch, compression: int
+) -> None:
+    cohort = load_cohort(cohort_file)
+    acquired = 1_800_000_000.0
+    real = replace(
+        cohort,
+        provenance=Provenance(False, "CoinGecko", None, {}, "coingecko", acquired_at_unix=acquired),
+    )
+    age = 86_400
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: acquired + age)
+    save_cohort(cohort_file, real)
+    with ZipFile(cohort_file) as archive:
+        first = archive.infolist()[0]
+        assert first.filename == _EXPIRY_MEMBER
+        contents = {name: archive.read(name) for name in archive.namelist() if name != "metadata.npy"}
+    with ZipFile(cohort_file, "w", compression=compression) as archive:
+        for name, payload in contents.items():
+            archive.writestr(name, payload)
+
+    opens: list[str] = []
+    reads: list[tuple[str, int]] = []
+    open_member = ZipFile.open
+    read_member = ZipExtFile.read
+
+    def observe_open(
+        archive: ZipFile,
+        name: str | ZipInfo,
+        mode: Literal["r", "w"] = "r",
+        pwd: bytes | None = None,
+        *,
+        force_zip64: bool = False,
+    ) -> IO[bytes]:
+        opens.append(name.filename if isinstance(name, ZipInfo) else name)
+        return open_member(archive, name, mode, pwd, force_zip64=force_zip64)
+
+    def observe_read(stream: ZipExtFile, n: int = -1) -> bytes:
+        reads.append((stream.name, n))
+        return read_member(stream, n)
+
+    monkeypatch.setattr(ZipFile, "open", observe_open)
+    monkeypatch.setattr(ZipExtFile, "read", observe_read)
+    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 0
+    age += 1
+    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 1
+    assert not cohort_file.exists()
+    assert set(opens) == {_EXPIRY_MEMBER}
+    assert reads == [(name, 9) for name in opens]
+
+
+def test_purge_uses_provenance_for_headerless_archives_regardless_of_mtime(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_800_000_000.0
+    past = now - 86_401
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
+    with np.load(cohort_file, allow_pickle=False) as archive:
+        arrays = {name: archive[name] for name in COHORT_ARRAY_FIELDS}
+        metadata = json.loads(archive["metadata"].item())
+    np.savez_compressed(cohort_file, metadata=np.array(json.dumps(metadata)), **arrays)
+    utime(cohort_file, (past, past))
+    metadata["provenance"].update(synthetic=False, source="CoinGecko", candle_provider="coingecko")
+    metadata["saved_at_unix"] = past
+    unknown = cohort_file.with_name("a" * 64 + ".npz")
+    np.savez_compressed(unknown, metadata=np.array(json.dumps(metadata)), **arrays)
+    utime(unknown, (now, now))
+    metadata["provenance"]["acquired_at_unix"] = now
+    coingecko = cohort_file.with_name("b" * 64 + ".npz")
+    np.savez_compressed(coingecko, metadata=np.array(json.dumps(metadata)), **arrays)
+    utime(coingecko, (past, past))
+
+    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 1
+    assert coingecko.exists()
+    assert not unknown.exists()
+    assert load_cohort(cohort_file).provenance.synthetic
+
+
+@pytest.mark.parametrize("damage", ["deflate", "crc"])
+def test_fresh_synthetic_survives_recompressed_or_damaged_header(cohort_file: Path, damage: str) -> None:
+    with ZipFile(cohort_file) as archive:
+        contents = {name: archive.read(name) for name in archive.namelist()}
+    if damage == "deflate":
+        with ZipFile(cohort_file, "w", compression=ZIP_DEFLATED) as archive:
+            for name, payload in contents.items():
+                archive.writestr(name, payload)
+    else:
+        data = cohort_file.read_bytes()
+        header = contents[_EXPIRY_MEMBER]
+        offset = data.index(header)
+        cohort_file.write_bytes(data[:offset] + b"\xff" + data[offset + 1 :])
+        with ZipFile(cohort_file) as archive, pytest.raises(BadZipFile, match="CRC"):
+            archive.read(_EXPIRY_MEMBER)
+
+    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 0
+    assert load_cohort(cohort_file).provenance.synthetic
+
+
+@pytest.mark.parametrize("remove_by", ["purge", "load"])
+@pytest.mark.parametrize(
+    "origins",
+    [
+        pytest.param((1, 0, 25), id="synthetic-header"),
+        pytest.param((2, 0, 25), id="metadata-older"),
+        pytest.param((2, 25, 0), id="header-older"),
+        pytest.param((1, 25, 0), id="synthetic-header-older"),
+        pytest.param((255, 25, 0), id="unknown-header-provider"),
+        pytest.param((2, 25, None), id="synthetic-metadata"),
+    ],
+)
+def test_expiry_takes_coingecko_label_and_earliest_acquisition(
+    cohort_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    remove_by: str,
+    origins: tuple[int, int, int | None],
+) -> None:
+    header_provider, header_age, metadata_age = origins
+    cohort = load_cohort(cohort_file)
+    now = 1_800_000_000.0
+    if metadata_age is not None:
+        acquired = now - metadata_age * 3600
+        coingecko = replace(
+            cohort, provenance=Provenance(False, "CoinGecko", None, {}, "coingecko", acquired_at_unix=acquired)
+        )
+        monkeypatch.setattr(npz_cohort_store, "time", lambda: acquired)
+        save_cohort(cohort_file, coingecko)
+    with ZipFile(cohort_file) as archive:
+        contents = {name: archive.read(name) for name in archive.namelist()}
+    contents[_EXPIRY_MEMBER] = pack("!Bd", header_provider, now - header_age * 3600)
+    with ZipFile(cohort_file, "w") as archive:
+        for name, payload in contents.items():
+            archive.writestr(name, payload)
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
+
+    with pytest.raises(ValueError, match="24-hour"):
+        load_cohort(cohort_file, remove_expired=False)
+    assert cohort_file.exists()
+    if remove_by == "purge":
+        assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 1
+    else:
+        with pytest.raises(ValueError, match="24-hour"):
+            load_cohort(cohort_file)
+    assert not cohort_file.exists()
+
+
+def test_purge_uses_metadata_acquisition_when_only_header_identifies_coingecko(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_800_000_000.0
+    metadata = {"format": "placebo/cohort-npz/v5", "provenance": {"acquired_at_unix": now - 25 * 3600}}
+    with ZipFile(cohort_file, "w") as archive:
+        archive.writestr(_EXPIRY_MEMBER, pack("!Bd", 2, now))
+        with archive.open("metadata.npy", "w") as member:
+            np.save(member, np.array(json.dumps(metadata)), allow_pickle=False)
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
+
+    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 1
+    assert not cohort_file.exists()
+
+
+@pytest.mark.parametrize("conflict", ["provider", "acquisition", "future-acquisition"])
+def test_load_refuses_fresh_conflicting_provenance_before_it_can_be_resaved(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch, conflict: str
+) -> None:
+    cohort = load_cohort(cohort_file)
+    acquired = 1_800_000_000.0
+    now = acquired + 23 * 3600
+    recent = replace(cohort, provenance=Provenance(False, "CoinGecko", None, {}, "coingecko", acquired_at_unix=now))
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
+    save_cohort(cohort_file, recent)
+    with ZipFile(cohort_file) as archive:
+        contents = {name: archive.read(name) for name in archive.namelist()}
+    header_provider = 1 if conflict == "provider" else 2
+    header_acquired = {"acquisition": acquired, "provider": now, "future-acquisition": now + 1}[conflict]
+    contents[_EXPIRY_MEMBER] = pack("!Bd", header_provider, header_acquired)
+    with ZipFile(cohort_file, "w") as archive:
+        for name, payload in contents.items():
+            archive.writestr(name, payload)
+
+    if conflict == "future-acquisition":
+        now -= 1
+    with pytest.raises(ValueError, match="conflicting provenance"):
+        load_cohort(cohort_file, max_age=timedelta(hours=1))
+    assert cohort_file.exists()
+    if conflict == "acquisition":
+        now += 2 * 3600
+        with pytest.raises(ValueError, match="24-hour"):
+            load_cohort(cohort_file)
+        assert not cohort_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("with_save_time", "expired"),
+    [(True, True), (True, False), (False, True), (False, False)],
+    ids=["old-save", "fresh-save", "old-mtime", "fresh-mtime"],
+)
+def test_purge_keeps_coingecko_provider_when_acquisition_is_null(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch, with_save_time: bool, expired: bool
+) -> None:
+    with np.load(cohort_file, allow_pickle=False) as archive:
+        metadata = json.loads(archive["metadata"].item())
+    now = 1_800_000_000.0
+    fallback = now - (25 if expired else 23) * 3600
+    metadata["provenance"].update(synthetic=False, source="RPC", candle_provider="coingecko", acquired_at_unix=None)
+    if with_save_time:
+        metadata["saved_at_unix"] = fallback
+    else:
+        del metadata["saved_at_unix"]
+    with ZipFile(cohort_file, "w") as archive:
+        archive.writestr(_EXPIRY_MEMBER, pack("!Bd", 1, -1))
+        with archive.open("metadata.npy", "w") as member:
+            np.save(member, np.array(json.dumps(metadata)), allow_pickle=False)
+    # An opposing mtime proves that recorded save time has precedence.
+    mtime = now - (23 if expired else 25) * 3600 if with_save_time else fallback
+    utime(cohort_file, (mtime, mtime))
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
+
+    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == int(expired)
+    assert cohort_file.exists() is (not expired)
+
+
+@pytest.mark.parametrize(
+    ("compression", "error"),
+    [(ZIP_BZIP2, OSError), (ZIP_LZMA, LZMAError), (ZIP_STORED, TokenError)],
+    ids=["bzip2", "lzma", "unterminated-npy-header"],
+)
+def test_purge_handles_damaged_metadata_and_uses_independent_expiry_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compression: int, error: type[Exception]
+) -> None:
+    undamaged = tmp_path / ("a" * 64 + ".npz")
+    damaged = tmp_path / ("b" * 64 + ".npz")
+    unrelated = tmp_path / ("c" * 64 + ".npz")
+    expiry = pack("!Bd", 2, 1_000.0)
+    with ZipFile(undamaged, "w") as archive:
+        archive.writestr(_EXPIRY_MEMBER, expiry)
+    for path in (damaged, unrelated):
+        with ZipFile(path, "w") as archive:
+            archive.writestr("metadata.npy", b"\x93NUMPY\x01\x00\x02\x00{\n", compress_type=compression)
+            if path == damaged:
+                archive.writestr(_EXPIRY_MEMBER, expiry)
+        if compression != ZIP_STORED:
+            data = bytearray(path.read_bytes())
+            # The first member has a 30-byte local ZIP header and a short ASCII name with no extra fields.
+            offset = 30 + len("metadata.npy")
+            # Keep the ZIP LZMA properties readable and corrupt the start of its compressed stream.
+            offset += 9 if compression == ZIP_LZMA else 0
+            data[offset] = 0xFF
+            path.write_bytes(data)
+        with ZipFile(path) as archive, archive.open("metadata.npy") as member, pytest.raises(error):
+            np.lib.format.read_array(member, allow_pickle=False)
+
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: 87_401.0)
+    expired = (undamaged, damaged)
+    assert npz_cohort_store.purge_expired_coingecko_archives(tmp_path) == len(expired)
+    assert all(not path.exists() for path in expired)
+    assert unrelated.exists()
+
+
+def test_purge_treats_writer_temporaries_like_other_archives(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = load_cohort(cohort_file)
+    acquired = 1_800_000_000.0
+    coingecko = replace(
+        cohort, provenance=Provenance(False, "CoinGecko", None, {}, "coingecko", acquired_at_unix=acquired)
+    )
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: acquired)
+    save_cohort(cohort_file, coingecko)
+    with ZipFile(cohort_file) as archive:
+        interrupted = cohort_file.read_bytes()[: archive.start_dir]
+    now = acquired + 25 * 3600
+    directory = cohort_file.parent
+    partial = directory / ".placebo-npz-tmp-partial.npz"
+    partial.write_bytes(interrupted)
+    with pytest.raises(BadZipFile), ZipFile(partial):
+        pytest.fail("the interrupted write should be missing its central directory")
+    expired = directory / ".placebo-npz-tmp-expired.npz"
+    expired.write_bytes(cohort_file.read_bytes())
+    legacy_temp = directory / "tmp-previous-writer.npz"
+    metadata = {
+        "format": "placebo/cohort-npz/v3",
+        "saved_at_unix": acquired,
+        "provenance": {"source": "CoinGecko"},
+    }
+    np.savez_compressed(legacy_temp, metadata=np.array(json.dumps(metadata)))
+    cohort_file.write_bytes(interrupted)
+    utime(cohort_file, (now, now))
+    corrupt = directory / ("a" * 64 + ".npz")
+    corrupt.write_bytes(b"invalid archive")
+    utime(corrupt, (now, now))
+    stale = directory / ".placebo-npz-tmp-stale.npz"
+    stale.write_bytes(b"partly written data")
+    utime(stale, (now - 3601, now - 3601))
+    fresh = directory / ".placebo-npz-tmp-fresh.npz"
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
+    save_cohort(
+        fresh, replace(coingecko, provenance=replace(coingecko.provenance, fingerprint="", acquired_at_unix=now))
+    )
+    utime(fresh, (now - 3601, now - 3601))
+
+    removed = (expired, legacy_temp)
+    assert npz_cohort_store.purge_expired_coingecko_archives(directory) == len(removed)
+    assert all(not path.exists() for path in removed)
+    assert all(path.exists() for path in (partial, cohort_file, corrupt, stale, fresh))
+
+
+def test_failed_replace_cleans_up_named_writer_temp(cohort_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cohort = load_cohort(cohort_file)
+    previous = cohort_file.read_bytes()
+    temps: list[Path] = []
+
+    def fail_replace(path: Path, _target: Path) -> Path:
+        temps.append(path)
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        save_cohort(cohort_file, cohort)
+    (temporary,) = temps
+    assert temporary.name.startswith(".placebo-npz-tmp-")
+    assert not temporary.exists()
+    assert cohort_file.read_bytes() == previous
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("pools", "pool count exceeds 50000"),
+        ("shape", "mayhem.*shape"),
+        ("bytes", "uncompressed size exceeds"),
+    ],
+)
+def test_load_validates_archive_layout_before_materializing_cohort_arrays(
+    cohort_file: Path,
+    materialized_arrays: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    defect: str,
+    message: str,
+) -> None:
+    if defect == "bytes":
+        with ZipFile(cohort_file) as archive:
+            total = sum(member.file_size for member in archive.infolist())
+        monkeypatch.setattr(npz_cohort_store, "_MAX_ARCHIVE_UNCOMPRESSED_BYTES", total - 1, raising=False)
+    else:
+        with np.load(cohort_file, allow_pickle=False) as archive:
+            contents = dict(archive)
+        if defect == "pools":
+            metadata = json.loads(contents["metadata"].item())
+            metadata["pool_ids"] = [f"pool-{i}" for i in range(50_001)]
+            contents["metadata"] = np.array(json.dumps(metadata))
+        else:
+            contents["mayhem"] = contents["mayhem"][:, None]
+        np.savez_compressed(cohort_file, **contents)
+        assert materialized_arrays
+        materialized_arrays.clear()
+
+    with pytest.raises(ValueError, match=message):
+        load_cohort(cohort_file)
+    assert materialized_arrays == []
+
+
 @pytest.mark.parametrize("changed", ["volume_usd", "open_q0_lamports", "synthetic", "fingerprint", "candle_provider"])
 def test_load_rejects_tampering(cohort_file: Path, changed: str) -> None:
     with np.load(cohort_file, allow_pickle=False) as archive:
@@ -54,7 +583,8 @@ def test_load_rejects_tampering(cohort_file: Path, changed: str) -> None:
         contents["metadata"] = np.array(json.dumps(metadata))
     np.savez_compressed(cohort_file, **contents)
 
-    with pytest.raises(ValueError, match="fingerprint"):
+    message = "provenance" if changed == "synthetic" else "fingerprint"
+    with pytest.raises(ValueError, match=message):
         load_cohort(cohort_file)
 
 
@@ -202,9 +732,7 @@ def test_r3_expired_archives_removed_on_load_save_and_cache_purge(
     cache = tmp_path / ".cache"
     nested = cache / "cohorts"
     nested.mkdir(parents=True)
-    at_load, at_save, untouched, fresh, synthetic = (
-        nested / f"{name}.npz" for name in ("load", "save", "untouched", "fresh", "synthetic")
-    )
+    at_load, at_save, untouched, fresh, synthetic = (nested / f"{index:064x}.npz" for index in range(5))
     deadline = acquired + 24 * 3600
     monkeypatch.setattr(npz_cohort_store, "time", lambda: deadline)
     for path in (at_load, at_save, untouched):
@@ -215,7 +743,7 @@ def test_r3_expired_archives_removed_on_load_save_and_cache_purge(
     )
     foreign = nested / "foreign.npz"
     np.savez(foreign, data=np.array([1]))
-    legacy = nested / "legacy.npz"
+    legacy = nested / f"{5:064x}.npz"
     with np.load(untouched, allow_pickle=False) as archive:
         contents = dict(archive)
     metadata = json.loads(contents["metadata"].item())
@@ -239,33 +767,66 @@ def test_r3_expired_archives_removed_on_load_save_and_cache_purge(
     assert untouched.exists()
     result = CliRunner().invoke(app, ["cache", "purge"])
     assert result.exit_code == 0, result.stderr
-    assert result.stdout == "Removed 2 expired CoinGecko cohort archive(s).\n"
+    assert result.stdout == "Removed 2 expired CoinGecko cohort archives (discovered recursively by format).\n"
     assert not untouched.exists()
     assert not legacy.exists()
     assert all(path.exists() for path in (fresh, synthetic, foreign))
 
 
+@pytest.mark.parametrize("root", ["default", "relative", "absolute", "custom"])
 def test_r4_purge_discovers_suffixless_archives_and_rejects_new_suffixless_saves(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str
 ) -> None:
     generated, _ = generate_cohort(SyntheticParams(n_pools=1), seed=45)
     cohort = replace(
         generated, provenance=Provenance(False, "CoinGecko", None, {}, "coingecko", acquired_at_unix=1_000)
     )
     monkeypatch.setattr(npz_cohort_store, "time", lambda: 1_000.0)
-    old = tmp_path / "cohort-01"
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / ("other-cache" if root == "custom" else ".cache")
+    cohorts = directory / "cohorts"
+    nested = cohorts / "old"
+    nested.mkdir(parents=True)
+    old = cohorts / "cohort-01"
     with pytest.raises(ValueError, match=r"\.npz"):
         save_cohort(old, cohort)
     assert not old.exists()
     current = old.with_suffix(".npz")
     save_cohort(current, cohort)
     current.rename(old)
-    unrelated = tmp_path / "unrelated"
-    unrelated.write_bytes(b"not an archive")
+    nested_cohort = nested / ("a" * 64 + ".npz")
+    nested_cohort.write_bytes(old.read_bytes())
+    daily = cohorts / "daily.npz"
+    daily.write_bytes(old.read_bytes())
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_cohort = outside / "report.npz"
+    outside_cohort.write_bytes(old.read_bytes())
+    symlink = cohorts / ("b" * 64 + ".npz")
+    symlink.symlink_to(outside_cohort)
+    linked_dir = directory / "linked-dir"
+    linked_dir.symlink_to(outside, target_is_directory=True)
+    unrelated = cohorts / "experiment.npz"
+    np.savez(unrelated, open=np.array([1.0]), tradeable=np.array([True]), metadata=np.array("user experiment"))
+    scores = cohorts / ("c" * 64 + ".npz")
+    calibration = directory / ("d" * 64 + ".npz")
+    np.savez(scores, scores=np.array([1.0]))
+    np.savez(calibration, calibration=np.array([0.0]))
     monkeypatch.setattr(npz_cohort_store, "time", lambda: 87_401.0)
-    assert npz_cohort_store.purge_expired_coingecko_archives(tmp_path) == 1
-    assert not old.exists()
-    assert unrelated.exists()
+    arguments = {"default": [], "relative": [".cache"], "absolute": [str(directory)], "custom": [str(directory)]}
+    result = CliRunner().invoke(app, ["cache", "purge", *arguments[root]])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "Removed 3 expired CoinGecko cohort archives (discovered recursively by format).\n"
+    assert all(not path.exists() for path in (old, nested_cohort, daily))
+    assert all(path.exists() for path in (symlink, linked_dir, outside_cohort, unrelated, scores, calibration))
+
+
+def test_purge_help_describes_recursive_format_discovery() -> None:
+    result = CliRunner().invoke(app, ["cache", "purge", "--help"])
+    assert result.exit_code == 0, result.output
+    help_text = " ".join(result.stdout.split())
+    assert "Remove expired CoinGecko cohort archives" in help_text
+    assert "recursively by format" in help_text
 
 
 def test_r4_legacy_coingecko_word_boundaries_trigger_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -279,12 +840,78 @@ def test_r4_legacy_coingecko_word_boundaries_trigger_expiry(tmp_path: Path, monk
         np.savez_compressed(path, metadata=np.array(json.dumps(metadata)))
         return path
 
-    matching = v1_archive("analyst.npz", "CoinGecko Analyst")
-    different_provider = v1_archive("other.npz", "notcoingecko service")
+    matching = v1_archive("legacy.archive", "data via COINGECKO/Analyst")
+    different_provider = v1_archive("b" * 64 + ".npz", "notcoingecko service")
     monkeypatch.setattr(npz_cohort_store, "time", lambda: 87_401.0)
     assert npz_cohort_store.purge_expired_coingecko_archives(tmp_path) == 1
     assert not matching.exists()
     assert different_provider.exists()
+
+
+def test_purge_rechecks_the_clock_after_a_fresh_replacement(cohort_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cohort = load_cohort(cohort_file)
+    old = replace(cohort, provenance=Provenance(False, "CoinGecko", None, {}, "coingecko", acquired_at_unix=1_000))
+    now = 1_000.0
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
+    save_cohort(cohort_file, old)
+    purge_started = 100_000.0
+    now = purge_started
+    original_lock = npz_cohort_store._target_lock
+
+    @contextmanager
+    def replace_before_lock(target: Path) -> Generator[None]:
+        nonlocal now
+        if target == cohort_file and now == purge_started:
+            now += 1
+            monkeypatch.setattr(npz_cohort_store, "_target_lock", original_lock)
+            fresh = replace(old, provenance=replace(old.provenance, fingerprint="", acquired_at_unix=now))
+            save_cohort(target, fresh)
+        with original_lock(target):
+            yield
+
+    monkeypatch.setattr(npz_cohort_store, "_target_lock", replace_before_lock)
+    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 0
+    assert now == purge_started + 1
+    assert load_cohort(cohort_file).provenance.acquired_at_unix == now
+
+
+@pytest.mark.parametrize("elapsed", [3601, 25 * 3600], ids=["fresh", "expired"])
+def test_purge_skips_a_writer_waiting_to_publish(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch, elapsed: int
+) -> None:
+    cohort = load_cohort(cohort_file)
+    acquired = 1_800_000_000.0
+    coingecko = replace(
+        cohort, provenance=Provenance(False, "CoinGecko", None, {}, "coingecko", acquired_at_unix=acquired)
+    )
+    now = acquired
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
+    original_lock = npz_cohort_store._target_lock
+    checked = False
+
+    @contextmanager
+    def pause_publication(target: Path) -> Generator[None]:
+        nonlocal now, checked
+        if target == cohort_file and not checked:
+            checked = True
+            (temporary,) = cohort_file.parent.glob(".placebo-npz-tmp-*.npz")
+            utime(temporary, (acquired, acquired))
+            now = acquired + elapsed
+            assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 0
+            assert temporary.exists()
+        with original_lock(target):
+            yield
+
+    monkeypatch.setattr(npz_cohort_store, "_target_lock", pause_publication)
+    if elapsed > 24 * 3600:
+        with pytest.raises(ValueError, match="24-hour"):
+            save_cohort(cohort_file, coingecko)
+        assert load_cohort(cohort_file).provenance.synthetic
+    else:
+        save_cohort(cohort_file, coingecko)
+        assert load_cohort(cohort_file).provenance.acquired_at_unix == acquired
+    assert checked
+    assert list(cohort_file.parent.glob(".placebo-npz-tmp-*.npz")) == []
 
 
 _FRESH_WRITER = """
@@ -323,7 +950,7 @@ store.save_cohort(Path(sys.argv[1]), replace(cohort, provenance=provenance))
 def test_r4_purge_and_fresh_replace_hold_the_same_interprocess_target_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    target = tmp_path / "cohort.npz"
+    target = tmp_path / ("a" * 64 + ".npz")
     generated, _ = generate_cohort(SyntheticParams(n_pools=1), seed=45)
     cohort = replace(
         generated, provenance=Provenance(False, "CoinGecko", None, {}, "coingecko", acquired_at_unix=1_000)

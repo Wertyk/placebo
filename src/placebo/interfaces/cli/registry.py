@@ -3,7 +3,6 @@
 import json
 from base64 import b64encode
 from dataclasses import asdict
-from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, cast
@@ -16,12 +15,11 @@ from placebo.application.use_cases.read_registry import read_registry
 from placebo.domain.journal.chain import TrialEntry
 from placebo.domain.registry.payload import (
     REGISTRY_ACTIVATION_SLOT,
-    InvalidRegistrationWindowError,
     RegistrationPayload,
     report_cutoff,
 )
-from placebo.domain.registry.record import RegistrationRecord, verify_registration_commitment
 from placebo.domain.spec.canonical import spec_sha256
+from placebo.interfaces.published_registry import load_published_payloads, parse_payload, verify_record
 from placebo.interfaces.registry_provenance import (
     frozen_manifest,
     journal_commitment,
@@ -40,13 +38,6 @@ def _semantics_manifest(path: Path) -> dict[str, str]:
     if not isinstance(value, dict):
         raise ValueError("semantics manifest must be a JSON object")
     return cast("dict[str, str]", value)
-
-
-def _parse_payload(raw: bytes) -> RegistrationPayload:
-    try:
-        return RegistrationPayload.from_json(raw)
-    except UnicodeDecodeError, json.JSONDecodeError, RecursionError:
-        raise ValueError("expected a UTF-8 registration JSON object") from None
 
 
 def _spec_hash(path: Path) -> str:
@@ -128,7 +119,7 @@ def register(  # noqa: PLR0913, PLR0917
     try:
         journal_entries = read_trial_journal(journal.read_bytes()) if journal is not None else None
         if payload_file is not None:
-            payload = _parse_payload(payload_file.read_bytes())
+            payload = parse_payload(payload_file.read_bytes())
             verify_provenance(payload)
             if journal_entries is not None and journal_commitment(journal_entries, payload.specs) != (
                 payload.n_trials,
@@ -169,33 +160,6 @@ def register(  # noqa: PLR0913, PLR0917
         raise typer.Exit(1) from None
 
 
-def _verify_record(
-    record: RegistrationRecord, payloads: dict[str, RegistrationPayload], *, has_activation_history: bool
-) -> dict[str, object]:
-    result = {**asdict(record), "memo_hash": record.memo_hash}
-    if record.authority_unverified:
-        reason = (
-            "RPC ledger history is unverified back to the v1 activation slot"
-            if not has_activation_history
-            else "registry evidence at or before the earliest known slot is incomplete or contradictory"
-        )
-        return {**result, "verification": "authority-unverified", "reason": reason}
-    if record.duplicate_of is not None:
-        return {**result, "verification": "duplicate"}
-    payload = payloads.get(record.memo_hash)
-    if payload is None:
-        return {**result, "verification": "payload-missing"}
-    result["batch"] = payload.batch
-    try:
-        verify_registration_commitment(record, payload)
-        verify_provenance(payload)
-    except InvalidRegistrationWindowError as error:
-        return {**result, "verification": "invalid-window", "reason": str(error)}
-    except (OSError, ValueError) as error:
-        return {**result, "verification": "provenance-unverified", "reason": str(error)}
-    return {**result, "verification": "verified"}
-
-
 @app.command("list")
 def list_registrations(
     limit: Annotated[int | None, typer.Option(min=1, help="Maximum number of indexed signatures to display.")] = None,
@@ -209,22 +173,12 @@ def list_registrations(
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
 
-    local_errors: list[dict[str, str]] = []
-    payloads: dict[str, RegistrationPayload] = {}
-    for path in sorted(payload_dir.glob("*.json")):
-        try:
-            raw = path.read_bytes()
-            payload = _parse_payload(raw)
-            if raw != payload.canonical_bytes():
-                raise ValueError("publication file must contain the exact canonical payload bytes")
-            payloads[sha256(raw).hexdigest()] = payload
-        except (OSError, ValueError) as error:
-            local_errors.append({"path": str(path), "reason": str(error)})
+    payloads, local_errors = load_published_payloads(payload_dir)
     typer.echo(
         json.dumps(
             {
                 "records": [
-                    _verify_record(record, payloads, has_activation_history=registry.has_activation_history)
+                    verify_record(record, payloads, has_activation_history=registry.has_activation_history)
                     for record in registry.records
                 ],
                 "activation_slot": REGISTRY_ACTIVATION_SLOT,

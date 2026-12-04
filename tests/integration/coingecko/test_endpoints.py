@@ -8,7 +8,8 @@ from typing import Any
 import httpx
 import pytest
 
-from placebo.domain.errors import UpstreamError
+from placebo.application.use_cases.build_cohort import _MarketRead, _snapshot_survivors
+from placebo.domain.errors import PlaceboError, PlanUnavailable, UpstreamError
 from placebo.domain.market.models import CursorPage, Trade
 from placebo.infrastructure.cache.sqlite_ttl import SQLiteTTLCache, request_key
 from placebo.infrastructure.coingecko.client import CoinGeckoClient
@@ -148,6 +149,223 @@ def test_trade_range_refetches_cached_preclose_tape(tmp_path: Path, monkeypatch:
     asyncio.run(run())
 
 
+def test_invalid_snapshot_metrics_do_not_discard_other_volumes_in_the_batch() -> None:
+    payload = fixture("pools_multi")
+    first, second = (row["attributes"] for row in payload["data"])
+    first["volume_usd"]["h24"] = "NaN"
+    second["reserve_in_usd"] = "Infinity"
+    second["volume_usd"]["h24"] = "1000.00"
+    addresses = (first["address"], second["address"])
+
+    async def run() -> None:
+        transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))
+        async with CoinGeckoClient("test-key", transport=transport) as client:
+            snapshots = await CoinGecko(client, fresh_snapshots=True).pools_multi("solana", addresses)
+        assert {snapshot.ref.address: snapshot.volume_24h for snapshot in snapshots} == {
+            addresses[0]: None,
+            addresses[1]: 1_000.0,
+        }
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_survivor_volumes_are_independent_per_row(conflict: bool) -> None:
+    payload = fixture("pools_multi")
+    first, second = (row["attributes"] for row in payload["data"])
+    first["volume_usd"]["h24"] = second["volume_usd"]["h24"] = "1500"
+    if conflict:
+        first["h24_volume_usd"] = "1"
+    else:
+        first["reserve_in_usd"] = {"unrecognized": "value"}
+    addresses = (first["address"], second["address"])
+
+    async def run() -> None:
+        transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))
+        async with CoinGeckoClient("test-key", transport=transport) as client:
+            snapshots = await CoinGecko(client, fresh_snapshots=True).pools_multi("solana", addresses)
+        assert {snapshot.ref.address: snapshot.volume_24h for snapshot in snapshots} == {
+            addresses[0]: None if conflict else 1_500.0,
+            addresses[1]: 1_500.0,
+        }
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("defect", "expected"),
+    [
+        ("below-threshold", False),
+        ("rounded-alias-conflict", None),
+        ("rounded-row-conflict", None),
+        ("equal-aliases", True),
+        ("missing-creation", True),
+        ("invalid-creation", True),
+        ("missing-listing-relations", True),
+        ("wrong-network", None),
+    ],
+)
+def test_survivor_classification_uses_exact_volume_and_requested_identity_only(
+    defect: str, expected: bool | None
+) -> None:
+    payload = fixture("pools_multi")
+    first, second = (row["attributes"] for row in payload["data"])
+    first["volume_usd"]["h24"] = second["volume_usd"]["h24"] = "1500"
+    if defect in {"below-threshold", "rounded-alias-conflict", "rounded-row-conflict"}:
+        first["volume_usd"]["h24"] = "999.99999999999999"
+    if defect == "rounded-alias-conflict":
+        first["h24_volume_usd"] = "1000"
+    elif defect == "rounded-row-conflict":
+        row = payload["data"][0]
+        payload["data"].append({**row, "attributes": {**first, "volume_usd": {"h24": "1000"}}})
+    elif defect == "equal-aliases":
+        first["volume_usd"]["h24"], first["h24_volume_usd"] = "1000.000", "1e3"
+    elif defect == "missing-creation":
+        del first["pool_created_at"]
+    elif defect == "invalid-creation":
+        first["pool_created_at"] = {"unrecognized": "value"}
+    elif defect == "missing-listing-relations":
+        del payload["data"][0]["relationships"]
+    elif defect == "wrong-network":
+        payload["data"][0]["id"] = f"eth_{first['address']}"
+    addresses = (first["address"], second["address"])
+
+    async def run() -> None:
+        transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))
+        async with CoinGeckoClient("test-key", transport=transport) as client:
+            market = CoinGecko(client, fresh_snapshots=True)
+            survivors = await _snapshot_survivors(_MarketRead(market), addresses)
+        assert survivors[addresses[1]][0] is True
+        assert (survivors[addresses[0]][0] if addresses[0] in survivors else None) is expected
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("flat_alias", "expected"), [(None, False), ("1000", None)])
+def test_survivor_classification_preserves_unquoted_decimal_volume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flat_alias: str | None, expected: bool | None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    payload = fixture("pools_multi")
+    first, second = (row["attributes"] for row in payload["data"])
+    first["volume_usd"]["h24"] = "numeric-volume-placeholder"
+    if flat_alias is not None:
+        first["h24_volume_usd"] = flat_alias
+    second["volume_usd"]["h24"] = "1000"
+    body = json.dumps(payload).replace('"numeric-volume-placeholder"', "999.99999999999999").encode()
+    addresses = (first["address"], second["address"])
+
+    async def run() -> None:
+        transport = httpx.MockTransport(lambda _request: httpx.Response(200, content=body))
+        cache = SQLiteTTLCache(tmp_path / ".cache" / "snapshots.sqlite3", ttl_seconds=3600)
+        async with CoinGeckoClient("test-key", transport=transport, cache=cache) as client:
+            survivors = await _snapshot_survivors(_MarketRead(CoinGecko(client)), addresses)
+        assert survivors[addresses[1]][0] is True
+        assert (survivors[addresses[0]][0] if addresses[0] in survivors else None) is expected
+
+    asyncio.run(run())
+
+
+def test_pools_multi_preserves_numeric_types_and_exact_counts_on_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    payload = fixture("pools_multi")
+    first, second = (row["attributes"] for row in payload["data"])
+    first["transactions"]["h24"].update(buys=2.0, sells=3)
+    second["transactions"]["h24"].update(buys="fractional-count", sells=1.5)
+    first["reserve_in_usd"] = 42.5
+    first["volume_usd"]["h24"] = "numeric-volume"
+    first["h24_volume_usd"] = 1000.0
+    body = (
+        json.dumps(payload)
+        .replace('"fractional-count"', "2.00000000000000001")
+        .replace('"numeric-volume"', "999.99999999999999")
+        .encode()
+    )
+    addresses = (first["address"], second["address"])
+    path = f"/onchain/networks/solana/pools/multi/{','.join(addresses)}"
+    cache_path = tmp_path / ".cache" / "snapshots.sqlite3"
+
+    async def run() -> None:
+        cache = SQLiteTTLCache(cache_path, ttl_seconds=3600)
+        transport = httpx.MockTransport(lambda _request: httpx.Response(200, content=body))
+        async with CoinGeckoClient("test-key", transport=transport, cache=cache, rpm=10000) as client:
+            live = await CoinGecko(client).pools_multi("solana", addresses)
+        assert [(row.buys_24h, row.sells_24h) for row in live] == [(2, 3), (None, None)]
+        assert live[0].volume_24h is None
+        cached = cache.get(request_key("GET", path, {}))
+        assert cached is not None
+        attributes = cached["data"][0]["attributes"]
+        assert attributes["reserve_in_usd"] == 42.5  # noqa: PLR2004 - Numeric snapshot metric survives cache.
+        assert attributes["transactions"]["h24"]["buys"] == 2  # noqa: PLR2004 - Numeric count survives cache.
+        replay = SQLiteTTLCache(cache_path, ttl_seconds=3600, read_only=True)
+        async with CoinGeckoClient(None, cache=replay, mode="replay") as client:
+            replayed = await CoinGecko(client).pools_multi("solana", addresses)
+        assert replayed == live
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize(
+    ("buy", "sell", "expected"),
+    [
+        ("2.00000000000000001", "-1.0", (None, None)),
+        ('"-1.0"', "true", (None, None)),
+        ("0", "3.0", (0, 3)),
+        ("9007199254740993.0", '"2.0"', (9007199254740993, 2)),
+    ],
+)
+def test_pool_endpoints_parse_exact_nonnegative_counts(
+    buy: str, sell: str, expected: tuple[int | None, int | None], *, multi: bool
+) -> None:
+    row = fixture("pools_multi")["data"][0]
+    address = row["attributes"]["address"]
+    row["attributes"]["transactions"]["h24"].update(buys="buy-count", sells="sell-count")
+    body = json.dumps({"data": [row] if multi else row}).replace('"buy-count"', buy).replace('"sell-count"', sell)
+
+    async def run() -> None:
+        transport = httpx.MockTransport(lambda _request: httpx.Response(200, content=body))
+        async with CoinGeckoClient("test-key", transport=transport, rpm=10000) as client:
+            market = CoinGecko(client)
+            snapshot = (
+                (await market.pools_multi("solana", [address]))[0] if multi else await market.pool("solana", address)
+            )
+        assert (snapshot.buys_24h, snapshot.sells_24h) == expected
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize(
+    ("code", "error"),
+    [
+        ("10005.0", PlanUnavailable),
+        ('"10005.0"', PlanUnavailable),
+        ("10005.0000000000001", UpstreamError),
+        ("-1.0", UpstreamError),
+        ("true", UpstreamError),
+    ],
+)
+def test_pool_endpoints_classify_exact_plan_unavailable_code(
+    code: str, error: type[PlaceboError], *, multi: bool
+) -> None:
+    address = fixture("pools_multi")["data"][0]["attributes"]["address"]
+    body = f'{{"status":{{"error_code":{code}}}}}'.encode()
+
+    async def run() -> None:
+        transport = httpx.MockTransport(lambda _request: httpx.Response(403, content=body))
+        async with CoinGeckoClient("test-key", transport=transport, rpm=10000) as client:
+            market = CoinGecko(client)
+            lookup = market.pools_multi("solana", [address]) if multi else market.pool("solana", address)
+            with pytest.raises(error) as raised:
+                await lookup
+        assert type(raised.value) is error
+
+    asyncio.run(run())
+
+
 def test_replay_cannot_serve_recorded_fresh_reserves_or_listing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -176,6 +394,37 @@ def test_replay_cannot_serve_recorded_fresh_reserves_or_listing(
             with pytest.raises(UpstreamError, match="fresh response unavailable in replay"):
                 await adapter.megafilter_pool_refs("solana", dex_id="pumpswap", **listing)
             assert client.attempts == 0
+
+    asyncio.run(run())
+
+
+def test_adapter_exposes_listing_response_age_and_local_cache_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    now = 100.0
+    cache = SQLiteTTLCache(tmp_path / ".cache" / "listing.sqlite3", ttl_seconds=60, now=lambda: now)
+    pools = fixture("megafilter")
+    shared_age = 3
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        headers = {"Age": str(shared_age)} if request.url.params["page"] == "1" else {}
+        return httpx.Response(200, json=pools, headers=headers)
+
+    async def run() -> None:
+        async with CoinGeckoClient(
+            "test-key", transport=httpx.MockTransport(respond), cache=cache, now=lambda: now, rpm=10000
+        ) as client:
+            adapter = CoinGecko(client)
+            bounds = {"age_min_hours": 24, "age_max_hours": 26}
+            await adapter.megafilter_pool_refs("solana", page=1, dex_id="pumpswap", **bounds)
+            assert adapter.last_response_age_seconds == shared_age
+            await adapter.megafilter_pool_refs("solana", page=2, dex_id="pumpswap", **bounds)
+            assert adapter.last_response_age_seconds == 0
+            await adapter.megafilter_slice("solana", page=2, dex_id="pumpswap", **bounds)
+            assert adapter.last_response_age_seconds is None
+            upstream_reads = 2
+            assert client.attempts == upstream_reads
 
     asyncio.run(run())
 

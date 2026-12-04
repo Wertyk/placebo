@@ -3,3 +3,5 @@ SEMANTICS_v1.md text eol=lf
 *.py text eol=lf
 *.json text eol=lf
 *.md text eol=lf
+# Preserve the exact bytes and line endings verified for vendored packages.
+web/vendor/** -text !eol

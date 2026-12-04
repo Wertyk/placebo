@@ -1,10 +1,12 @@
 """Composition root for wiring infrastructure adapters into application use cases."""
 
+import asyncio
 import re
 import sqlite3
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from time import time
 
@@ -17,15 +19,20 @@ from placebo.application.ports_registry import RegistryChain, RegistryTransactio
 from placebo.application.use_cases.build_cohort import CohortBuild, CohortWindow, build_cohort
 from placebo.application.use_cases.prepare_registration import PreparedRegistration, prepare_registration
 from placebo.application.use_cases.probe_data import DEFAULT_PAGE_CAP, probe_data
+from placebo.application.use_cases.record_demo import record_demo as record_demo_use_case
+from placebo.application.use_cases.run_strategy import JournalAnchorResolver, JournalInput, RunResult, run_strategy
 from placebo.domain.cohort.model import Cohort
 from placebo.domain.errors import UpstreamError
 from placebo.domain.registry.payload import RegistrationPayload
+from placebo.domain.semantics.version import PLACEBO_B
+from placebo.domain.spec.model import StrategySpec
+from placebo.infrastructure import git_provenance
 from placebo.infrastructure.cache.sqlite_ttl import SQLiteTTLCache, local_cache_path
 from placebo.infrastructure.coingecko.client import CoinGeckoClient
 from placebo.infrastructure.coingecko.credentials import CredentialGuard
 from placebo.infrastructure.coingecko.endpoints import CoinGecko
 from placebo.infrastructure.coingecko.scrub import scrub_file, write_fixture
-from placebo.infrastructure.settings import Settings
+from placebo.infrastructure.settings import Settings, WalletRegistrationSettings
 from placebo.infrastructure.solana.decode import is_canonical_pumpswap_ref
 from placebo.infrastructure.solana.migrations import SolanaMigrationSource
 from placebo.infrastructure.solana.registry_adapter import SolanaRegistryChain
@@ -36,7 +43,27 @@ from placebo.infrastructure.solana.tx_builder import (
     build_unsigned_registration,
     registration_payer,
 )
+from placebo.infrastructure.storage.evidence_json import write_evidence_json
 from placebo.infrastructure.storage.npz_cohort_store import purge_expired_coingecko_archives, save_cohort
+from placebo.infrastructure.storage.run_cohort_loader import (
+    CohortSummary,
+    load_run_cohort,
+)
+from placebo.infrastructure.storage.run_cohort_loader import (
+    CohortUnavailableError as ArchiveUnavailableError,
+)
+from placebo.infrastructure.storage.run_cohort_loader import (
+    read_cohort_summaries as summarize_archives,
+)
+
+CohortUnavailableError = ArchiveUnavailableError
+GitCommitUnavailableError = git_provenance.GitCommitUnavailableError
+read_build_info = git_provenance.read_build_info
+canonicalizer_digest = git_provenance.canonicalizer_digest
+committed_json_blobs = git_provenance.committed_json_blobs
+frozen_manifest = git_provenance.frozen_manifest
+registered_payload_blobs = git_provenance.registered_payload_blobs
+require_publishable_path = git_provenance.require_publishable_path
 
 
 @asynccontextmanager
@@ -122,6 +149,7 @@ async def run_cohort_build(
                 window,
                 is_canonical_pool=is_canonical_pumpswap_ref,
                 clock=lambda: datetime.now(UTC),
+                sleep=asyncio.sleep,
                 additional_authorities=additional_authorities,
             )
 
@@ -131,6 +159,39 @@ def save_built_cohort(cohort: Cohort) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     save_cohort(path, cohort)
     return path.relative_to(Path.cwd())
+
+
+def run_evidence(  # noqa: PLR0913
+    spec: StrategySpec,
+    cohort: str | int,
+    *,
+    journal: JournalInput | None = None,
+    replicates: int = PLACEBO_B,
+    diagnostic: bool = False,
+    resolve_journal_anchor: JournalAnchorResolver | None = None,
+    record_run: bool = False,
+    cohort_dir: Path | None = None,
+    clock: Callable[[], float] | None = None,
+) -> RunResult:
+    return run_strategy(
+        spec,
+        cohort,
+        load_cohort=partial(load_run_cohort, cohort_dir=cohort_dir, clock=clock),
+        build_info=git_provenance.read_build_info,
+        journal=journal,
+        replicates=replicates,
+        diagnostic=diagnostic,
+        resolve_journal_anchor=resolve_journal_anchor,
+        record_run=record_run,
+    )
+
+
+def read_cohort_summaries(cohort_dir: Path, *, clock: Callable[[], float] = time) -> tuple[CohortSummary, ...]:
+    return summarize_archives(cohort_dir, clock=clock)
+
+
+def record_demo(result: RunResult, path: Path, *, clock: Callable[[], float] = time) -> None:
+    record_demo_use_case(result, path, write=write_evidence_json, clock=clock)
 
 
 @contextmanager
@@ -154,10 +215,15 @@ def solana_registration_signer() -> LocalRegistrationSigner:
 
 
 def prepare_solana_registration(
-    payload: RegistrationPayload, payer: str, chain: RegistryChain, *, reject_duplicates: bool = False
+    payload: RegistrationPayload,
+    payer: str,
+    chain: RegistryChain,
+    *,
+    reject_duplicates: bool = False,
+    clock: Callable[[], float] | None = None,
 ) -> PreparedRegistration:
     return prepare_registration(
-        payload, payer, chain, build_unsigned_registration, clock=time, reject_duplicates=reject_duplicates
+        payload, payer, chain, build_unsigned_registration, clock=clock or time, reject_duplicates=reject_duplicates
     )
 
 
@@ -165,12 +231,24 @@ def purge_cohort_cache(directory: Path) -> int:
     return purge_expired_coingecko_archives(directory)
 
 
+def wallet_registration_enabled() -> bool:
+    return WalletRegistrationSettings().placebo_wallet_registration
+
+
+def validate_registration_payer(payer: str) -> None:
+    registration_payer(payer)
+
+
 def prepare_wallet_registration(
-    payload: RegistrationPayload, payer: str, *, reject_duplicates: bool = True
+    payload: RegistrationPayload,
+    payer: str,
+    *,
+    reject_duplicates: bool = True,
+    clock: Callable[[], float] | None = None,
 ) -> PreparedRegistration:
     registration_payer(payer)
     with solana_registry_chain() as chain:
-        return prepare_solana_registration(payload, payer, chain, reject_duplicates=reject_duplicates)
+        return prepare_solana_registration(payload, payer, chain, reject_duplicates=reject_duplicates, clock=clock)
 
 
 def read_solana_registration_transaction(signature: str) -> RegistryTransaction | None:

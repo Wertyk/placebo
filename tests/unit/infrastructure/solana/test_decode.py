@@ -1,5 +1,6 @@
 import base64
 import json
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -74,6 +75,134 @@ def test_migration_fixture(fixture: str, expected: tuple[str, int, int, str, str
     assert not result.decode_failures
 
 
+@pytest.mark.parametrize("fixture", ["legacy", "v2", "mayhem"])
+def test_missing_vault_balances_leave_a_retryable_opening_gap(fixture: str) -> None:
+    tx = _read_fixture(fixture)
+    del tx["meta"]["preTokenBalances"]
+    del tx["meta"]["postTokenBalances"]
+
+    result = decode_transaction(tx)
+
+    assert result.pools == ()
+    assert result.decode_failures == 1
+    assert not result.non_wsol_pools
+
+
+@pytest.mark.parametrize(("fixture", "quote_amount"), [("legacy", "84990359190"), ("v2", "67405853768")])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("phase", ["preTokenBalances", "postTokenBalances"])
+@pytest.mark.parametrize("field", ["amount", "decimals"])
+def test_conflicting_vault_balances_leave_a_decode_gap(
+    fixture: str, quote_amount: str, reverse: bool, phase: str, field: str
+) -> None:
+    tx = _read_fixture(fixture)
+    create, _ = _creation_instructions(tx)
+    vault_index = create["accounts"][10]
+    original = next(row for row in tx["meta"]["postTokenBalances"] if row["accountIndex"] == vault_index)
+    assert original["uiTokenAmount"]["amount"] == quote_amount
+    duplicate = deepcopy(original)
+    duplicate["uiTokenAmount"][field] = str(int(quote_amount) + 1) if field == "amount" else 8
+    rows = [row for row in tx["meta"][phase] if row["accountIndex"] != vault_index]
+    tx["meta"][phase] = rows + ([duplicate, original] if reverse else [original, duplicate])
+
+    result = decode_transaction(tx)
+
+    assert result.pools == ()
+    assert result.decode_failures == 1
+    assert not result.non_wsol_pools
+
+
+@pytest.mark.parametrize("invalid", [84990359190.75, 84990359190.0, "+84990359190", " 84990359190 ", "84_990_359_190"])
+def test_non_integer_wire_amount_cannot_match_final_quote_balance(invalid: int | float | str) -> None:
+    tx = _read_fixture("legacy")
+    create, _ = _creation_instructions(tx)
+    rows = tx["meta"]["postTokenBalances"]
+    duplicate = deepcopy(next(row for row in rows if row["accountIndex"] == create["accounts"][10]))
+    duplicate["uiTokenAmount"]["amount"] = invalid
+    rows.append(duplicate)
+
+    result = decode_transaction(tx)
+
+    assert not result.pools
+    assert result.decode_failures == 1
+
+
+@pytest.mark.parametrize("fixture", ["legacy", "v2", "mayhem"])
+def test_missing_final_quote_amount_reaches_quote_reconciliation(fixture: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    tx = _read_fixture(fixture)
+    create, _ = _creation_instructions(tx)
+    vault_index = create["accounts"][10]
+    quote_balance = next(row for row in tx["meta"]["postTokenBalances"] if row["accountIndex"] == vault_index)
+    del quote_balance["uiTokenAmount"]["amount"]
+    effective_quote = decoder._effective_quote
+    reached = False
+
+    def observe_reconciliation(
+        migrate: decoder._Invocation,
+        create: decoder._Invocation,
+        identity: tuple[str, str, str, str],
+        deposit: int,
+        context: decoder._MigrationContext,
+    ) -> int:
+        nonlocal reached
+        with pytest.raises(ValueError, match="final quote vault balance is missing") as error:
+            effective_quote(migrate, create, identity, deposit, context)
+        reached = True
+        raise error.value
+
+    monkeypatch.setattr(decoder, "_effective_quote", observe_reconciliation)
+    result = decode_transaction(tx)
+
+    assert reached
+    assert result.pools == ()
+    assert result.decode_failures == 1
+    assert not result.non_wsol_pools
+
+
+def test_transfer_fee_quote_is_counted_as_non_wsol() -> None:
+    result = decode_transaction(_read_fixture("fee_quote"))
+    assert result.pools == ()
+    assert result.non_wsol_pools == 1
+    assert result.decode_failures == 0
+
+
+def test_transfer_fee_quote_migration_event_must_report_the_gross_deposit() -> None:
+    tx = _read_fixture("fee_quote")
+    _, creation = _creation_instructions(tx)
+    completion = next(
+        ix
+        for group in tx["meta"]["innerInstructions"]
+        for ix in group["instructions"]
+        if _decode58(ix["data"]).startswith(MIGRATION_EVENT_PREFIX)
+    )
+    net_quote_offset = 16 + 132
+    deposit_quote_offset = 16 + 72
+    net_quote = _decode58(creation["data"])[net_quote_offset : net_quote_offset + 8]
+    data = _decode58(completion["data"])
+    completion["data"] = _encode58(data[:deposit_quote_offset] + net_quote + data[deposit_quote_offset + 8 :])
+    _set_trace_logs(tx)
+
+    result = decode_transaction(tx)
+    assert result.pools == ()
+    assert result.non_wsol_pools == 0
+    assert result.decode_failures == 1
+
+
+def test_wsol_pool_quote_reserve_must_match_the_instruction_input() -> None:
+    tx = _read_fixture("legacy")
+    create, event = _creation_instructions(tx)
+    data = bytearray(_decode58(event["data"]))
+    data[16 + 132] ^= 1  # Change the credited quote without changing either event's input amounts.
+    event["data"] = _encode58(bytes(data))
+    _set_trace_logs(tx)
+    # Keep final vault evidence consistent with the altered reserve so the deposit check must catch it.
+    _set_final_quote_balance(tx, create, int.from_bytes(data[16 + 132 : 16 + 140], "little"))
+
+    result = decode_transaction(tx)
+    assert result.pools == ()
+    assert result.decode_failures == 1
+
+
 def test_no_op_and_failed_transactions() -> None:
     tx = json.loads((FIXTURES / "pump_migration_no_op.json").read_text())["result"]
     assert "Program log: Bonding curve already migrated" in tx["meta"]["logMessages"]
@@ -140,7 +269,7 @@ def test_nested_migration_and_unrelated_create_pool() -> None:
     queue.extend(create_subtree)
     # Isolate ancestry matching from boost and log reconciliation.
     queue[:] = _without_boost(queue)
-    tx["meta"]["postTokenBalances"] = []
+    _set_final_quote_balance(tx, create_subtree[0])
     _set_trace_logs(tx)
 
     keys = decoder._account_keys(tx)
@@ -153,8 +282,17 @@ def test_nested_migration_and_unrelated_create_pool() -> None:
     assert result.decode_failures == 1
 
 
-@pytest.mark.parametrize("defect", [None, "short_pubkey", "missing_event_accounts"])
-def test_multiple_migrations_in_one_transaction(defect: str | None) -> None:
+@pytest.mark.parametrize(
+    ("defect", "expected_modes"),
+    [
+        (None, {"mayhem", "standard"}),
+        ("short_pubkey", {"standard"}),
+        ("missing_event_accounts", {"standard"}),
+        ("conflicting_balance", {"mayhem"}),
+        ("nonnumeric_balance", {"mayhem"}),
+    ],
+)
+def test_multiple_migrations_in_one_transaction(defect: str | None, expected_modes: set[str]) -> None:
     m2 = json.loads((FIXTURES / "pump_migration_v2.json").read_text())["result"]
     m3 = json.loads((FIXTURES / "pump_migration_mayhem.json").read_text())["result"]
     first = m2["transaction"]["message"]
@@ -165,6 +303,10 @@ def test_multiple_migrations_in_one_transaction(defect: str | None) -> None:
         keys.extend(loaded["writable"] + loaded["readonly"])
     offset = len(first["accountKeys"])
     first["accountKeys"].extend(second["accountKeys"])
+    for kind in ("preTokenBalances", "postTokenBalances"):
+        m2["meta"][kind].extend(
+            dict(balance, accountIndex=balance["accountIndex"] + offset) for balance in m3["meta"][kind]
+        )
     first_count = len(first["instructions"])
     first["instructions"].extend(second["instructions"])
     group_end = []
@@ -182,9 +324,16 @@ def test_multiple_migrations_in_one_transaction(defect: str | None) -> None:
         completion["data"] = _encode58(_decode58(completion["data"])[: 16 + 128 + 31])
     elif defect == "missing_event_accounts":
         del completion["accounts"]
+    elif defect in ("conflicting_balance", "nonnumeric_balance"):
+        create, _ = _creation_instructions(m2)
+        rows = m2["meta"]["postTokenBalances"]
+        duplicate = deepcopy(next(row for row in rows if row["accountIndex"] == create["accounts"][10]))
+        amount = duplicate["uiTokenAmount"]["amount"]
+        duplicate["uiTokenAmount"]["amount"] = str(int(amount) + 1) if defect == "conflicting_balance" else "invalid"
+        rows.append(duplicate)
 
     result = decode_transaction(m2)
-    assert {pool.mode for pool in result.pools} == ({"standard"} if defect else {"mayhem", "standard"})
+    assert {pool.mode for pool in result.pools} == expected_modes
     assert result.decode_failures == int(defect is not None)
 
 
@@ -328,6 +477,14 @@ def _creation_instructions(tx: Any) -> tuple[dict[str, str], dict[str, str]]:  #
     return create, event
 
 
+def _set_final_quote_balance(tx: dict[str, Any], create: dict[str, Any], amount: int | None = None) -> None:
+    vault_index = create["accounts"][10]
+    balance = next(b for b in tx["meta"]["postTokenBalances"] if b["accountIndex"] == vault_index)
+    if amount is None:
+        amount = int.from_bytes(_decode58(create["data"])[18:26], "little")
+    balance["uiTokenAmount"]["amount"] = str(amount)
+
+
 @pytest.mark.parametrize(("slot", "expected"), [(379_632_031, "standard"), (379_632_032, None)])
 def test_legacy_requires_slot_before_first_observed_flag(slot: int, expected: str | None) -> None:
     tx = json.loads((FIXTURES / "pump_migration_legacy.json").read_text())["result"]
@@ -373,7 +530,8 @@ def test_missing_boost_cpi_never_uses_unboosted_deposit(boost_evidence: str) -> 
     tx = json.loads((FIXTURES / "pump_migration_v2.json").read_text())["result"]
     group = tx["meta"]["innerInstructions"][0]
     group["instructions"] = _without_boost(group["instructions"])
-    tx["meta"]["postTokenBalances"] = []  # The remaining boost evidence is entirely in the logs.
+    create, _ = _creation_instructions(tx)
+    _set_final_quote_balance(tx, create)  # Only the logs indicate that a boost took place.
     logs = tx["meta"]["logMessages"]
     if boost_evidence == "instruction_log":
         logs[:] = [log for log in logs if not _is_boost_event_log(log)]
@@ -544,9 +702,7 @@ def test_r3_h4_retained_vault_debit_requires_decoded_boost() -> None:
     retained = _without_boost(group["instructions"])
     retained.insert(boost_start, dict(transfer, stackHeight=2))
     group["instructions"] = retained
-    tx["meta"]["postTokenBalances"] = [
-        balance for balance in tx["meta"]["postTokenBalances"] if balance["accountIndex"] != vault_index
-    ]
+    _set_final_quote_balance(tx, create)  # Reconciliation would pass if the unexplained debit were ignored.
     _set_trace_logs(tx)
     result = decoder.prepare_transaction(tx)
     assert not result.openings

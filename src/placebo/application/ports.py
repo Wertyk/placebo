@@ -143,3 +143,7 @@ class CohortMarketData(PoolMarketData, Protocol):
     @property
     def last_receipt_unix(self) -> float | None:
         """Origin time of the last successful port response, including cache hits."""
+
+    @property
+    def last_response_age_seconds(self) -> int | None:
+        """HTTP Age of the last successful response, zero if absent, or None for a local cache hit."""

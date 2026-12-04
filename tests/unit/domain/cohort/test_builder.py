@@ -37,7 +37,7 @@ def _cohort(candles: list[Candle], cutoff: int, *, currency: str, t0: int = 0) -
         open_b0_raw=np.array([100], dtype=np.int64),
         base_decimals=np.array([0], dtype=np.int64),
         mayhem=np.zeros(1, dtype=np.bool_),
-        provenance=Provenance(True, "fixture", None, {}, candle_provider="fixture"),
+        provenance=Provenance(True, "fixture", None, {}, candle_provider="synthetic"),
     )
 
 

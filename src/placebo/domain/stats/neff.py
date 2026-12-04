@@ -18,7 +18,7 @@ def effective_trial_count(pnl: ArrayLike) -> float:
 
     varying = values[:, np.any(values != values[0], axis=0)]
     n_varying = varying.shape[1]
-    if n_varying <= 1:
+    if n_varying <= 1 or np.all(varying == varying[:, :1]):
         return 1.0
 
     centered = np.column_stack([centered_pnl(column)[0] for column in varying.T])

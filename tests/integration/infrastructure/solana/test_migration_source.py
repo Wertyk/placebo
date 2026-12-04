@@ -11,7 +11,7 @@ import pytest
 from solders.hash import Hash
 from solders.pubkey import Pubkey
 
-from placebo.application.ports_onchain import OnchainReadError
+from placebo.application.ports_onchain import OnchainReadError, SignatureHit
 from placebo.application.use_cases.scan_migrations import MigrationScan, scan_migrations
 from placebo.domain.market.models import PoolRef
 from placebo.domain.universe.migration import MAINNET_GENESIS_HASH, WSOL_MINT
@@ -52,7 +52,7 @@ class Ledger:
     def scan(self) -> MigrationScan:
         with httpx.Client(transport=httpx.MockTransport(self.response)) as client:
             source = SolanaMigrationSource(
-                SolanaRpc(client, "https://rpc.example", min_interval=0, max_retries=0), self.path
+                SolanaRpc(client, "https://rpc.example", min_interval=0, max_retries=0, sleep=lambda _: None), self.path
             )
             return scan_migrations(source, self.start, self.end)
 
@@ -161,17 +161,76 @@ def test_resume_replays_cached_pages_and_transactions(tmp_path: Path) -> None:
         "getSlot",
         "getAccountInfo",
         "getTransaction",
+        "getTransaction",
+        "getTransaction",
         "getSignaturesForAddress",
         "getBlockTime",
     ]
     assert ledger.requests[-2][1][1] == {"commitment": "finalized", "limit": 50, "before": "before"}
-    assert ledger.requests[-3] == ("getTransaction", ["gap", TX_CONFIG])
+    assert ledger.requests[-5:-2] == [("getTransaction", ["gap", TX_CONFIG])] * 3
     assert (result.null_transactions, result.decode_failures) == (1, 0)
     assert [row.q0_lamports for row in result.pools] == [84_990_359_056]
 
     ledger.requests.clear()
     ledger.scan()
-    assert ledger.methods() == ["getGenesisHash", "getSlot", "getAccountInfo", "getTransaction"]
+    assert ledger.methods() == ["getGenesisHash", "getSlot", "getAccountInfo", *(["getTransaction"] * 3)]
+
+
+@pytest.mark.parametrize("unavailable_code", [None, -32004])
+@pytest.mark.parametrize(("misses", "exhausted"), [(1, False), (3, True)])
+def test_transaction_retries_unavailable_bodies_and_caches_only_success(
+    tmp_path: Path, unavailable_code: int | None, misses: int, exhausted: bool
+) -> None:
+    ledger = Ledger(tmp_path)
+    hit = SignatureHit(ledger.signature, ledger.body["slot"], ledger.start)
+    unavailable = {"result": None} if unavailable_code is None else {"error": {"code": unavailable_code}}
+    responses = iter([unavailable] * misses + [{"result": ledger.body}])
+    sleeps: list[float] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        call = json.loads(request.content)
+        if call["method"] == "getGenesisHash":
+            return httpx.Response(200, json={"result": MAINNET_GENESIS_HASH})
+        assert (call["method"], call["params"]) == ("getTransaction", [hit.signature, TX_CONFIG])
+        return httpx.Response(200, json=next(responses))
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        rpc = SolanaRpc(http, "https://rpc.example", min_interval=0, sleep=sleeps.append)
+        source = SolanaMigrationSource(rpc, tmp_path)
+        first = source.transaction(hit)
+        assert (first is None) == exhausted
+        assert source.rpc_calls == (4 if exhausted else 3)  # Includes the genesis check.
+        assert len(sleeps) == (2 if exhausted else 1)
+
+        cached = source.transaction(hit)
+        assert cached is not None
+        assert cached.signature == hit.signature
+        assert cached.evidence_gaps == 0
+        assert source.transaction(hit) == cached
+        assert source.rpc_calls == (5 if exhausted else 3)
+
+
+@pytest.mark.parametrize(("misses", "recovered"), [(3, True), (6, False)])
+def test_block_status_not_available_yet_uses_the_rpc_retry_policy(
+    tmp_path: Path, misses: int, *, recovered: bool
+) -> None:
+    ledger = Ledger(tmp_path)
+    hit = SignatureHit(ledger.signature, ledger.body["slot"], ledger.start)
+    responses = iter([{"error": {"code": -32014}}] * misses + [{"result": ledger.body}])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        call = json.loads(request.content)
+        if call["method"] == "getGenesisHash":
+            return httpx.Response(200, json={"result": MAINNET_GENESIS_HASH})
+        return httpx.Response(200, json=next(responses))
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        rpc = SolanaRpc(http, "https://rpc.example", min_interval=0, sleep=lambda _: None)
+        source = SolanaMigrationSource(rpc, tmp_path)
+        result = source.transaction(hit)
+        # Default max_retries=5: six RPC attempts, then a gap without source-level retries.
+        assert (result is not None) == recovered
+        assert source.rpc_calls == 1 + (misses + 1 if recovered else misses)
 
 
 @pytest.mark.parametrize(
@@ -231,14 +290,16 @@ def test_creation_lookup_proves_the_finalized_migration(tmp_path: Path, case: st
         return httpx.Response(200, json={"result": page})
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as http:
-        source = SolanaMigrationSource(SolanaRpc(http, "https://rpc.example", min_interval=0), ledger.path)
+        source = SolanaMigrationSource(
+            SolanaRpc(http, "https://rpc.example", min_interval=0, sleep=lambda _: None), ledger.path
+        )
         expected = ledger.start if case in ("agreement", "older_reference") else None
         assert source.pool_creation_time(pool.pool_address) == expected
         assert slot_reads == ([] if case == "older_missing_body" else [pool.slot])
         if case == "older_reference":
             assert lookups == ["older", ledger.signature]
         elif case == "older_missing_body":
-            assert lookups == ["older"]
+            assert lookups == ["older", "older", "older"]
         elif case == "slot_conflict":
             slot_time = start
             assert source.pool_creation_time(pool.pool_address) == ledger.start

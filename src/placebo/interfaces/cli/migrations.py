@@ -73,8 +73,7 @@ def _print_summary(result: MigrationScan, out: Path | None, end: datetime, elaps
         typer.echo(
             f"Coverage gap: unverified finalized tail [{_format_utc(result.uncovered_tail_start)}, {_format_utc(end)})"
         )
-    typer.echo(f"Withdrawal authorities scanned: {', '.join(result.authorities)}")
-    typer.echo("WARNING: Withdrawal authority history for this window is unverified.", err=True)
+    _print_authority_history(result)
     typer.echo(f"Skipped non-WSOL pools={result.non_wsol_pools}, duplicate pools={result.duplicate_pools}")
     for authority in result.uncovered_authorities:
         typer.echo(f"Coverage gap: signature index for {authority} exhausted before reaching --from.")
@@ -82,6 +81,13 @@ def _print_summary(result: MigrationScan, out: Path | None, end: datetime, elaps
         f"RPC calls={result.rpc_calls}, boundary RPC calls={result.boundary_rpc_calls}, "
         f"monotonicity fallbacks={result.monotonicity_fallbacks}, elapsed={elapsed:.2f}s"
     )
+
+
+def _print_authority_history(scan: MigrationScan) -> None:
+    typer.echo(f"Withdrawal authorities scanned: {', '.join(scan.authorities)}")
+    typer.echo(f"authority_history_verified={int(scan.authority_history_verified)}")
+    if not scan.authority_history_verified:
+        typer.echo("WARNING: Withdrawal authority history for this window is unverified.", err=True)
 
 
 def _utc_bound(value: str, flag: str) -> datetime:
