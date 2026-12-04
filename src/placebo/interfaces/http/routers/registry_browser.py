@@ -2,6 +2,7 @@
 
 from base64 import b64encode
 from collections.abc import Callable
+from hashlib import sha256
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -12,10 +13,9 @@ from placebo.application.use_cases.read_registry import RegistrationAlreadyFinal
 from placebo.domain.registry.payload import REGISTRY_ACTIVATION_SLOT, RegistrationPayload, report_cutoff
 from placebo.domain.registry.record import RegistrationRecord
 from placebo.domain.spec.errors import SpecError
-from placebo.interfaces.http.envelope import api_provenance
 from placebo.interfaces.http.limits import MAX_REGISTRATION_SPECS, MAX_REGISTRY_PAYLOAD_BYTES
 from placebo.interfaces.http.rate_limit import rate_limit
-from placebo.interfaces.http.registry_cache import REGISTRY_RETRY_SECONDS, RegistryCache
+from placebo.interfaces.http.registry_cache import REGISTRY_RETRY_SECONDS, RegistryCache, RegistrySnapshot
 from placebo.interfaces.http.registry_input import (
     CHECKOUT,
     HEX_DIGEST,
@@ -30,7 +30,7 @@ from placebo.interfaces.http.registry_input import (
 )
 from placebo.interfaces.http.registry_verification import require_published_provenance, verify_registration_steps
 from placebo.interfaces.http.request_body import read_json
-from placebo.interfaces.http.routers.registry import CHAIN_METADATA
+from placebo.interfaces.http.routers.registry import registry_envelope
 from placebo.interfaces.http.schemas import compact_json
 from placebo.interfaces.published_registry import load_published_payloads, verify_record
 from placebo.interfaces.registry_provenance import journal_commitment
@@ -38,10 +38,6 @@ from placebo.interfaces.registry_provenance import journal_commitment
 router = APIRouter()
 _PAYLOADS = CHECKOUT / "registry"
 _READ_LIMIT = [Depends(rate_limit("registry_read"))]
-
-
-def _envelope(request: Request) -> dict[str, object]:
-    return {"provenance": {**api_provenance(request).model_dump(), **CHAIN_METADATA}, "attribution": []}
 
 
 async def _document[Model: BaseModel](request: Request, model: type[Model], message: str) -> Model:
@@ -129,7 +125,7 @@ def _prepare(
         "last_valid_block_height": prepared.last_valid_block_height,
         "spec_preimages": preimages,
         "journal": data.journal,
-        **_envelope(request),
+        **registry_envelope(request, preparing=True),
     }
 
 
@@ -202,9 +198,31 @@ def _issue(issue: RegistryIssue) -> dict[str, object]:
     }
 
 
+def _batch_2(
+    published: dict[str, RegistrationPayload], cache: RegistryCache, snapshot: RegistrySnapshot
+) -> dict[str, object] | None:
+    try:
+        digest = sha256((_PAYLOADS / "batch-2.json").read_bytes()).hexdigest()
+    except OSError:
+        return None
+    payload = published.get(digest)
+    if payload is None or payload.batch != "batch-2":
+        return None
+    complete = not snapshot.refreshing and snapshot.complete(digest) and not cache.has_unindexed_finality(digest)
+    return {
+        "payload_sha256": digest,
+        "report_at": payload.report_at,
+        "journal_head": payload.journal_head,
+        "n_trials": payload.n_trials,
+        "specs": payload.specs,
+        "index_complete": complete,
+    }
+
+
 @router.get("/registry", dependencies=_READ_LIMIT)
 def registry_index(request: Request) -> dict[str, object]:
-    snapshot = request.app.state.registry_cache.get()
+    cache: RegistryCache = request.app.state.registry_cache
+    snapshot = cache.get()
     index = snapshot.index
     published, _ = load_published_payloads(_PAYLOADS)
     return {
@@ -220,7 +238,8 @@ def registry_index(request: Request) -> dict[str, object]:
         "fetched_at": snapshot.fetched_at,
         "stale": snapshot.stale,
         "refreshing": snapshot.refreshing,
-        **_envelope(request),
+        "batch_2": _batch_2(published, cache, snapshot),
+        **registry_envelope(request),
     }
 
 
@@ -247,7 +266,7 @@ def registry_detail(request: Request, memo_hash: str) -> dict[str, object]:
         "steps": verified.steps,
         "stale": snapshot.stale,
         "refreshing": snapshot.refreshing,
-        **_envelope(request),
+        **registry_envelope(request),
     }
 
 
@@ -280,7 +299,7 @@ def _verify(request: Request, data: VerifyRequest) -> dict[str, object]:
         "steps": verified.steps,
         "stale": snapshot.stale,
         "refreshing": snapshot.refreshing,
-        **_envelope(request),
+        **registry_envelope(request),
     }
 
 

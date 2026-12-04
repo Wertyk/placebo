@@ -38,6 +38,8 @@ export async function signAndSend(wallet, payer, transaction) {
   if (!validAccount(payer) || account?.address !== payer || !supportsLegacy(wallet)) {
     throw new Error("The active account changed. Connect and confirm again.");
   }
-  const [result] = await wallet.features[SIGN].signAndSendTransaction({ account, transaction, chain: CHAIN });
+  const [result] = await wallet.features[SIGN].signAndSendTransaction({
+    account, transaction, chain: CHAIN, options: { preflightCommitment: "confirmed" },
+  });
   return signatureToBase58(result?.signature);
 }

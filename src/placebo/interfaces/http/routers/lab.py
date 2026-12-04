@@ -45,6 +45,7 @@ from placebo.interfaces.http.schemas import (
     run_journal,
     run_metadata,
     run_report,
+    unique_report_fields,
 )
 from placebo.interfaces.http.verdict import verdict
 from placebo.interfaces.journal_input import MAX_JOURNAL_BYTES, parse_journal_json
@@ -127,13 +128,6 @@ def _evaluate(data: RunRequest, cohort_dir: Path, clock: Callable[[], float], st
     return response
 
 
-def _unique_recording_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate recording field")
-    return result
-
-
 def _read_recording(path: Path) -> RecordedResponse:
     try:
         with path.open("rb") as stream:
@@ -143,7 +137,7 @@ def _read_recording(path: Path) -> RecordedResponse:
     if len(raw) > MAX_DEMO_BYTES:
         raise HTTPException(422, "Invalid recorded demo.")
     try:
-        saved = RecordedPayload.model_validate(json.loads(raw, object_pairs_hook=_unique_recording_fields))
+        saved = RecordedPayload.model_validate(json.loads(raw, object_pairs_hook=unique_report_fields))
     except ValueError, OverflowError, RecursionError:
         raise HTTPException(422, "Invalid recorded demo.") from None
 

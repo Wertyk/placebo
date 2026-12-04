@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
 
 from placebo import bootstrap
+from placebo.application.ports_registry import REGISTRATION_BLOCKHASH_COMMITMENT
 from placebo.application.use_cases.read_registry import RegistrationAlreadyFinalizedError, registration_record
 from placebo.domain.registry.payload import InvalidRegistrationWindowError, RegistrationPayload
 from placebo.interfaces.http.envelope import api_provenance
@@ -18,7 +19,16 @@ from placebo.interfaces.registry_provenance import verify_provenance
 
 router = APIRouter()
 _DEMO_PAYLOAD = Path(__file__).resolve().parents[5] / "web" / "spike" / "demo-payload.json"
-CHAIN_METADATA = {"chain": "solana:mainnet", "commitment": "finalized"}
+
+
+def registry_envelope(request: Request, *, preparing: bool = False) -> dict[str, object]:
+    commitment = (
+        {"blockhash_commitment": REGISTRATION_BLOCKHASH_COMMITMENT} if preparing else {"commitment": "finalized"}
+    )
+    return {
+        "provenance": {**api_provenance(request).model_dump(), "chain": "solana:mainnet", **commitment},
+        "attribution": [],
+    }
 
 
 async def _registration_request(request: Request) -> tuple[str, RegistrationPayload]:
@@ -63,8 +73,7 @@ async def unsigned_registration(request: Request) -> dict[str, object]:
         "registry": prepared.registry_address,
         "transaction_base64": b64encode(prepared.unsigned_transaction).decode("ascii"),
         "last_valid_block_height": prepared.last_valid_block_height,
-        "provenance": {**api_provenance(request).model_dump(), **CHAIN_METADATA},
-        "attribution": [],
+        **registry_envelope(request, preparing=True),
     }
 
 
@@ -86,9 +95,10 @@ def registration_status(request: Request, signature: str) -> dict[str, object]:
         "finalized": transaction is not None,
         "block_time": transaction.block_time if transaction is not None else None,
         "slot": transaction.slot if transaction is not None else None,
+        "fee_lamports": transaction.fee_lamports if transaction is not None else None,
+        "payer": transaction.payer if transaction is not None else None,
         "failed": transaction.failed if transaction is not None else None,
         "registration": digest is not None,
         "payload_sha256": digest,
-        "provenance": {**api_provenance(request).model_dump(), **CHAIN_METADATA},
-        "attribution": [],
+        **registry_envelope(request),
     }

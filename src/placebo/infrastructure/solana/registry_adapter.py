@@ -11,6 +11,7 @@ from solders.transaction import SanitizeError, VersionedTransaction
 
 from placebo.application.ports_onchain import OnchainReadError
 from placebo.application.ports_registry import (
+    REGISTRATION_BLOCKHASH_COMMITMENT,
     MemoV2,
     RecentBlockhash,
     RegistryInstruction,
@@ -21,12 +22,13 @@ from placebo.application.ports_registry import (
 )
 from placebo.domain.registry.payload import MEMO_PROGRAM_ADDRESS
 from placebo.domain.universe.migration import MAINNET_GENESIS_HASH
-from placebo.infrastructure.solana.rpc import SolanaRpc
+from placebo.infrastructure.solana.rpc import RpcBlockhashNotFoundError, SolanaRpc
 
 _SYSTEM_PROGRAM_ADDRESS = "11111111111111111111111111111111"
 _TRANSFER_DISCRIMINANT = b"\x02\x00\x00\x00"
 _TRANSFER_DATA_SIZE = 12
 _TRANSFER_ACCOUNT_COUNT = 2
+_MAX_U64 = (1 << 64) - 1
 _FINALIZED = {"commitment": "finalized"}
 
 
@@ -116,7 +118,16 @@ def decode_registry_transaction(value: object, *, signature: str) -> RegistryTra
         meta = _object(result["meta"])
         keys = _account_keys(tx, meta)
         instructions = tuple(_decode_instruction(instruction, keys) for instruction in tx.message.instructions)
-        return RegistryTransaction(signature, slot, block_time, keys[0], instructions, failed=meta["err"] is not None)
+        fee = meta.get("fee")
+        return RegistryTransaction(
+            signature,
+            slot,
+            block_time,
+            keys[0],
+            instructions,
+            failed=meta["err"] is not None,
+            fee_lamports=fee if type(fee) is int and 0 <= fee <= _MAX_U64 else None,
+        )
     except IndexError, KeyError, SanitizeError, ValueError:
         raise OnchainReadError("getTransaction returned invalid registry transaction evidence") from None
 
@@ -137,7 +148,7 @@ class SolanaRegistryChain:
             raise OnchainReadError("getFirstAvailableBlock returned an invalid slot") from None
 
     def latest_blockhash(self) -> RecentBlockhash:
-        result = self._rpc.call("getLatestBlockhash", [_FINALIZED])
+        result = self._rpc.call("getLatestBlockhash", [{"commitment": REGISTRATION_BLOCKHASH_COMMITMENT}])
         try:
             value = _object(_object(result)["value"])
             blockhash = _string(value["blockhash"])
@@ -161,11 +172,20 @@ class SolanaRegistryChain:
                 "sendTransaction",
                 [
                     b64encode(signed_transaction).decode("ascii"),
-                    {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "finalized"},
+                    {
+                        "encoding": "base64",
+                        "skipPreflight": False,
+                        "preflightCommitment": REGISTRATION_BLOCKHASH_COMMITMENT,
+                    },
                 ],
             )
             if result != signature:
                 raise OnchainReadError("RPC result does not match the signed transaction signature")
+        except RpcBlockhashNotFoundError:
+            raise OnchainReadError(
+                f"RPC preflight reported BlockhashNotFound for local signature {signature}. "
+                "Check this signature before retrying. If needed, prepare and sign again with a fresh blockhash."
+            ) from None
         except OnchainReadError as error:
             raise OnchainReadError(f"submission uncertain for local signature {signature}: {error}") from None
         return signature

@@ -132,7 +132,7 @@ def test_status_schema_examples_and_normalize(lab: Lab, spec: dict[str, Any]) ->
             "expires_at": None,
             "pools_with_candles": len(lab.cohort.pool_ids),
             "survivors": int(lab.cohort.alive_now.sum()),
-            "dead": len(lab.cohort.pool_ids) - int(lab.cohort.alive_now.sum()),
+            "dead": None,
             "no_trade_pools": lab.cohort.provenance.no_trade_pool_count,
         }
     ]
@@ -238,6 +238,7 @@ def test_real_format_archive_summary_expires_and_carries_credits(lab: Lab, spec:
     status = _wire(lab.client.get(STATUS), real=True)
     real = next(item for item in status["cohorts"] if item["label"] == "real")
     assert real["fingerprint"] == archive.stem
+    assert real["dead"] is None  # The legacy format may not distinguish dead pools from unknown snapshots.
     assert real["expires_at"] == real["acquired_at"] + COINGECKO_COHORT_MAX_AGE_SECONDS
     run = _wire(lab.client.post(RUN, json=_request(spec, archive)), real=True)
     ledger = _wire(lab.client.get(run["trades"]["url"]), real=True)
@@ -248,6 +249,21 @@ def test_real_format_archive_summary_expires_and_carries_credits(lab: Lab, spec:
     _wire(lab.client.post(RUN, json=_request(spec, archive)), HTTPStatus.NOT_FOUND)
     assert not archive.exists()
     assert all(key[0] != archive for key in run_cohort_loader._summary_cache)
+
+
+def test_cohort_summary_excludes_unknown_snapshots_from_dead_pools(lab: Lab, spec: dict[str, Any]) -> None:
+    missing = tuple(pool for pool, alive in zip(lab.cohort.pool_ids, lab.cohort.alive_now, strict=True) if not alive)[
+        :3
+    ]
+    assert missing
+    provenance = replace(lab.cohort.provenance, fingerprint="", snapshot_missing_pool_ids=missing)
+    cohort = replace(lab.cohort, provenance=provenance)
+    archive = lab.archive.with_name(cohort.provenance.fingerprint + ".npz")
+    bootstrap.save_cohort(archive, cohort)
+    summary = next(row for row in _wire(lab.client.get(STATUS))["cohorts"] if row["fingerprint"] == archive.stem)
+    run = _wire(lab.client.post(RUN, json=_request(spec, archive)))
+    assert summary["dead"] == run["counts"]["pools_with_candles"] - run["counts"]["survivors"] - len(missing)
+    assert run["counts"]["unknown_snapshots"] == len(missing)
 
 
 @pytest.mark.parametrize("cached", [False, True])

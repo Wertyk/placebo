@@ -1,4 +1,7 @@
-"use strict";
+import { drawLabCharts } from "./lab-charts.js";
+import { registrationFields } from "./registration.js";
+import { validAccount } from "./registry-core.js";
+import { api, count, deadPools, finite, number, percent, probability, short, signed, tone, utc, verdictTitle } from "./ui.js";
 
 const JOURNAL_KEY = "placebo.journal.v1";
 const JOURNAL_UNSAVED = "Not saved in this browser — export the journal";
@@ -14,61 +17,14 @@ const LABELS = {
   realistic_execution: "Realistic execution",
 };
 
-function finite(value) {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-function number(value) {
-  return finite(value) ? Number(value.toPrecision(6)).toString() : "—";
-}
-
-function signed(value) {
-  return finite(value) && value > 0 ? "+" + number(value) : number(value);
-}
-
-function percent(value, withSign = false) {
-  if (!finite(value)) return "—";
-  const scaled = value * 100;
-  // Two decimals for headline percentages; keep tiny rates (e.g. collisions) visible.
-  const text = scaled === 0 || Math.abs(scaled) >= 0.01 ? scaled.toFixed(2) : scaled.toPrecision(2);
-  return (withSign && scaled > 0 ? "+" : "") + text + "%";
-}
-
-function tone(value) {
-  return value > 0 ? "positive" : value < 0 ? "negative" : "";
-}
-
 function words(value) {
   return typeof value === "string" ? value.replaceAll("_", " ") : "—";
-}
-
-function utc(value) {
-  if (value == null) return "—";
-  const date = new Date(typeof value === "number" ? value * 1000 : value);
-  return Number.isNaN(date.valueOf()) ? "—" : date.toISOString().replace("T", " ").replace(/(?:\.000)?Z$/, " UTC");
-}
-
-function short(value) {
-  return value.length > 15 ? value.slice(0, 8) + "…" + value.slice(-5) : value;
 }
 
 function compact(value) {
   // Byte-for-byte ASCII escaping for the journal size limit applied by the server.
   return JSON.stringify(value).replace(/[^\x00-\x7f]/g, character =>
     "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
-}
-
-async function api(url, options = {}) {
-  const response = await fetch(url, { cache: "no-store", ...options });
-  if (!response.ok) {
-    const { detail } = await response.json();
-    if (response.status === 429 || response.status === 503) {
-      const wait = response.headers.get("Retry-After");
-      throw new Error(wait ? `${detail} Try again in ${wait} seconds.` : detail);
-    }
-    throw new Error(typeof detail === "string" ? detail : `${detail.path}: ${detail.message}`);
-  }
-  return response.json();
 }
 
 function post(url, body, signal) {
@@ -145,7 +101,7 @@ function withJournalLock(action) {
   return navigator.locks ? navigator.locks.request(JOURNAL_KEY, action) : action();
 }
 
-function tradeRow(row) {
+function tradeRow(row, notional, real) {
   const pool = row.pool_id;
   const entryTotal = row.entry_fee_sol + row.entry_base_fee_sol + row.entry_priority_fee_sol;
   const exitTotal = row.exit_fee_sol + row.exit_base_fee_sol + row.exit_priority_fee_sol;
@@ -153,11 +109,13 @@ function tradeRow(row) {
     key: pool + "/" + row.entry_fill_time,
     pool,
     shortPool: short(pool),
-    link: row.geckoterminal_url,
-    synthetic: !row.geckoterminal_url,
+    linkPool: real && validAccount(pool) ? pool : "",
     entry: utc(row.entry_fill_time),
     exit: utc(row.exit_fill_time),
-    outcome: words(row.outcome),
+    outcome: row.outcome === "time" ? "time exit" : words(row.outcome),
+    outcomeTone: row.outcome === "take_profit" ? "step-pass" :
+      row.outcome === "time" ? "step-unknown" : "step-fail",
+    netReturn: percent(notional ? row.net_pnl_sol / notional : null, true),
     prices: `${number(row.entry_price)} → ${number(row.exit_price)} SOL/token`,
     tokens: number(row.tokens),
     feeTotal: number(entryTotal + exitTotal),
@@ -167,119 +125,8 @@ function tradeRow(row) {
   };
 }
 
-function waterfallOption(steps) {
-  const names = ["Naive\nsurvivors", "Δ Dead\npools", "Δ Execution", "Realistic"];
-  const [naive, withDead, realistic] = steps.map(step => step.mean_pnl_sol);
-  const ranges = [[0, naive], [naive, withDead], [withDead, realistic], [0, realistic]];
-  const [naiveFraction, deadFraction, realisticFraction] = steps.map(step => step.mean_fraction_of_notional);
-  const fractions = [[0, naiveFraction], [naiveFraction, deadFraction], [deadFraction, realisticFraction], [0, realisticFraction]];
-  const data = ranges.flatMap(([start, end], index) => {
-    const [from, to] = fractions[index];
-    return finite(start) && finite(end)
-      ? [[index, start, end, end - start, finite(from) && finite(to) ? to - from : null]]
-      : [];
-  });
-  return {
-    animation: false,
-    grid: { top: 29, right: 10, bottom: 42, left: 66 },
-    graphic: data.length ? [] : [{ type: "text", left: "center", top: "middle", style: { text: "No uncensored attempts" } }],
-    tooltip: {
-      renderMode: "richText",
-      formatter: ({ data: [index, , , delta, fraction] }) =>
-        `${names[index].replace("\n", " ")}  ${signed(delta)} SOL (${percent(fraction, true)} of notional)`,
-    },
-    xAxis: { type: "category", data: names, axisLabel: { interval: 0 }, axisLine: { onZero: false } },
-    yAxis: { type: "value", name: "SOL / attempt", axisLabel: { formatter: number } },
-    series: [{
-      type: "custom",
-      encode: { x: 0, y: [1, 2] },
-      data,
-      renderItem: (_params, item) => {
-        const [index, start, end, delta] = [0, 1, 2, 3].map(dimension => item.value(dimension));
-        const [center, y0] = item.coord([index, start]);
-        const y1 = item.coord([index, end])[1];
-        const width = Math.min(60, item.size([1, 0])[0] * 0.57);
-        const fill = index === 0 || index === 3 ? "#244caa" : delta < 0 ? "#a13d19" : "#146067";
-        return {
-          type: "group",
-          children: [
-            { type: "rect", shape: { x: center - width / 2, y: Math.min(y0, y1), width, height: Math.max(2, Math.abs(y0 - y1)) }, style: { fill } },
-            { type: "text", style: { x: center, y: Math.min(y0, y1) - 6, text: signed(delta), align: "center", verticalAlign: "bottom", fill: "#152034" } },
-          ],
-        };
-      },
-    }],
-  };
-}
-
-function histogramOption(placebo) {
-  const { counts, bin_edges: edges } = placebo.histogram;
-  const observed = placebo.t_obs;
-  const marker = finite(observed);
-  const data = counts.flatMap((count, index) =>
-    finite(edges[index]) && finite(edges[index + 1]) ? [[edges[index], edges[index + 1], count]] : []);
-  return {
-    animation: false,
-    grid: { top: 29, right: 20, bottom: 50, left: 58 },
-    graphic: data.length ? [] : [{ type: "text", left: "center", top: "middle", style: { text: "No placebo sample" } }],
-    tooltip: { renderMode: "richText", formatter: item => `${number(item.data[0])} to ${number(item.data[1])} SOL: ${item.data[2]} replicates` },
-    xAxis: {
-      type: "value", name: "Mean SOL / attempt", nameLocation: "center", nameGap: 32, scale: true,
-      axisLabel: { formatter: number, hideOverlap: true, showMaxLabel: false },
-    },
-    yAxis: { type: "value", name: "Replicates", minInterval: 1 },
-    series: [{
-      type: "custom",
-      encode: { x: [0, 1], y: 2 },
-      data,
-      renderItem: (_params, item) => {
-        const [left, top] = item.coord([item.value(0), item.value(2)]);
-        const [right, bottom] = item.coord([item.value(1), 0]);
-        return {
-          type: "rect",
-          shape: { x: left, y: top, width: Math.max(0, right - left - 1), height: bottom - top },
-          style: { fill: "#5274bd" },
-        };
-      },
-    }, {
-      type: "scatter",
-      data: marker ? [[observed, 0]] : [],
-      symbolSize: 0,
-      tooltip: { show: false },
-      markLine: {
-        symbol: "none",
-        lineStyle: { color: "#a13d19", width: 2 },
-        label: { formatter: "Strategy mean", position: "insideEndTop", color: "#832d10" },
-        tooltip: { show: false },
-        data: marker ? [{ xAxis: observed }] : [],
-      },
-    }],
-  };
-}
-
-const charts = new Map();
-const resizeCharts = new ResizeObserver(entries => {
-  for (const { target } of entries) {
-    charts.get(target)?.resize({ width: target.clientWidth, height: target.clientHeight });
-  }
-});
-
-function drawChart(id, option) {
-  const canvas = document.getElementById(id);
-  const wrapper = canvas?.parentElement;
-  if (!wrapper) return;
-  if (!charts.has(wrapper)) {
-    // A single canvas lets ECharts use the existing CSS layout under the strict style policy.
-    charts.set(wrapper, echarts.init(canvas, null, {
-      renderer: "canvas", width: wrapper.clientWidth, height: wrapper.clientHeight,
-    }));
-    resizeCharts.observe(wrapper);
-  }
-  charts.get(wrapper).setOption(option, { notMerge: true });
-}
-
-document.addEventListener("alpine:init", () => {
-  Alpine.data("strategyLab", () => (window.placeboRegistration ?? (lab => lab))({
+export function strategyLab() {
+  const lab = {
     cohorts: [],
     examples: [],
     limits: DEFAULT_LIMITS,
@@ -316,6 +163,7 @@ document.addEventListener("alpine:init", () => {
     storedJournalHead: "none",
 
     async init() {
+      void this.loadDemo(false);
       this.refreshJournal();
       window.addEventListener("storage", event => {
         if (event.key === JOURNAL_KEY || event.key === null) this.refreshJournal();
@@ -325,10 +173,13 @@ document.addEventListener("alpine:init", () => {
       if (status.status === "fulfilled") {
         this.limits = status.value.limits;
         this.configureRegistration?.(status.value.wallet_registration);
-        this.cohorts = status.value.cohorts.map(row => ({
-          ...row,
-          option: `${row.label === "real" ? "Real" : "Synthetic archive"} · ${row.pools_with_candles} pools · ${row.survivors} survivors / ${row.dead} dead · ${row.expires_at ? "expires " + utc(row.expires_at) : "no expiry"}`,
-        }));
+        this.cohorts = status.value.cohorts.map(row => {
+          const dead = row.dead == null ? "dead count unknown" : `${count(row.dead)} dead`;
+          const expiry = row.expires_at ? `expires ${utc(row.expires_at)}` : "no expiry";
+          return { ...row,
+            option: `${row.label === "real" ? "Real" : "Synthetic archive"} · ${count(row.pools_with_candles)} pools · ${count(row.survivors)} survivors / ${dead} · ${expiry}`,
+          };
+        });
         this.cohortChoice = this.cohorts.find(row => row.label === "real")?.fingerprint ?? "seed";
       }
       if (examples.status === "fulfilled") {
@@ -355,8 +206,15 @@ document.addEventListener("alpine:init", () => {
     get runButton() { return this.busy && !this.loadingDemo ? "Running…" : "Run strategy"; },
     get demoButton() { return this.loadingDemo ? "Loading demo…" : "Load recorded demo"; },
     get checkButton() { return this.checking ? "Checking…" : "Check"; },
-    get checkNotice() { return this.specHash ? "Valid spec · " + short(this.specHash) : ""; },
+    get checkNotice() { return this.specHash ? "Schema v1 valid · " + short(this.specHash) : ""; },
 
+    get examplePills() {
+      return this.examples.map(example => ({ ...example, selected: example.file === this.exampleChoice }));
+    },
+    selectExample(file) {
+      this.exampleChoice = file;
+      this.chooseExample();
+    },
     chooseExample() {
       const example = this.examples.find(row => row.file === this.exampleChoice);
       if (example) {
@@ -431,13 +289,14 @@ document.addEventListener("alpine:init", () => {
         this.busy = false;
       }
     },
-    async loadDemo() {
+    async loadDemo(scroll = true) {
+      if (this.busy) return;
       this.busy = true;
       this.loadingDemo = true;
       this.demoError = "";
       try {
-        const data = await api("/api/demo/recorded");
-        this.display(data);
+        const data = await api("/api/demo/recorded", { signal: AbortSignal.timeout(10_000) });
+        this.display(data, scroll);
       } catch (error) {
         this.demoError = error.message;
       } finally {
@@ -445,36 +304,60 @@ document.addEventListener("alpine:init", () => {
         this.busy = false;
       }
     },
-    display(data) {
+    display(data, scroll = true) {
       this.tradeSequence += 1;
       this.tradeLoading = false;
       this.tradeError = "";
       this.ledger = null;
       this.result = data;
       this.$nextTick(() => {
-        drawChart("ladder-chart", waterfallOption(data.ladder.steps));
-        drawChart("placebo-chart", histogramOption(data.placebo));
-        document.getElementById("results")?.scrollIntoView({ block: "start" });
+        drawLabCharts(data);
+        if (scroll) document.getElementById("results")?.scrollIntoView({ block: "start" });
+        document.fonts.ready.then(() => {
+          if (this.result?.provenance.run_id === data.provenance.run_id) drawLabCharts(data);
+        });
       });
     },
 
+    get showRecordedTradeNotice() { return Boolean(this.result?.recorded); },
     get liveResult() { return Boolean(this.result?.trades && !this.result.recorded); },
     get isSynthetic() { return this.result?.label === "synthetic"; },
     get isReal() { return this.result?.label === "real"; },
-    get credits() { return this.result?.attribution ?? []; },
     get resultClass() {
       return [this.isSynthetic && "synthetic-watermark", this.result?.recorded && "recorded-watermark"]
         .filter(Boolean).join(" ");
     },
     get resultLabel() { return this.isReal ? "Real cohort" : "Synthetic cohort"; },
     get resultName() { return this.result?.spec_name ?? "Unnamed strategy"; },
-    get recordedStamp() { return "RECORDED DEMO · " + (this.result?.recorded_at ?? "date unavailable"); },
-    get naivePercent() { return percent(this.result.ladder.steps[0].mean_fraction_of_notional, true); },
+    get verdictHeading() { return verdictTitle(this.result.verdict.status); },
+    get runHeader() {
+      const p = this.result.provenance;
+      return `SPEC ${short(this.result.spec_sha256)} · RUN ${short(p.run_id)} · B = ${count(this.result.placebo.replicates)}`;
+    },
+    get cohortHeader() {
+      return `${this.resultLabel} ${short(this.result.provenance.cohort_fingerprint)} · ${count(this.result.counts.pools_with_candles)} candle pools`;
+    },
+    get adjustedLabel() { return `Šidák-adjusted · N = ${count(this.result.placebo.n_trials)}`; },
+    get detectableEdge() {
+      return this.result.placebo.mde ? percent(this.result.placebo.mde.fraction_of_notional) : "—";
+    },
+    get markerLabel() {
+      const observed = this.result.placebo.t_obs;
+      return finite(observed) ? `Strategy mean ${signed(observed)} SOL / attempt` : "";
+    },
+    get notionalSol() {
+      const lamports = this.result?.ladder.steps[2].assumptions.find(row => row.key === "notional_lamports")?.value;
+      return finite(lamports) && lamports > 0 ? lamports / 1e9 : null;
+    },
+    get ladderUnits() {
+      return this.notionalSol ? `Mean net return per attempt · % of a ${number(this.notionalSol)} SOL stake`
+        : "Mean net return per attempt · % of stake";
+    },
+    get recordedStamp() { return "RECORDED DEMO · " + utc(this.result?.recorded_at); },
     get realisticPercent() { return percent(this.result.ladder.steps[2].mean_fraction_of_notional, true); },
-    get naiveTone() { return tone(this.result.ladder.steps[0].mean_pnl_sol); },
     get realisticTone() { return tone(this.result.ladder.steps[2].mean_pnl_sol); },
-    get rawP() { return number(this.result.placebo.p_value); },
-    get adjustedP() { return number(this.result.placebo.adjusted_p_value); },
+    get rawP() { return probability(this.result.placebo.p_value); },
+    get adjustedP() { return probability(this.result.placebo.adjusted_p_value); },
     get anchor() {
       const { journal_anchor, journal_anchor_reason } = this.result.provenance;
       return journal_anchor_reason ? `${journal_anchor} (${words(journal_anchor_reason)})` : journal_anchor;
@@ -488,23 +371,49 @@ document.addEventListener("alpine:init", () => {
         const delta = index && finite(value) && finite(prior.mean_pnl_sol)
           ? ` · Δ ${signed(value - prior.mean_pnl_sol)} SOL (${finite(fraction) && finite(prior.mean_fraction_of_notional) ? percent(fraction - prior.mean_fraction_of_notional, true) : "—"})`
           : "";
+        const assumptions = step.assumptions ?? [];
+        const execution = Object.fromEntries(assumptions.map(item => [item.key, item.value]));
+        const notes = {
+          naive_survivors: "Survivor snapshot only. Free fills at decision and exit closes.",
+          with_dead_pools: "Includes dead pools and keeps the free-fill model.",
+          realistic_execution: [
+            `${count(execution.latency_bars)}-bar latency`,
+            `${percent(finite(execution.pool_fee_bp) ? execution.pool_fee_bp / 10_000 : null, false, 2)} pool fee`,
+            `${percent(finite(execution.max_entry_slippage_bp) ? execution.max_entry_slippage_bp / 10_000 : null)} entry slippage cap`,
+          ].join(" · "),
+        };
         return {
           label: step.label,
           title: LABELS[step.label] ?? words(step.label),
           tone: tone(value),
           mean: `${signed(value)} SOL (${percent(fraction, true)})${delta}`,
-          counts: `${step.attempts} attempts · ${step.filled} filled · ${step.censored} censored`,
-          assumptions: (step.assumptions ?? []).map(item => `${item.key} = ${item.value} [${item.source}]`),
+          counts: `${count(step.attempts)} attempts · ${count(step.filled)} filled · ${count(step.censored)} censored`,
+          note: notes[step.label],
+          assumptions: assumptions.map(item => `${item.key} = ${item.value} [${item.source}]`),
         };
       });
     },
     get runCounts() {
       const c = this.result.counts;
-      return `${c.pools_with_candles} candle pools · ${c.survivors} survivors · ${c.pools_with_candles - c.survivors} dead · ${c.no_trade_pools} no-trade pools · ${c.unknown_snapshots ?? "unavailable"} unknown snapshots. ${c.decisions} decisions · ${c.attempts} attempts · ${c.filled} filled · ${c.unfilled} unfilled · ${c.slippage_rejected} slippage rejected · ${c.written_off} written off · ${c.censored} censored.`;
+      return `${count(c.pools_with_candles)} candle pools · ${count(c.survivors)} survivors · ${count(deadPools(c))} dead · ${count(c.no_trade_pools)} no-trade pools · ${count(c.unknown_snapshots)} unknown snapshots.`;
     },
-    get costSensitivity() {
+    get executionFunnel() {
+      const c = this.result.counts;
+      return [
+        ["Decisions", c.decisions], ["Attempts", c.attempts], ["Filled", c.filled],
+        ["Slippage rejected", c.slippage_rejected], ["Unfilled", c.unfilled],
+        ["Written off (of filled)", c.written_off], ["Censored", c.censored],
+      ].map(([label, total]) => ({ label, total: count(total) }));
+    },
+    get costBars() {
       const costs = this.result.ladder.cost_sensitivity;
-      return `0× ${signed(costs.mean_at_zero)} · 1× ${signed(costs.mean_at_one)} · 2× ${signed(costs.mean_at_two)} SOL per attempt`;
+      const means = [costs.mean_at_zero, costs.mean_at_one, costs.mean_at_two];
+      const maximum = Math.max(0, ...means.filter(finite).map(Math.abs)) || 1;
+      return means.map((mean, index) => {
+        const label = `${index}× cost`;
+        const value = this.notionalSol && finite(mean) ? percent(mean / this.notionalSol, true) : `${signed(mean)} SOL`;
+        return { label, value, magnitude: finite(mean) ? Math.abs(mean) / maximum : null, tone: tone(mean) };
+      });
     },
     get breakEven() {
       const costs = this.result.ladder.cost_sensitivity;
@@ -513,7 +422,7 @@ document.addEventListener("alpine:init", () => {
     },
     get histogramSummary() {
       const p = this.result.placebo;
-      return `${p.replicates.toLocaleString("en-US")} replicates · Seed ${p.seed} · Strategy mean ${signed(p.t_obs)} SOL per attempt`;
+      return `${count(p.replicates)} replays · Seed ${p.seed}`;
     },
     get mde() {
       const p = this.result.placebo;
@@ -550,12 +459,10 @@ document.addEventListener("alpine:init", () => {
       const metric = (title, value, note = "") => ({ title, value, note });
       const sharpeNote = row => words(row.status) + (row.moments_unstable ? " · unstable moments" : "");
       return [
-        metric("Placebo p", this.rawP),
-        metric("Šidák-adjusted p", this.adjustedP, this.anchorNote),
-        metric("Minimum detectable effect", this.mde),
-        metric("PSR", number(e.psr.probability), sharpeNote(e.psr)),
-        metric("DSR", number(e.dsr.probability), sharpeNote(e.dsr)),
-        metric("PBO", e.n_trials >= 10 ? number(e.pbo.probability) : "—", words(e.pbo.status)),
+        metric("Probabilistic Sharpe (PSR)", probability(e.psr.probability, 6), sharpeNote(e.psr)),
+        metric(`Deflated Sharpe (DSR) · N = ${count(e.n_trials)}`, probability(e.dsr.probability, 6), sharpeNote(e.dsr)),
+        { ...metric(`Sharpe · ${count(e.moments.n_periods)} periods`, signed(e.moments.sharpe, 2)), tone: tone(e.moments.sharpe) },
+        metric("Overfitting (PBO)", e.n_trials >= 10 ? number(e.pbo.probability) : "—", words(e.pbo.status)),
         metric("Trials (N)", e.n_trials, e.n_recomputed + " recomputed"),
         metric("Effective trials (N_eff)", number(e.n_eff), words(e.n_eff_status)),
       ];
@@ -597,7 +504,7 @@ document.addEventListener("alpine:init", () => {
       const { offset, total, rows } = this.ledger;
       return `${offset + 1}–${offset + rows.length} of ${total}`;
     },
-    get tradeRows() { return (this.ledger?.rows ?? []).map(tradeRow); },
+    get tradeRows() { return (this.ledger?.rows ?? []).map(row => tradeRow(row, this.notionalSol, this.isReal)); },
 
     refreshJournal() {
       const stored = readStoredJournal();
@@ -758,5 +665,11 @@ document.addEventListener("alpine:init", () => {
       ];
       return rows.map(([label, value]) => ({ label, value }));
     },
-  }));
-});
+  };
+  return Object.defineProperties(lab, Object.getOwnPropertyDescriptors(registrationFields()));
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("alpine:init", () => Alpine.data("strategyLab", strategyLab));
+  await import("./vendor/alpine-csp/alpine.min.js");
+}

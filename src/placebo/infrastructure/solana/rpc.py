@@ -18,6 +18,7 @@ from placebo.infrastructure.solana.settings import DEFAULT_MIN_INTERVAL_SECONDS
 
 _SERVER_ERROR = 500
 _HTTP_RATE_LIMIT = 429
+_SEND_PREFLIGHT_FAILURE = -32002
 # Agave codes: -32005 NodeUnhealthy, -32014 BlockStatusNotAvailableYet, -32016 MinContextSlotNotReached,
 # -32019 LongTermStorageUnreachable (observed live on the public endpoint while paging history).
 _TRANSIENT_RPC_ERRORS = {-32005, -32014, -32016, -32019}
@@ -30,6 +31,10 @@ class RpcResponseError(OnchainReadError):
     def __init__(self, method: str, code: int) -> None:
         super().__init__(f"{method} returned JSON-RPC error {code}")
         self.code = code
+
+
+class RpcBlockhashNotFoundError(RpcResponseError):
+    """Send preflight reported the BlockhashNotFound transaction error."""
 
 
 class SolanaRpc:
@@ -115,8 +120,16 @@ class SolanaRpc:
         try:
             payload = cast("dict[str, object]", response.json())
             error = payload.get("error")
-            if isinstance(error, dict) and type(error.get("code")) is int:
-                raise RpcResponseError(method, error["code"])
+            if isinstance(error, dict) and type(code := error.get("code")) is int:
+                data = error.get("data")
+                if (
+                    method == "sendTransaction"
+                    and code == _SEND_PREFLIGHT_FAILURE
+                    and isinstance(data, dict)
+                    and data.get("err") == "BlockhashNotFound"
+                ):
+                    raise RpcBlockhashNotFoundError(method, code)
+                raise RpcResponseError(method, code)
             return payload["result"]
         except AttributeError, KeyError, TypeError, ValueError:
             raise OnchainReadError(f"{method} returned an invalid JSON-RPC response") from None

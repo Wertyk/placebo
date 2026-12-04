@@ -1,16 +1,9 @@
-import { BUNDLE_KEY, HEX, checkDetailBytes, downloadBundle, readBundles, removeBundle, revealBundle, sha256Hex,
+import { BUNDLE_KEY, HEX, REGISTRY, checkDetailBytes, downloadBundle, readBundles, removeBundle, revealBundle, sha256Hex,
   validAccount, validSignature } from "./registry-core.js";
+import { count, short, utc } from "./ui.js";
 
 const API = "/api/registry";
 const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
-const short = value => value ? value.slice(0, 8) + "…" + value.slice(-5) : "—";
-
-function utc(seconds) {
-  if (seconds == null) return "—";
-  const date = new Date(seconds * 1000);
-  return Number.isNaN(date.valueOf()) ? "—" : date.toISOString().replace("T", " ").replace(/(?:\.\d+)?Z$/, " UTC");
-}
-
 async function request(path, data) {
   const options = { cache: "no-store", signal: AbortSignal.timeout(45_000) };
   if (data !== undefined) {
@@ -29,7 +22,7 @@ function badge(record, stored) {
   if (record.duplicate_of) return "Duplicate";
   if (record.published?.verification === "verified") return `${record.published.batch} · verified`;
   if (record.published) return "Official verification failed";
-  return stored ? "Yours" : "Payload not published";
+  return stored ? "Yours · saved bundle" : "Payload not published";
 }
 
 export function registryPage() {
@@ -37,6 +30,7 @@ export function registryPage() {
   let bundleRead = 0;
   let downloaded;
   return {
+    registryAddress: REGISTRY,
     index: null,
     loading: false,
     indexError: "",
@@ -90,8 +84,13 @@ export function registryPage() {
 
     get indexSummary() {
       if (!this.index) return "";
-      const { scanned, failed, unparseable, fetched_at } = this.index;
-      return `Scanned ${scanned} · Failed ${failed} · Unparseable ${unparseable} · Fetched ${utc(fetched_at)}`;
+      return `Fetched ${utc(this.index.fetched_at)}`;
+    },
+
+    get indexTiles() {
+      if (!this.index) return [];
+      return [["Scanned", this.index.scanned], ["Failed", this.index.failed], ["Unparseable", this.index.unparseable]]
+        .map(([label, total]) => ({ label, total: count(total) }));
     },
 
     get recordRows() {
@@ -99,9 +98,13 @@ export function registryPage() {
         const signature = validSignature(record.signature) ? record.signature : "";
         const payer = validAccount(record.payer) ? record.payer : "";
         const hash = typeof record.memo_hash === "string" && HEX.test(record.memo_hash) ? record.memo_hash : "";
-        return { signature, payer, hash, key: record.signature, slot: record.slot, time: utc(record.block_time),
+        const stored = this.stored.some(row => row.hash === hash);
+        const tone = record.authority_unverified ? "step-unknown" : record.duplicate_of ? "step-pending" :
+          record.published?.verification === "verified" || (stored && !record.published) ? "step-pass" :
+          record.published ? "step-fail" : "step-unknown";
+        return { signature, payer, hash, key: record.signature, slot: count(record.slot), time: utc(record.block_time), tone,
           shortSignature: short(signature), shortPayer: short(payer), shortHash: short(hash),
-          badge: badge(record, this.stored.some(row => row.hash === hash)) };
+          badge: badge(record, stored) };
       });
     },
 
@@ -140,20 +143,30 @@ export function registryPage() {
         const { detail, expected, bundle } = await load();
         const { payload, steps: browserSteps } = await checkDetailBytes(detail, expected, bundle);
         const cutoff = payload ? utc(payload.t_end) : "unverified";
-        const steps = [...detail.steps, ...browserSteps].map(step => ({
-          ...step,
-          detail: step.id === "forward" ? (payload ? `Pending until ${cutoff}` : "unverified") : step.detail,
-          tone: step.status === "fail" ? "negative" : step.status === "pass" ? "positive" : "muted",
-        }));
+        const authority = detail.records.find(row => !row.duplicate_of && !row.authority_unverified);
+        const forwardEligible = Boolean(payload && authority &&
+          ["onchain_memo", "before_t_end"].every(id => detail.steps.some(step => step.id === id && step.status === "pass")));
+        const pending = forwardEligible && payload.t_end > Date.now() / 1000;
+        const steps = [...detail.steps, ...browserSteps].map(step => {
+          if (step.id !== "forward" || step.status !== "unknown") return step;
+          if (!payload) return { ...step, detail: "unverified" };
+          if (!forwardEligible) return { ...step, detail: "A verified finalized registration with a forward window is required." };
+          return pending ? { ...step, status: "pending", detail: `Pending until ${cutoff}` } : step;
+        });
         if (version !== selection) return;
         this.selectedHash = expected;
         this.detail = {
           batch: payload?.batch ?? "unverified",
           cutoff,
+          forwardCutoff: payload ? cutoff : "",
+          forwardStart: forwardEligible && authority.block_time != null ? utc(authority.block_time) : "",
+          pending,
           stale: detail.stale,
+          refreshing: detail.refreshing,
+          metadata: payload ? `${count(payload.specs.length)} strategies · N = ${count(payload.n_trials)}` : "",
           summary: detail.records.length === 1 ? "1 matching finalized record" :
-            `${detail.records.length} matching finalized records`,
-          steps,
+            `${count(detail.records.length)} matching finalized records`,
+          steps: steps.map(step => ({ ...step, tone: "step-" + step.status })),
         };
       } catch (error) {
         if (version === selection) this.detailError = error.message || "Verification failed.";

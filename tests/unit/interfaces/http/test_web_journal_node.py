@@ -20,7 +20,7 @@ from placebo.interfaces.spec_input import parse_spec_json
 
 ROOT = Path(__file__).resolve().parents[4]
 
-NODE_TESTS = ("test_web_journal.cjs", "test_web_registry_core.cjs")
+NODE_TESTS = ("test_web_journal.cjs", "test_web_registry_core.cjs", "test_web_design.cjs")
 
 
 @pytest.fixture
@@ -32,10 +32,9 @@ def registration_fixture(tmp_path: Path) -> Path:
     template = RegistrationPayload.from_json((ROOT / "registry/batch-1.json").read_bytes())
     payload = replace(template, batch="Café 🚀", specs=(digest,), n_trials=1, journal_head=entry.entry_hash)
     payer = str(Keypair.from_seed(bytes(range(32))).pubkey())
-    blockhash = str(Hash.new_unique())
 
     def prepared(payload: RegistrationPayload) -> dict[str, object]:
-        wire = bootstrap.build_unsigned_registration(payer, blockhash, payload.memo())
+        wire = bootstrap.build_unsigned_registration(payer, str(Hash.new_unique()), payload.memo())
         return {
             "canonical_payload": payload.canonical_bytes().decode("ascii"),
             "payload_sha256": payload.sha256(),
@@ -47,9 +46,13 @@ def registration_fixture(tmp_path: Path) -> Path:
             "last_valid_block_height": 10,
         }
 
+    lab_payload = replace(payload, batch="browser-test")
+    demo_payload = RegistrationPayload.from_json((ROOT / "web/spike/demo-payload.json").read_bytes())
     fixture = {
         "prepared": prepared(payload),
-        "lab_prepared": prepared(replace(payload, batch="browser-test")),
+        "lab_prepared": prepared(lab_payload),
+        "lab_retry": prepared(lab_payload),
+        "spike_prepared": prepared(demo_payload),
         "payer": payer,
         "report_at": payload.report_at,
         "label": payload.batch,
@@ -65,7 +68,7 @@ def test_browser_modules_under_node(filename: str, registration_fixture: Path) -
     if node is None:
         pytest.skip("node is not installed")
     completed = subprocess.run(  # noqa: S603
-        [node, "--test", str(Path(__file__).with_name(filename))],
+        [node, "--experimental-vm-modules", "--test", str(Path(__file__).with_name(filename))],
         env={**environ, "PLACEBO_REGISTRATION_FIXTURE": str(registration_fixture)},
         capture_output=True,
         text=True,

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Strategy search · Placebo</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/search.js"></script>
+</head>
+<body x-data="searchPage">
+  <nav class="shell site-nav" aria-label="Main navigation">
+    <div class="site-brand"><a href="/">Placebo</a><span>edge or luck?</span></div>
+    <div class="site-links">
+      <a href="/lab.html">Lab</a>
+      <a href="/search.html" aria-current="page">Our search</a>
+      <a href="/registry.html">Registry</a>
+    </div>
+  </nav>
+  <main class="shell">
+    <header class="page-header search-header">
+      <div>
+        <p class="eyebrow identifier">Batch 2<template x-if="batch"><span> · cohort <span x-text="batch.cohort"></span> · B = <span x-text="batch.replicates"></span></span></template></p>
+        <h1 class="page-title" x-show="!batch">Our search</h1>
+        <template x-if="batch">
+          <h1 class="page-title"><span x-text="batch.total"></span> variants.<br>
+            <span x-show="batch.winner">One winner.<br></span><span x-bind:class="batch.headlineTone" x-text="batch.headlineVerdict"></span>
+          </h1>
+        </template>
+        <p class="lede">We searched our own strategies on a historical cohort. Every variant is recorded in the trial
+          journal, and the adjustment accounts for the entire search.</p>
+        <p class="notice" role="status" x-show="!batch" x-text="searchStatus" x-cloak></p>
+      </div>
+      <template x-if="batch && batch.discovery">
+        <section class="panel discovery">
+          <h2 class="eyebrow" x-text="batch.discoveryTitle">The discovery that wasn’t</h2>
+          <p class="support" x-text="batch.discovery.label"></p>
+          <p class="p-comparison"><span class="ice">p <span x-text="batch.discovery.raw"></span></span>
+            <span class="muted" aria-label="adjusted to">→</span> <span class="signal" x-text="batch.discovery.adjusted"></span></p>
+          <p class="support signal" x-show="batch.discovery.reliability" x-text="batch.discovery.reliability"></p>
+          <p class="support">It beat <span x-text="batch.discovery.tail"></span> of random replays. Across
+            <span x-text="batch.total"></span> trials, the Šidák adjustment accounts for the full search.
+            Realistic mean <strong x-bind:class="batch.discovery.realisticTone" x-text="batch.discovery.realistic"></strong> per attempt.</p>
+        </section>
+      </template>
+    </header>
+    <noscript><p class="panel muted">Enable JavaScript to view the search results and registry status.</p></noscript>
+
+    <template x-if="batch">
+      <div>
+        <figure class="panel heatmaps" aria-labelledby="heatmap-title">
+          <div class="section-heading">
+            <h2 id="heatmap-title">Realistic mean per attempt</h2>
+            <div class="heat-legend">
+              <span class="legend-selected">Selected by the rule</span>
+              <span class="legend-best">Lowest raw p</span>
+              <span>Small print shows naive mean and raw p</span>
+            </div>
+          </div>
+          <div>
+            <template x-for="family in batch.families" x-bind:key="family.name">
+              <div class="heat-family">
+                <div class="table-scroll" tabindex="0" role="region" x-bind:aria-label="family.title">
+                  <table class="heatmap">
+                    <caption><strong x-text="family.title"></strong> <span x-text="family.rule"></span></caption>
+                    <thead><tr><th scope="col">Threshold</th>
+                      <template x-for="exit in batch.exits" x-bind:key="exit.id">
+                        <th scope="col"><span x-text="exit.pair"></span><br><span x-text="exit.hold"></span></th>
+                      </template>
+                    </tr></thead>
+                    <tbody>
+                      <template x-for="row in family.rows" x-bind:key="row.label">
+                        <tr><th scope="row" x-text="row.label"></th>
+                          <template x-for="cell in row.cells" x-bind:key="cell.id">
+                            <td x-bind:class="cell.appearance">
+                              <strong x-text="cell.realistic"></strong>
+                              <small x-text="cell.comparison"></small><span class="visually-hidden" x-text="cell.marker"></span>
+                              <small class="heat-reliability" x-show="cell.reliability" x-text="cell.reliability"></small>
+                            </td>
+                          </template>
+                        </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+                <p class="credit">Data powered by <a href="https://www.coingecko.com/en/api" target="_blank" rel="noopener noreferrer">CoinGecko API</a> · <a href="https://www.geckoterminal.com" target="_blank" rel="noopener noreferrer">On-chain data provided by GeckoTerminal</a> · Metrics computed by Placebo</p>
+              </div>
+            </template>
+          </div>
+          <figcaption class="credit">
+            <span>Naive uses survivors and free fills. Realistic includes all candle pools, fees, latency and impact.</span>
+          </figcaption>
+        </figure>
+        <p class="credit mono">Migration window <span x-text="batch.migrationWindow"></span></p>
+      </div>
+    </template>
+    <div class="split search-outcome" x-bind:class="batch ? '' : 'search-status-only'" x-cloak>
+      <template x-if="batch">
+        <section class="panel winner" aria-labelledby="winner-title">
+          <p class="eyebrow ice">Winner · fixed rule</p>
+          <h2 id="winner-title" x-text="batch.winnerLabel"></h2>
+          <p class="support" x-text="batch.selectionRule"></p>
+          <template x-if="batch.winner">
+            <dl class="tile-grid winner-tiles">
+              <div><dt>Attempts</dt><dd x-text="batch.winner.attempts"></dd></div>
+              <div><dt>Naive</dt><dd x-bind:class="batch.winner.naiveTone" x-text="batch.winner.naive"></dd></div>
+              <div><dt>Realistic</dt><dd x-bind:class="batch.winner.realisticTone" x-text="batch.winner.realistic"></dd></div>
+              <div><dt>p → adjusted · N = <span x-text="batch.total"></span></dt>
+                <dd class="winner-p" x-text="batch.winner.pComparison"></dd></div>
+            </dl>
+          </template>
+          <p class="support signal" x-show="batch.winner && batch.winner.reliability" x-text="batch.winner && batch.winner.reliability"></p>
+          <p class="credit">Data powered by <a href="https://www.coingecko.com/en/api" target="_blank" rel="noopener noreferrer">CoinGecko API</a> · <a href="https://www.geckoterminal.com" target="_blank" rel="noopener noreferrer">On-chain data provided by GeckoTerminal</a> · Metrics computed by Placebo</p>
+        </section>
+      </template>
+      <section class="panel" aria-labelledby="batch-title">
+        <h2 id="batch-title">Batch 2 on Solana</h2>
+        <template x-if="batch"><p class="mono muted">Journal <span x-text="batch.journal"></span> · N = <span x-text="batch.total"></span></p></template>
+        <p role="status" class="muted" x-show="registryStatus" x-text="registryStatus"></p>
+        <template x-if="registration">
+          <div class="stack">
+            <p class="mono muted" x-show="registration.payload">Payload <span x-text="registration.payload"></span></p>
+            <p class="mono muted" x-show="registration.report">Report <span x-text="registration.report"></span></p>
+            <p class="chip" x-bind:class="registration.signature ? 'step-pass' : 'step-pending'" x-text="registration.label"></p>
+            <a class="action-link" x-show="registration.signature" x-bind:href="'https://solscan.io/tx/' + registration.signature"
+               target="_blank" rel="noopener noreferrer">View on Solscan →</a>
+          </div>
+        </template>
+        <p class="support">Forward evaluation uses pools that launch after the registration block time.</p>
+      </section>
+    </div>
+  </main>
+  <footer class="shell footer">
+    <p>Research tool. Not financial advice.</p>
+    <div class="logos">
+      <div><span>Data powered by</span>
+        <a href="https://www.coingecko.com/en/api" target="_blank" rel="noopener noreferrer"><img src="/assets/coingecko-api-logo-on-dark.svg" alt="CoinGecko API" width="154" height="28"></a>
+      </div>
+      <div><span>On-chain data provided by</span>
+        <a href="https://www.geckoterminal.com" target="_blank" rel="noopener noreferrer"><img src="/assets/geckoterminal-logo-on-dark.svg" alt="GeckoTerminal" width="147" height="28"></a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

@@ -24,6 +24,77 @@ function setGlobal(t, name, value) {
   });
 }
 
+const cancelledApproval = "Wallet approval cancelled.";
+const expiredApproval = "The wallet could not submit the transaction — the blockhash probably expired. " +
+  "Press Register again and approve within a minute.";
+const feeApproval = "The wallet could not pay the network fee. Add a little SOL to this account and press Register again.";
+const unknownApproval = "Wallet did not return a usable signature. Check its recent activity before retrying. " +
+  "Press Register again to prepare a fresh transaction.";
+
+test("wallet approval errors distinguish rejection, expiry and fees", async () => {
+  const { mapWalletError } = await core;
+  assert.equal(mapWalletError({ code: 4001, message: "Transaction simulation failed" }), cancelledApproval);
+  assert.equal(mapWalletError(new Error("User rejected the request")), cancelledApproval);
+  assert.equal(mapWalletError("Signature declined by the user"), cancelledApproval);
+  for (const message of ["Transaction simulation failed", "Blockhash not found", "Transaction expired",
+    "Block height exceeded", "TransactionExpiredBlockheightExceededError"]) {
+    assert.equal(mapWalletError(new Error(message)), expiredApproval, message);
+  }
+  for (const message of ["Insufficient funds", "Transaction simulation failed: insufficient lamports",
+    "Insufficient balance", "InsufficientFundsForFee", "Transaction simulation failed: insufficient",
+    "Transaction simulation failed: balance too low to pay the transaction fee",
+    "Transaction simulation failed: not enough lamports", "Transaction simulation failed: not enough SOL"]) {
+    assert.equal(mapWalletError({ message }), feeApproval, message);
+  }
+  assert.equal(mapWalletError({ message: "Blockhash not found" }, "Sign and send on mainnet"),
+    expiredApproval.replace("Press Register", "Press Sign and send on mainnet"));
+});
+
+test("wallet approval handles throwing code and message getters independently", async () => {
+  const { mapWalletError } = await core;
+  let messageReads = 0;
+  const unreadableMessage = {
+    get message() {
+      messageReads += 1;
+      throw new Error("unreadable message");
+    },
+  };
+  assert.equal(mapWalletError(Object.create(unreadableMessage, { code: { value: 4001 } })), cancelledApproval);
+  assert.equal(messageReads, 0);
+  assert.equal(mapWalletError(unreadableMessage), unknownApproval);
+  assert.equal(mapWalletError({
+    get code() { throw new Error("unreadable code"); },
+    message: "Blockhash not found",
+  }), expiredApproval);
+});
+
+test("unknown wallet approval errors use a bounded plain-text excerpt when available", async () => {
+  const { mapWalletError } = await core;
+  for (const error of [undefined, null, {}, { message: 42 }, { message: {} }, { message: "\n " }]) {
+    assert.equal(mapWalletError(error), unknownApproval);
+  }
+  assert.equal(mapWalletError(new Error("Unexpected\nwallet\u0000 reply <offline>\u202e")),
+    `${unknownApproval} Unexpected wallet reply offline`);
+  assert.equal(mapWalletError(new Error("x".repeat(200) + " blockhash")), expiredApproval);
+  assert.equal(mapWalletError(new Error("x".repeat(200))), `${unknownApproval} ${"x".repeat(119)}…`);
+});
+
+test("lab and spike error paragraphs have styles to wrap unbroken wallet text", () => {
+  const webText = file => readFileSync(path.resolve(__dirname, "../../../../web", file), "utf8");
+  for (const [page, paragraph, stylesheet, selector] of [
+    ["lab.html", /<p class="error"[^>]*x-text="registrationError"/, "app.css", ".error"],
+    ["spike/index.html", /<p id="status"/, "spike/app.css", "#status"],
+  ]) {
+    assert.match(webText(page), paragraph);
+    const wraps = webText(stylesheet).split("}").some(rule => {
+      const [selectors, declarations] = rule.split("{");
+      return selectors.split(",").some(value => value.trim() === selector) &&
+        /overflow-wrap:\s*anywhere\b/.test(declarations);
+    });
+    assert.ok(wraps, `${page} ${selector} should wrap long tokens`);
+  }
+});
+
 async function rehash(data, raw) {
   const digest = await (await core).sha256Hex(raw);
   return { ...data, canonical_payload: raw, payload_sha256: digest, memo: `placebo/v1 ${digest}` };
@@ -268,8 +339,13 @@ test("opening a saved registration is read-only and revealing takes an explicit 
   const bundle = createBundle(data, data.journal);
   const hash = data.payload_sha256;
   const record = { memo_hash: hash, published: { batch: "batch-1", verification: "verified" } };
+  const cutoff = JSON.parse(data.canonical_payload).t_end * 1000;
+  let now = cutoff - 1000;
+  t.mock.method(Date, "now", () => now);
+  const steps = [{ id: "onchain_memo", status: "pass" }, { id: "before_t_end", status: "pass" },
+    { id: "forward", detail: "server cutoff", status: "unknown" }];
   const chainDetail = { payload: null, payload_sha256: hash, spec_preimages: {}, records: [record],
-    steps: [{ id: "forward", detail: "server cutoff", status: "unknown" }] };
+    steps };
   const calls = [];
   let serverDetail = chainDetail;
   setGlobal(t, "fetch", async (url, options) => {
@@ -302,7 +378,25 @@ test("opening a saved registration is read-only and revealing takes an explicit 
   await page.importBundle({ target: { files: [new Blob([JSON.stringify(bundle)])] } });
   assert.equal(calls.at(-1).method, "POST");
   assert.equal(page.detail.batch, fixture.label);
-  assert.match(page.detail.steps[0].detail, /^Pending until .* UTC$/);
+  const forward = () => page.detail.steps.find(step => step.id === "forward");
+  assert.match(forward().detail, /^Pending until .* UTC$/);
+  assert.equal(page.detail.pending, true);
+
+  for (const id of ["onchain_memo", "before_t_end"]) {
+    serverDetail = { ...serverDetail, records: id === "onchain_memo" ? [] : [record],
+      steps: steps.map(step => step.id === id ? { ...step, status: "fail" } : step) };
+    await page.verifySelected();
+    assert.equal(page.detail.pending, false, id);
+    assert.equal(forward().status, "unknown");
+    assert.doesNotMatch(forward().detail, /until|cutoff/);
+  }
+  serverDetail = { ...serverDetail, records: [record], steps };
+  for (now of [cutoff, cutoff + 1000]) {
+    await page.verifySelected();
+    assert.equal(page.detail.pending, false);
+    assert.equal(forward().status, "unknown");
+    assert.equal(forward().detail, "server cutoff");
+  }
 });
 
 test("saved bundle removal requires download and a separate confirmation", async t => {
@@ -327,14 +421,28 @@ test("saved bundle removal requires download and a separate confirmation", async
   assert.deepEqual(readBundles(), []);
 });
 
-test("lab checks before prompting, preserves a cancelled bundle and refuses to prepare at capacity", async t => {
+test("lab checks before prompting, prepares again after expiry and refuses to prepare at capacity", async t => {
   const { registrationFields } = await moduleAt("registration.js");
   const { getWallets } = await moduleAt("vendor/wallet-standard/app/index.js");
   const { BUNDLE_LIMIT, readBundles } = await core;
   const data = structuredClone(fixture.lab_prepared);
+  const retry = structuredClone(fixture.lab_retry);
+  assert.notEqual(retry.transaction_base64, data.transaction_base64);
+  const expectedTransactions = [data, retry].map(response => Buffer.from(response.transaction_base64, "base64"));
   let stored;
   let preparations = 0;
   let prompts = 0;
+  let approve = false;
+  let finalizedPayer = "1".repeat(32);
+  const signature = new Uint8Array(64);
+  signature[63] = 2;
+  const expectedSignature = "1".repeat(63) + "3";
+  setGlobal(t, "fetch", async url => {
+    assert.equal(url, `/api/registry/${expectedSignature}/status`);
+    return { ok: true, json: async () => ({ finalized: true, failed: false, registration: true,
+      payload_sha256: retry.payload_sha256, payer: finalizedPayer,
+      slot: 477308917, block_time: 1796373388, fee_lamports: 5000 }) };
+  });
   let tick = false;
   setGlobal(t, "navigator", {});
   setGlobal(t, "localStorage", { getItem: () => stored, setItem: (_key, text) => { stored = text; } });
@@ -346,12 +454,15 @@ test("lab checks before prompting, preserves a cancelled bundle and refuses to p
       "standard:connect": { connect: async () => ({ accounts: [account] }) },
       [sign]: {
         supportedTransactionVersions: ["legacy"],
-        async signAndSendTransaction({ transaction }) {
+        async signAndSendTransaction({ transaction, options }) {
           prompts += 1;
           assert.equal(tick, true);
-          assert.deepEqual(Buffer.from(transaction), Buffer.from(data.transaction_base64, "base64"));
-          assert.equal(readBundles()[0].signature, null);
-          throw Object.assign(new Error("cancel"), { code: 4001 });
+          assert.deepEqual(options, { preflightCommitment: "confirmed" });
+          assert.deepEqual(Buffer.from(transaction), expectedTransactions[prompts === 1 ? 0 : 1]);
+          assert.equal(readBundles()[0].signature, prompts === 4 ? expectedSignature : null);
+          if (prompts === 1) throw new Error("Error: Transaction simulation failed");
+          if (!approve) throw Object.assign(new Error("cancel"), { code: 4001 });
+          return [{ signature }];
         },
       },
     },
@@ -367,7 +478,8 @@ test("lab checks before prompting, preserves a cancelled bundle and refuses to p
     },
     async $nextTick() {
       tick = true;
-      assert.match(this.registrationTransactionCheck, /Transaction checked in your browser: memo .*0-lamport/);
+      assert.equal(this.registrationMemo, server.memo);
+      assert.equal(this.registrationChecks.length, 6);
     },
   }, Object.getOwnPropertyDescriptors(registrationFields()));
   lab.configureRegistration({ enabled: true });
@@ -384,18 +496,103 @@ test("lab checks before prompting, preserves a cancelled bundle and refuses to p
   server = data;
   lab.confirmMainnet = true;
   await lab.registerStrategy();
-  assert.match(lab.registrationError, /cancelled/i);
+  assert.equal(lab.registrationMemo, data.memo);
+  assert.equal(prompts, 0);
+  await lab.approveRegistration();
+  assert.equal(lab.registrationError, expiredApproval);
   assert.equal(prompts, 1);
+
+  server = retry;
+  tick = false;
+  lab.confirmMainnet = true;
+  await lab.registerStrategy();
+  await lab.approveRegistration();
+  assert.equal(lab.registrationError, cancelledApproval);
+  assert.equal(preparations, 3);
+  assert.equal(prompts, 2);
   assert.equal(lab.registrationBundle.signature, null);
   const [saved] = readBundles();
   assert.deepEqual(saved.journal, data.journal);
   assert.equal(saved.signature, null);
+  assert.equal(lab.registrationReceipt, null);
+
+  approve = true;
+  lab.confirmMainnet = true;
+  await lab.registerStrategy();
+  await lab.approveRegistration();
+  assert.match(lab.registrationError, /fee payer.*different/i);
+  assert.equal(lab.registrationReceipt, null);
+  assert.equal(lab.finalizedRegistration, "");
+
+  finalizedPayer = fixture.payer;
+  lab.confirmMainnet = true;
+  await lab.registerStrategy();
+  await lab.approveRegistration();
+  assert.equal(lab.registrationError, "");
+  assert.equal(lab.registrationReceipt.memo, retry.memo);
+  assert.equal(lab.registrationReceipt.slot, "477,308,917");
+  assert.match(lab.registrationReceipt.time, / UTC$/);
+  assert.equal(lab.registrationReceipt.fee, "0.000005 SOL");
+  assert.equal(lab.finalizedRegistration, `/registry.html?hash=${retry.payload_sha256}`);
+  assert.equal(readBundles()[0].signature, expectedSignature);
+
   stored = JSON.stringify(Array.from({ length: BUNDLE_LIMIT }, (_, i) => ({
     ...saved, payload: saved.payload.replace('"browser-test"', `"batch-${i}"`),
   })));
   lab.confirmMainnet = true;
   await lab.registerStrategy();
-  assert.equal(preparations, 2);
-  assert.equal(prompts, 1);
+  assert.equal(preparations, 5);
+  assert.equal(prompts, 4);
   assert.match(lab.registrationError, /Download and remove/);
+});
+
+test("spike shows sanitized wallet error text and logs only a fixed failure message", async t => {
+  const { getWallets } = await moduleAt("vendor/wallet-standard/app/index.js");
+  const elements = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, {
+      listeners: {},
+      addEventListener(type, handler) { this.listeners[type] = handler; },
+      replaceChildren() {},
+      add() {},
+    });
+    return elements.get(id);
+  };
+  setGlobal(t, "document", { getElementById: element });
+  setGlobal(t, "Option", class Option {});
+  const demo = readFileSync(path.resolve(__dirname, "../../../../web/spike/demo-payload.json"), "utf8");
+  setGlobal(t, "fetch", async url => {
+    if (url === "./demo-payload.json") return { ok: true, text: () => demo };
+    assert.equal(url, "/api/registry/unsigned");
+    return { ok: true, json: () => fixture.spike_prepared };
+  });
+  const logs = [];
+  for (const level of ["info", "warn", "log", "error"]) {
+    t.mock.method(console, level, (...args) => logs.push(args));
+  }
+  const chain = "solana:mainnet";
+  const sign = "solana:signAndSendTransaction";
+  const account = { address: fixture.payer, chains: [chain], features: [sign] };
+  const sentinel = "AUDIT_SENTINEL";
+  const unregister = getWallets().register({
+    name: "Test wallet", chains: [chain], accounts: [account], features: {
+      "standard:connect": { connect: async () => ({ accounts: [account] }) },
+      [sign]: {
+        supportedTransactionVersions: ["legacy"],
+        async signAndSendTransaction() {
+          throw new Error(`Unexpected wallet reply <https://rpc.example/?api-key=${sentinel}>`);
+        },
+      },
+    },
+  });
+  t.after(unregister);
+  await moduleAt("spike/app.js");
+  await element("connect").listeners.click();
+  element("confirm").checked = true;
+  element("sign").textContent = "Sign and send on mainnet";
+  await element("sign").listeners.click();
+
+  assert.match(element("status").textContent, new RegExp(`Unexpected wallet reply https://rpc\\.example/\\?api-key=${sentinel}$`));
+  assert.deepEqual(logs.at(-1), ["[Placebo spike] Wallet submission failed."]);
+  assert.ok(logs.flat().every(value => !String(value).includes(sentinel)));
 });

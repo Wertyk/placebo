@@ -79,6 +79,35 @@ export const validSignature = value => {
 };
 export const validAccount = value => decodeBase58(value, 32) !== null;
 
+export function mapWalletError(error, registerLabel = "Register") {
+  try {
+    if (error?.code === 4001) return "Wallet approval cancelled.";
+  } catch {
+    // The wallet's code getter can throw even when its message is readable.
+  }
+  let detail = "";
+  try {
+    const message = typeof error === "string" ? error : error?.message;
+    if (typeof message === "string") detail = message;
+  } catch {
+    // Use the generic approval message when the wallet's message is unreadable.
+  }
+  const rejection = /\buser (?:has )?(?:reject(?:ed|ion)|declined|denied|cancell?ed)\b|\b(?:rejected|declined|denied|cancell?ed) by (?:the )?user\b/i;
+  if (rejection.test(detail)) return "Wallet approval cancelled.";
+  if (/\binsufficient(?:\b|funds|lamports|balance)|\b(?:balance\s+too\s+low|not\s+enough\s+(?:lamports|sol))\b/i.test(detail)) {
+    return `The wallet could not pay the network fee. Add a little SOL to this account and press ${registerLabel} again.`;
+  }
+  if (/simulation\s+(?:failed|failure)|block[\s-]*hash|\bexpired\b|block[\s-]*height\s*exceeded/i.test(detail)) {
+    return "The wallet could not submit the transaction — the blockhash probably expired. " +
+      `Press ${registerLabel} again and approve within a minute.`;
+  }
+  const fallback = "Wallet did not return a usable signature. Check its recent activity before retrying. " +
+    `Press ${registerLabel} again to prepare a fresh transaction.`;
+  const excerpt = detail.replace(/[\p{Cc}\p{Cf}<>]/gu, " ").replace(/\s+/g, " ").trim();
+  const bounded = excerpt.length > 120 ? `${excerpt.slice(0, 119).replace(/[\uD800-\uDBFF]$/u, "").trimEnd()}…` : excerpt;
+  return bounded ? `${fallback} ${bounded}` : fallback;
+}
+
 export function signatureToBase58(signature) {
   if (!(signature instanceof Uint8Array) || signature.length !== 64 || !signature.some(Boolean)) {
     throw new Error("Invalid Wallet Standard signature.");

@@ -181,7 +181,8 @@ def test_prepare_user_registration(
     assert payload.n_trials == 1
     assert payload.journal_head == submission["journal"]["entries"][0]["entry_hash"]
     assert result["journal"] == submission["journal"]
-    assert result["provenance"]["commitment"] == "finalized"
+    assert result["provenance"]["blockhash_commitment"] == "confirmed"
+    assert "commitment" not in result["provenance"]
     tx = Transaction.from_bytes(b64decode(result["transaction_base64"], validate=True))
     tx.sanitize()
     assert tx.signatures == [Signature.default()]
@@ -324,6 +325,8 @@ def test_published_batch_verification(registry_rpc: RegistryRpcMock) -> None:
     assert response.status_code == HTTPStatus.OK, response.text
     result = response.json()
     assert result["payload"] == PUBLISHED.canonical_bytes().decode("ascii")
+    assert result["provenance"]["commitment"] == "finalized"
+    assert "blockhash_commitment" not in result["provenance"]
     assert set(result["spec_preimages"]) == set(PUBLISHED.specs)
     records = result["records"]
     first = min(str(tx.signatures[0]) for tx in registry_rpc.transactions)
@@ -337,10 +340,59 @@ def test_published_batch_verification(registry_rpc: RegistryRpcMock) -> None:
     assert "sendTransaction" not in registry_rpc.methods
 
 
+def test_index_identifies_exact_batch_2_publication_without_extra_rpc(
+    registry_rpc: RegistryRpcMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(registry_browser, "_PAYLOADS", tmp_path)
+    batch = replace(PUBLISHED, batch="batch-2")
+    payer = Keypair()
+    tx = Transaction.from_bytes(
+        bootstrap.build_unsigned_registration(str(payer.pubkey()), str(registry_rpc.blockhash), batch.memo())
+    )
+    tx.sign([payer], registry_rpc.blockhash)
+    registry_rpc.transactions.append(tx)
+    client = TestClient(create_app(clock=lambda: NOW))
+
+    (tmp_path / "other.json").write_bytes(batch.canonical_bytes())
+    index = client.get(URL).json()
+    assert index["batch_2"] is None
+    assert index["records"][0]["memo_hash"] == batch.sha256()
+    calls = registry_rpc.methods.copy()
+
+    (tmp_path / "batch-2.json").write_bytes(batch.canonical_bytes() + b"\n")
+    assert client.get(URL).json()["batch_2"] is None
+
+    (tmp_path / "batch-2.json").write_bytes(batch.canonical_bytes())
+    index = client.get(URL).json()
+    assert index["batch_2"] == {
+        "payload_sha256": batch.sha256(),
+        "report_at": batch.report_at,
+        "journal_head": batch.journal_head,
+        "n_trials": batch.n_trials,
+        "specs": list(batch.specs),
+        "index_complete": True,
+    }
+    assert index["records"][0]["signature"] == str(tx.signatures[0])
+    assert registry_rpc.methods == calls
+
+
 def finish_refresh(cache: registry_cache.RegistryCache) -> None:
     flight = cache._flight
     if flight is not None:
         flight.result(timeout=5)
+
+
+def test_batch_2_absence_requires_activation_history(
+    registry_rpc: RegistryRpcMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(registry_browser, "_PAYLOADS", tmp_path)
+    batch = replace(PUBLISHED, batch="batch-2")
+    (tmp_path / "batch-2.json").write_bytes(batch.canonical_bytes())
+    for first_available in (0, REGISTRY_ACTIVATION_SLOT + 1):
+        registry_rpc.first_available_block = first_available
+        index = TestClient(create_app(clock=lambda: NOW)).get(URL).json()
+        assert index["records"] == []
+        assert index["batch_2"]["index_complete"] is (first_available == 0)
 
 
 def test_registry_index_ttl_and_stale_fallback(registry_rpc: RegistryRpcMock, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -348,6 +400,7 @@ def test_registry_index_ttl_and_stale_fallback(registry_rpc: RegistryRpcMock, mo
     app = create_app(clock=lambda: now)
     client = TestClient(app)
     first = client.get(URL).json()
+    assert first["provenance"]["commitment"] == "finalized"
     assert first["stale"] is False
     assert first["refreshing"] is False
     assert first["fetched_at"] == NOW

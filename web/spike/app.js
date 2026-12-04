@@ -1,5 +1,5 @@
-import { REGISTRY, sha256Hex } from "../registry-core.js";
-import { connectWallet, mainnetAccount, observeWallets, signAndSend, supportsLegacy, unsignedTransaction } from "../wallet.js";
+import { REGISTRY, checkUnsignedTransaction, mapWalletError, sha256Hex } from "../registry-core.js";
+import { connectWallet, mainnetAccount, observeWallets, signAndSend, supportsLegacy } from "../wallet.js";
 
 const API = "/api/registry";
 const POLL_INTERVAL_MS = 3000;
@@ -162,13 +162,13 @@ async function sign() {
       report("The active account changed. Connect and confirm again.", "warn");
       return;
     }
-    const transaction = unsignedTransaction(prepared);
+    const transaction = checkUnsignedTransaction(prepared, payer);
     byId("memo").textContent = prepared.memo;
     byId("registry").textContent = prepared.registry;
     byId("height").textContent = prepared.last_valid_block_height;
     byId("prepared").hidden = false;
     stage = "wallet";
-    report("Review and approve the transaction in your wallet before the blockhash expires.");
+    report("Review and approve the transaction in your wallet within about a minute.");
     const signature = await signAndSend(wallet, payer, transaction);
     byId("signature").textContent = signature;
     byId("solscan").href = `https://solscan.io/tx/${signature}`;
@@ -177,10 +177,13 @@ async function sign() {
     report("Wallet returned a signature. Waiting for finalized mainnet status…");
     await pollStatus(signature, prepared.payload_sha256);
   } catch (error) {
+    if (stage === "wallet") {
+      byId("status").textContent = mapWalletError(error, signButton.textContent.trim());
+      console.warn("[Placebo spike] Wallet submission failed.");
+      return;
+    }
     const messages = {
       prepare: "Could not prepare or verify the DEMO transaction. Check the server and mainnet RPC settings.",
-      wallet: error?.code === 4001 ? "Wallet approval cancelled." :
-        "The wallet did not return a usable signature. Check its recent activity before retrying.",
       poll: "Could not verify the transaction status. Check the existing signature on Solscan.",
     };
     report(messages[stage], "warn");
