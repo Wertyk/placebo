@@ -8,3 +8,5 @@ section { margin-top: 1.5rem; }
 select, button { font: inherit; margin: .25rem; padding: .4rem; }
 label[for="confirm"] { display: block; margin: 1rem 0 .5rem; }
 code, dd, #signature, #status { overflow-wrap: anywhere; }
+footer { max-width: 46rem; margin: auto; padding: 1rem 1rem 2rem; }
+footer nav { display: flex; gap: 1rem; }

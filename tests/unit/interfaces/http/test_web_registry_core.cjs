@@ -461,6 +461,8 @@ test("lab checks before prompting, prepares again after expiry and refuses to pr
   const { BUNDLE_LIMIT, readBundles } = await core;
   const data = structuredClone(fixture.lab_prepared);
   const retry = structuredClone(fixture.lab_retry);
+  Object.assign(data, { s15_ready: false, missing_spec_preimages: 1, journal_missing: true, journal_invalid: false });
+  Object.assign(retry, { s15_ready: true, missing_spec_preimages: 0, journal_missing: false, journal_invalid: false });
   assert.notEqual(retry.transaction_base64, data.transaction_base64);
   const expectedTransactions = [data, retry].map(response => Buffer.from(response.transaction_base64, "base64"));
   let stored;
@@ -534,6 +536,14 @@ test("lab checks before prompting, prepares again after expiry and refuses to pr
   await lab.registerStrategy();
   assert.equal(lab.registrationMemo, data.memo);
   assert.equal(prompts, 0);
+  assert.match(lab.registrationS15Notice, /self-reported: 1 strategy preimage and the trial journal are not committed/);
+  assert.match(lab.registrationS15Notice, /cannot pass S15 verification/);
+  assert.equal(lab.openWalletDisabled, true);
+  await lab.approveRegistration();
+  assert.equal(prompts, 0);
+  assert.equal(readBundles().length, 0);
+  lab.confirmSelfReported = true;
+  assert.equal(lab.openWalletDisabled, false);
   await lab.approveRegistration();
   assert.equal(lab.registrationError, expiredApproval);
   assert.equal(prompts, 1);
@@ -542,6 +552,9 @@ test("lab checks before prompting, prepares again after expiry and refuses to pr
   tick = false;
   lab.confirmMainnet = true;
   await lab.registerStrategy();
+  assert.equal(lab.confirmSelfReported, false);
+  assert.match(lab.registrationS15Notice, /committed at [a-f0-9]+.*can pass S15 verification/);
+  assert.equal(lab.openWalletDisabled, false);
   await lab.approveRegistration();
   assert.equal(lab.registrationError, cancelledApproval);
   assert.equal(preparations, 3);

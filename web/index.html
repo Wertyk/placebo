@@ -130,7 +130,8 @@
       <div>
         <h2>How CoinGecko is used</h2>
         <p class="support">GeckoTerminal supplies candles and pool metadata. Megafilter cross-checks coverage.
-          Placebo caches market data for at most 24 hours and serves derived results.</p>
+          CoinGecko data older than 24 hours is never used. The next applicable cache operation or
+          <code>placebo cache purge</code> deletes expired data. Placebo serves derived results.</p>
       </div>
       <div>
         <h2>How Solana is used</h2>
@@ -150,6 +151,10 @@
         <a href="https://www.geckoterminal.com" target="_blank" rel="noopener noreferrer"><img src="/assets/geckoterminal-logo-on-dark.svg" alt="GeckoTerminal" width="147" height="28"></a>
       </div>
     </div>
+    <nav class="site-links" aria-label="Policies">
+      <a href="/terms.html">Terms</a>
+      <a href="/privacy.html">Privacy</a>
+    </nav>
   </footer>
 </body>
 </html>

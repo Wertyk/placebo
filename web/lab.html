@@ -393,8 +393,13 @@
                 <summary>Checked memo</summary>
                 <p class="mono" x-text="registrationMemo"></p>
               </details>
+              <p role="status" x-show="registrationMemo" x-text="registrationS15Notice"></p>
+              <label class="check-line" x-show="registrationMemo && registrationNeedsConfirmation">
+                <input type="checkbox" x-model="confirmSelfReported" x-bind:disabled="registrationBusy">
+                <span>I understand this registration will be self-reported and cannot pass S15 verification</span>
+              </label>
               <div class="controls" x-show="registrationMemo">
-                <button type="button" class="primary" x-on:click="approveRegistration" x-bind:disabled="registrationBusy">Open wallet</button>
+                <button type="button" class="primary" x-on:click="approveRegistration" x-bind:disabled="openWalletDisabled">Open wallet</button>
                 <button type="button" class="secondary" x-on:click="resetRegistrationConsent" x-bind:disabled="registrationBusy">Cancel</button>
               </div>
               <p class="error" role="alert" x-show="registrationError" x-text="registrationError"></p>
@@ -454,6 +459,10 @@
         <a href="https://www.geckoterminal.com" target="_blank" rel="noopener noreferrer"><img src="/assets/geckoterminal-logo-on-dark.svg" alt="GeckoTerminal" width="147" height="28"></a>
       </div>
     </div>
+    <nav class="site-links" aria-label="Policies">
+      <a href="/terms.html">Terms</a>
+      <a href="/privacy.html">Privacy</a>
+    </nav>
   </footer>
 </body>
 </html>

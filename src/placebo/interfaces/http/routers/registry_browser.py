@@ -32,6 +32,7 @@ from placebo.interfaces.http.registry_input import (
 )
 from placebo.interfaces.http.registry_verification import (
     evaluator_code,
+    registration_readiness,
     require_published_provenance,
     verify_registration_steps,
 )
@@ -107,6 +108,10 @@ def _prepare(
         count,
         head,
     )
+    try:
+        readiness = registration_readiness(payload, {entry.spec_sha256 for entry in journal.entries})
+    except ValueError as error:
+        raise HTTPException(503, str(error)) from None
     prepared = _prepare_transaction(payload, data.payer, cache, clock)
     return {
         "canonical_payload": prepared.canonical_payload.decode("ascii"),
@@ -117,6 +122,7 @@ def _prepare(
         "last_valid_block_height": prepared.last_valid_block_height,
         "spec_preimages": preimages,
         "journal": data.journal,
+        **readiness,
         **registry_envelope(request, preparing=True),
     }
 

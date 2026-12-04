@@ -24,6 +24,10 @@ frozen_manifest = bootstrap.frozen_manifest
 require_publishable_path = bootstrap.require_publishable_path
 
 
+class CommittedJournalMissingError(ValueError):
+    """The journal path does not exist in the payload's Git commit."""
+
+
 def frozen_v1_manifest(revision: str = "HEAD", *, cwd: Path | None = None) -> Mapping[str, str]:
     batch = next(bootstrap.committed_json_blobs(revision, "registry/batch-1.json", cwd=cwd), b"")
     if sha256(batch).hexdigest() != _FROZEN_BATCH_SHA256:
@@ -69,7 +73,7 @@ def committed_journal(payload: RegistrationPayload, *, cwd: Path | None = None) 
     path = f"registry/journals/{payload.journal_head}.json"
     blob = next(bootstrap.committed_json_blobs(payload.git_commit, path, cwd=cwd), None)
     if blob is None:
-        raise ValueError(f"journal {path} is absent at Git commit {payload.git_commit}")
+        raise CommittedJournalMissingError(f"journal {path} is absent at Git commit {payload.git_commit}")
     return read_trial_journal(blob)
 
 

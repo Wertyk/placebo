@@ -11,6 +11,7 @@ WEB = Path(__file__).resolve().parents[4] / "web"
 ATTRIBUTE = re.compile(r"""\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
 EXTERNAL = re.compile(r"""(?:https?://|(?<![:\w/])//)[^\s'"<>()`]+""", re.I)
 CREDIT_AND_EXPLORER_HOSTS = {"www.coingecko.com", "www.geckoterminal.com", "solscan.io"}
+POLICY_LINKS = {"https://github.com/Wertyk/placebo", "https://landing.coingecko.com/excluded-countries/"}
 
 
 def vendor_manifest() -> dict[Path, str]:
@@ -80,7 +81,9 @@ class _AnchorLinks(HTMLParser):
                             assert set((dict(attrs).get("rel") or "").split()) >= {"noopener", "noreferrer"}
                             url = dynamic[1] or dynamic[2]
                     if EXTERNAL.fullmatch(url):
-                        assert urlsplit(url).hostname in CREDIT_AND_EXPLORER_HOSTS, url
+                        assert urlsplit(url).hostname in CREDIT_AND_EXPLORER_HOSTS or (
+                            name == "href" and url in POLICY_LINKS
+                        ), url
                         start, end = attr.span(value_group)
                         self.allowed_urls.append((offset + start, offset + end))
                     break
@@ -104,6 +107,7 @@ def _assert_same_origin(source: str, *, html: bool) -> None:
         ('background: url("//www.geckoterminal.com/image.png")', False),
         ('import "https://solscan.io/library.js"', False),
         ('<script src="https://solscan.io/library.js"></script>', True),
+        ('<script src="https://landing.coingecko.com/excluded-countries/"></script>', True),
         ('<script src="&#47;&#47;solscan.io/library.js"></script>', True),
         ('<link href="https://www.coingecko.com/style.css" rel="stylesheet">', True),
         ('<a data-href="https://www.coingecko.com/en/api">Credit</a>', True),
@@ -111,6 +115,7 @@ def _assert_same_origin(source: str, *, html: bool) -> None:
         ('<!-- <a href="https://www.coingecko.com/en/api">Credit</a> -->', True),
         ('<a href="https://www.geckoterminal.com" ping="https://solscan.io">Credit</a>', True),
         ('<a href="https://example.com">Other site</a>', True),
+        ('<a href="https://landing.coingecko.com/other/">Other CoinGecko page</a>', True),
     ],
 )
 def test_same_origin_check_rejects_urls_outside_allowed_anchor_links(source: str, html: bool) -> None:

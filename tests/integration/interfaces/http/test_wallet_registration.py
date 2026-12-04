@@ -34,6 +34,7 @@ from placebo.infrastructure import git_provenance
 from placebo.interfaces import registry_provenance
 from placebo.interfaces.http import registry_cache, registry_verification
 from placebo.interfaces.http.app import create_app
+from placebo.interfaces.http.registry_input import RegistrationBuild
 from placebo.interfaces.http.routers import registry_browser
 from placebo.interfaces.spec_input import parse_spec_json
 
@@ -256,6 +257,9 @@ def test_prepare_user_registration(
     assert payload.n_trials == 1
     assert payload.journal_head == submission["journal"]["entries"][0]["entry_hash"]
     assert result["journal"] == submission["journal"]
+    assert result["s15_ready"] is False
+    assert result["missing_spec_preimages"] == 0
+    assert result["journal_missing"] is True
     assert result["provenance"]["blockhash_commitment"] == "confirmed"
     assert "commitment" not in result["provenance"]
     tx = Transaction.from_bytes(b64decode(result["transaction_base64"], validate=True))
@@ -271,6 +275,73 @@ def test_prepare_user_registration(
     assert bytes(transfer.data) == b"\x02" + bytes(11)
     assert [str(keys[index]) for index in transfer.accounts] == [submission["payer"], REGISTRY_ADDRESS]
     assert "sendTransaction" not in registry_rpc.methods
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("committed", (True, 0, False, False)),
+        ("earlier commit", (False, 51, True, False)),
+        ("new journal strategy", (False, 1, True, False)),
+        ("invalid committed journal", (False, 0, False, True)),
+    ],
+)
+def test_s15_preparation_checks_payload_commit_and_every_trial(
+    registry_rpc: RegistryRpcMock,
+    monkeypatch: pytest.MonkeyPatch,
+    submission: dict[str, Any],
+    scenario: str,
+    expected: tuple[bool, int, bool, bool],
+) -> None:
+    batch = RegistrationPayload.from_json((ROOT / "registry/batch-2.json").read_bytes())
+    journal_path = f"registry/journals/{batch.journal_head}.json"
+    entries = json.loads((ROOT / journal_path).read_bytes())
+    specs = registry_provenance.committed_spec_preimages(
+        batch.git_commit, {row["spec_sha256"] for row in entries}, cwd=ROOT
+    )
+    preimages = {digest: json.loads(raw) for digest, raw in specs.items()}
+    selected = [preimages[digest] for digest in batch.specs]
+    revision = PUBLISHED.git_commit if scenario == "earlier commit" else batch.git_commit
+    _, manifest = bootstrap.frozen_manifest(revision, cwd=ROOT)
+    monkeypatch.setattr(registry_browser, "registration_build", lambda: RegistrationBuild(revision, manifest))
+    if scenario == "new journal strategy":
+        spec = selected[0] | {"exit": selected[0]["exit"] | {"max_hold_bars": 73}}
+        digest = spec_sha256(parse_spec_json(json.dumps(spec).encode()))
+        entries.append(
+            asdict(
+                append_entry(
+                    TrialEntry(**entries[-1]),
+                    spec_sha256=digest,
+                    status="ok",
+                    cohort_fingerprint="a" * 64,
+                    semantics_hash="b" * 64,
+                )
+            )
+        )
+        preimages[digest] = spec
+        # Leave the selected strategy unchanged. Every journal spec must count.
+    if scenario == "invalid committed journal":
+        committed_blobs = bootstrap.committed_json_blobs
+
+        def malformed_journal(
+            commit: str, pathspec: str, *, recursive: bool = False, cwd: Path | None = None
+        ) -> Generator[bytes]:
+            if commit == revision and pathspec == journal_path:
+                yield b"{}"
+            else:
+                yield from committed_blobs(commit, pathspec, recursive=recursive, cwd=cwd)
+
+        monkeypatch.setattr(bootstrap, "committed_json_blobs", malformed_journal)
+    body = submission | {"specs": selected, "journal": {"entries": entries, "specs": preimages}}
+    response = TestClient(create_app(clock=lambda: NOW)).post(f"{URL}/payload", json=body)
+    assert response.status_code == HTTPStatus.OK, response.text
+    result = response.json()
+    assert json.loads(result["canonical_payload"])["git_commit"] == revision
+    ready, missing_specs, missing_journal, invalid_journal = expected
+    assert result["s15_ready"] is ready
+    assert result["missing_spec_preimages"] == missing_specs
+    assert result["journal_missing"] is missing_journal
+    assert result["journal_invalid"] is invalid_journal
 
 
 @pytest.mark.parametrize("warm", [False, True])
@@ -868,6 +939,19 @@ def test_legacy_unsigned_works_with_lab_flag_disabled(
     assert response.json()["demo"] is (publication == "demo")
     assert client.get("/spike/").status_code == HTTPStatus.OK
     assert "sendTransaction" not in registry_rpc.methods
+
+
+def test_legacy_unsigned_rejects_already_finalized_published_payload(registry_rpc: RegistryRpcMock) -> None:
+    payer = Keypair()
+    wire = bootstrap.build_unsigned_registration(str(payer.pubkey()), str(registry_rpc.blockhash), PUBLISHED.memo())
+    transaction = Transaction.from_bytes(wire)
+    transaction.sign([payer], registry_rpc.blockhash)
+    registry_rpc.transactions.append(transaction)
+    response = TestClient(create_app(clock=lambda: NOW)).post(
+        f"{URL}/unsigned", json={"payer": str(payer.pubkey()), "payload": json.loads(PUBLISHED.canonical_bytes())}
+    )
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert "getLatestBlockhash" not in registry_rpc.methods
 
 
 def test_legacy_unsigned_rejects_unpublished_payload(

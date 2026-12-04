@@ -13,6 +13,31 @@ function reportInput() {
   return new Date(Math.round((Date.now() + 7 * DAY) / HOUR) * HOUR).toISOString().slice(0, 16);
 }
 
+function s15Notice(prepared, commit) {
+  const { s15_ready, missing_spec_preimages, journal_missing, journal_invalid } = prepared;
+  if (!Number.isSafeInteger(missing_spec_preimages) || missing_spec_preimages < 0 ||
+      typeof journal_missing !== "boolean" || typeof journal_invalid !== "boolean" ||
+      (journal_missing && journal_invalid) ||
+      s15_ready !== (missing_spec_preimages === 0 && !journal_missing && !journal_invalid)) {
+    throw new Error("The server did not provide a valid S15 readiness check.");
+  }
+  const revision = short(commit);
+  if (s15_ready) {
+    return `These strategies and the journal are committed at ${revision}; this registration can pass S15 verification.`;
+  }
+  const missing = [];
+  if (missing_spec_preimages) {
+    const noun = missing_spec_preimages === 1 ? "preimage" : "preimages";
+    missing.push(`${count(missing_spec_preimages)} strategy ${noun}`);
+  }
+  if (journal_missing) missing.push("the trial journal");
+  const verb = missing.length > 1 || missing_spec_preimages > 1 ? "are" : "is";
+  const reasons = [];
+  if (missing.length) reasons.push(`${missing.join(" and ")} ${verb} not committed at ${revision}`);
+  if (journal_invalid) reasons.push(`the trial journal committed at ${revision} does not match the payload`);
+  return `This registration will be self-reported: ${reasons.join(", and ")}. It still timestamps your commitment on Solana and anyone can check it against your bundle, but it cannot pass S15 verification.`;
+}
+
 async function poll(lab, prepared, payer, signature) {
   const deadline = Date.now() + POLL_TIMEOUT;
   while (Date.now() < deadline) {
@@ -82,6 +107,9 @@ export function registrationFields() {
     walletConnecting: false,
     registrationBusy: false,
     confirmMainnet: false,
+    confirmSelfReported: false,
+    registrationNeedsConfirmation: false,
+    registrationS15Notice: "",
     registrationError: "",
     registrationMessage: "",
     registrationMemo: "",
@@ -134,9 +162,12 @@ export function registrationFields() {
 
     resetRegistrationConsent() {
       this.confirmMainnet = false;
+      this.confirmSelfReported = false;
       if (pendingRegistration) {
         pendingRegistration = undefined;
         this.registrationMemo = "";
+        this.registrationNeedsConfirmation = false;
+        this.registrationS15Notice = "";
         this.registrationChecks = [];
         this.registrationMessage = "";
       }
@@ -214,11 +245,15 @@ export function registrationFields() {
         const bundle = await checkPrepared(prepared, { label, report_at, specs: hashes, journal });
         const transaction = checkUnsignedTransaction(prepared, payer);
         const payload = JSON.parse(bundle.payload);
+        const notice = s15Notice(prepared, payload.git_commit);
         if (walletRevision !== revision || wallet !== connected || payer !== this.walletAddress) {
           throw new Error("The active account changed. Connect and confirm again.");
         }
         if (activeJournal !== this.journal) throw new Error("The journal changed. Review your selection and confirm again.");
         pendingRegistration = { prepared, transaction, bundle, payer, wallet, walletRevision, activeJournal };
+        this.confirmSelfReported = false;
+        this.registrationNeedsConfirmation = !prepared.s15_ready;
+        this.registrationS15Notice = notice;
         this.registrationMemo = prepared.memo;
         this.registrationChecks = [
           ["Canonical payload hashed", `SHA-256 ${short(prepared.payload_sha256)}`],
@@ -237,8 +272,13 @@ export function registrationFields() {
       }
     },
 
+    get openWalletDisabled() {
+      return this.registrationBusy || (this.registrationNeedsConfirmation && !this.confirmSelfReported);
+    },
+
     async approveRegistration() {
-      if (!pendingRegistration || this.registrationBusy) return;
+      if (!pendingRegistration || this.registrationBusy ||
+          (!pendingRegistration.prepared.s15_ready && !this.confirmSelfReported)) return;
       const { prepared, transaction, bundle, payer, wallet, walletRevision, activeJournal } = pendingRegistration;
       pendingRegistration = undefined;
       this.registrationBusy = true;
@@ -272,6 +312,9 @@ export function registrationFields() {
         this.registrationMessage = "";
       } finally {
         this.registrationMemo = "";
+        this.confirmSelfReported = false;
+        this.registrationNeedsConfirmation = false;
+        this.registrationS15Notice = "";
         this.registrationBusy = false;
       }
     },

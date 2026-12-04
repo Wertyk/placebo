@@ -211,7 +211,7 @@ def test_purge_removes_oversized_headerless_archive_with_recent_mtime(
     with pytest.raises(ValueError, match="metadata exceeds the uncompressed size limit"):
         load_cohort(cohort_file)
 
-    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 1
+    assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent) == 1
     assert not cohort_file.exists()
 
 
@@ -258,9 +258,9 @@ def test_header_only_purge_reads_only_the_bounded_expiry_member(
 
     monkeypatch.setattr(ZipFile, "open", observe_open)
     monkeypatch.setattr(ZipExtFile, "read", observe_read)
-    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 0
+    assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent) == 0
     age += 1
-    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 1
+    assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent) == 1
     assert not cohort_file.exists()
     assert set(opens) == {_EXPIRY_MEMBER}
     assert reads == [(name, 9) for name in opens]
@@ -287,7 +287,7 @@ def test_purge_uses_provenance_for_headerless_archives_regardless_of_mtime(
     np.savez_compressed(coingecko, metadata=np.array(json.dumps(metadata)), **arrays)
     utime(coingecko, (past, past))
 
-    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 1
+    assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent) == 1
     assert coingecko.exists()
     assert not unknown.exists()
     assert load_cohort(cohort_file).provenance.synthetic
@@ -309,7 +309,7 @@ def test_fresh_synthetic_survives_recompressed_or_damaged_header(cohort_file: Pa
         with ZipFile(cohort_file) as archive, pytest.raises(BadZipFile, match="CRC"):
             archive.read(_EXPIRY_MEMBER)
 
-    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 0
+    assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent) == 0
     assert load_cohort(cohort_file).provenance.synthetic
 
 
@@ -353,7 +353,7 @@ def test_expiry_takes_coingecko_label_and_earliest_acquisition(
         load_cohort(cohort_file, remove_expired=False)
     assert cohort_file.exists()
     if remove_by == "purge":
-        assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 1
+        assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent) == 1
     else:
         with pytest.raises(ValueError, match="24-hour"):
             load_cohort(cohort_file)
@@ -371,7 +371,7 @@ def test_purge_uses_metadata_acquisition_when_only_header_identifies_coingecko(
             np.save(member, np.array(json.dumps(metadata)), allow_pickle=False)
     monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
 
-    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 1
+    assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent) == 1
     assert not cohort_file.exists()
 
 
@@ -432,7 +432,7 @@ def test_purge_keeps_coingecko_provider_when_acquisition_is_null(
     utime(cohort_file, (mtime, mtime))
     monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
 
-    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == int(expired)
+    assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent) == int(expired)
     assert cohort_file.exists() is (not expired)
 
 
@@ -468,7 +468,7 @@ def test_purge_handles_damaged_metadata_and_uses_independent_expiry_header(
 
     monkeypatch.setattr(npz_cohort_store, "time", lambda: 87_401.0)
     expired = (undamaged, damaged)
-    assert npz_cohort_store.purge_expired_coingecko_archives(tmp_path) == len(expired)
+    assert npz_cohort_store.purge_coingecko_archives(tmp_path) == len(expired)
     assert all(not path.exists() for path in expired)
     assert unrelated.exists()
 
@@ -516,7 +516,7 @@ def test_purge_treats_writer_temporaries_like_other_archives(
     utime(fresh, (now - 3601, now - 3601))
 
     removed = (expired, legacy_temp)
-    assert npz_cohort_store.purge_expired_coingecko_archives(directory) == len(removed)
+    assert npz_cohort_store.purge_coingecko_archives(directory) == len(removed)
     assert all(not path.exists() for path in removed)
     assert all(path.exists() for path in (partial, cohort_file, corrupt, stale, fresh))
 
@@ -849,7 +849,7 @@ def test_r4_legacy_coingecko_word_boundaries_trigger_expiry(tmp_path: Path, monk
     matching = v1_archive("legacy.archive", "data via COINGECKO/Analyst")
     different_provider = v1_archive("b" * 64 + ".npz", "notcoingecko service")
     monkeypatch.setattr(npz_cohort_store, "time", lambda: 87_401.0)
-    assert npz_cohort_store.purge_expired_coingecko_archives(tmp_path) == 1
+    assert npz_cohort_store.purge_coingecko_archives(tmp_path) == 1
     assert not matching.exists()
     assert different_provider.exists()
 
@@ -876,7 +876,7 @@ def test_purge_rechecks_the_clock_after_a_fresh_replacement(cohort_file: Path, m
             yield
 
     monkeypatch.setattr(npz_cohort_store, "_target_lock", replace_before_lock)
-    assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 0
+    assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent) == 0
     assert now == purge_started + 1
     assert load_cohort(cohort_file).provenance.acquired_at_unix == now
 
@@ -903,7 +903,7 @@ def test_purge_skips_a_writer_waiting_to_publish(
             (temporary,) = cohort_file.parent.glob(".placebo-npz-tmp-*.npz")
             utime(temporary, (acquired, acquired))
             now = acquired + elapsed
-            assert npz_cohort_store.purge_expired_coingecko_archives(cohort_file.parent) == 0
+            assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent) == 0
             assert temporary.exists()
         with original_lock(target):
             yield
@@ -977,7 +977,7 @@ def test_r4_purge_and_fresh_replace_hold_the_same_interprocess_target_lock(
 
     monkeypatch.setattr(Path, "unlink", pause_unlink)
     with ThreadPoolExecutor(max_workers=1) as worker:
-        purge = worker.submit(npz_cohort_store.purge_expired_coingecko_archives, tmp_path)
+        purge = worker.submit(npz_cohort_store.purge_coingecko_archives, tmp_path)
         try:
             assert about_to_unlink.wait(timeout=10)
             with subprocess.Popen(  # noqa: S603 - Fixed interpreter and test-only writer script.

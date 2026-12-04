@@ -482,7 +482,7 @@ def _acquisition_needs_purge(acquired: int | float | None, now: float) -> bool:
     return acquired is None or not now - _COINGECKO_MAX_AGE_SECONDS <= acquired <= now
 
 
-def _archive_needs_removal(path: Path, now: float, *, max_metadata_bytes: int) -> bool:
+def _archive_needs_removal(path: Path, now: float | None, *, max_metadata_bytes: int) -> bool:
     from fcntl import LOCK_NB, LOCK_SH, flock  # noqa: PLC0415
 
     try:
@@ -493,17 +493,19 @@ def _archive_needs_removal(path: Path, now: float, *, max_metadata_bytes: int) -
                 return False
             flock(stream.fileno(), LOCK_SH | LOCK_NB)
             with ZipFile(stream) as archive:
-                return _archive_is_expired(archive, stream, now, max_metadata_bytes=max_metadata_bytes)
+                return _coingecko_archive_matches(archive, stream, now, max_metadata_bytes=max_metadata_bytes)
     except Exception:
         # Unreadable ZIPs and files locked by an active writer do not qualify for removal.
         return False
 
 
-def _archive_is_expired(archive: ZipFile, stream: IO[bytes], now: float, *, max_metadata_bytes: int) -> bool:
+def _coingecko_archive_matches(
+    archive: ZipFile, stream: IO[bytes], now: float | None, *, max_metadata_bytes: int
+) -> bool:
     header = _read_expiry_header(archive)
     if header is not None and header[0] == "coingecko":
         acquired = _valid_timestamp(header[1])
-        if acquired is not None and acquired < now - _COINGECKO_MAX_AGE_SECONDS:
+        if now is None or (acquired is not None and acquired < now - _COINGECKO_MAX_AGE_SECONDS):
             # Any acquisition time in metadata can only move this deadline earlier.
             return True
     try:
@@ -511,18 +513,18 @@ def _archive_is_expired(archive: ZipFile, stream: IO[bytes], now: float, *, max_
     except Exception:
         metadata = {}
     is_coingecko, acquired = _coingecko_acquisition(header, _metadata_origin(metadata))
-    return is_coingecko and _acquisition_needs_purge(
-        _expiry_timestamp(stream, acquired, _recorded_save_time(metadata)), now
+    return is_coingecko and (
+        now is None or _acquisition_needs_purge(_expiry_timestamp(stream, acquired, _recorded_save_time(metadata)), now)
     )
 
 
 def remove_expired_coingecko_archive(path: Path, *, clock: Callable[[], float] | None = None) -> bool:
     """Recheck the current archive's age under the writer's lock before unlinking."""
-    return _remove_if_expired(path, clock=clock or time)
+    return _remove_coingecko_archive(path, clock=clock or time)
 
 
-def _remove_if_expired(
-    path: Path, *, clock: Callable[[], float], max_metadata_bytes: int = _MAX_METADATA_BYTES
+def _remove_coingecko_archive(
+    path: Path, *, clock: Callable[[], float | None], max_metadata_bytes: int = _MAX_METADATA_BYTES
 ) -> bool:
     if not _archive_needs_removal(path, clock(), max_metadata_bytes=max_metadata_bytes):
         return False
@@ -536,10 +538,11 @@ def _remove_if_expired(
         return True
 
 
-def purge_expired_coingecko_archives(directory: Path) -> int:
-    """Recursively discover expired CoinGecko cohort archives by format and remove them."""
+def purge_coingecko_archives(directory: Path, *, all_ages: bool = False) -> int:
+    """Recursively discover CoinGecko cohort archives by format and remove eligible files."""
+    clock = (lambda: None) if all_ages else time
     removed = 0
     for root, _, files in directory.resolve().walk():
         for name in files:
-            removed += _remove_if_expired(root / name, clock=time, max_metadata_bytes=_MAX_PURGE_METADATA_BYTES)
+            removed += _remove_coingecko_archive(root / name, clock=clock, max_metadata_bytes=_MAX_PURGE_METADATA_BYTES)
     return removed

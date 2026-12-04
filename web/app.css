@@ -267,6 +267,7 @@ dt { color: var(--muted); font-size: .8125rem; }
 .page-header .notice { margin-top: 1rem; }
 .page-section { margin-top: clamp(2.5rem, 7vw, 5rem); }
 .page-section > * + * { margin-top: var(--gap); }
+.policy-copy { max-width: 72ch; }
 .section-title { font-size: clamp(2rem, 4.5vw, 3.125rem); }
 
 .landing-intro {

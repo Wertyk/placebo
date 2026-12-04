@@ -27,7 +27,7 @@ from placebo.domain.registry.payload import RegistrationPayload
 from placebo.domain.semantics.version import PLACEBO_B
 from placebo.domain.spec.model import StrategySpec
 from placebo.infrastructure import git_provenance
-from placebo.infrastructure.cache.sqlite_ttl import SQLiteTTLCache, local_cache_path, purge_expired_responses
+from placebo.infrastructure.cache.sqlite_ttl import SQLiteTTLCache, local_cache_path, purge_responses
 from placebo.infrastructure.coingecko.client import CoinGeckoClient
 from placebo.infrastructure.coingecko.credentials import CredentialGuard
 from placebo.infrastructure.coingecko.endpoints import CoinGecko
@@ -46,7 +46,7 @@ from placebo.infrastructure.solana.tx_builder import (
 from placebo.infrastructure.storage.evidence_json import write_evidence_json
 from placebo.infrastructure.storage.npz_cohort_store import (
     check_projected_archive_size,
-    purge_expired_coingecko_archives,
+    purge_coingecko_archives,
     save_cohort,
 )
 from placebo.infrastructure.storage.run_cohort_loader import (
@@ -253,12 +253,12 @@ def prepare_solana_registration(  # noqa: PLR0913
     )
 
 
-def purge_cohort_cache(directory: Path) -> int:
-    return purge_expired_coingecko_archives(directory)
+def purge_cohort_cache(directory: Path, *, all_ages: bool = False) -> int:
+    return purge_coingecko_archives(directory, all_ages=all_ages)
 
 
-def purge_coingecko_response_cache(directory: Path) -> int:
-    return purge_expired_responses(directory / "coingecko.sqlite3")
+def purge_coingecko_response_cache(directory: Path, *, all_ages: bool = False) -> int:
+    return purge_responses(directory / "coingecko.sqlite3", all_ages=all_ages)
 
 
 def wallet_registration_enabled() -> bool:

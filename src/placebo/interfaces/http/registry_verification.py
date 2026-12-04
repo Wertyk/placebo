@@ -19,6 +19,7 @@ from placebo.interfaces.http.schemas import EvaluatorCode, ForwardPublication, R
 from placebo.interfaces.published_forward import matches_registration, parse_forward
 from placebo.interfaces.published_registry import batch_filename
 from placebo.interfaces.registry_provenance import (
+    CommittedJournalMissingError,
     committed_journal,
     committed_spec_preimages,
     frozen_v1_manifest,
@@ -54,6 +55,15 @@ class PayloadProvenance:
     specs: Step
     journal: Step
     preimages: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class CommittedPreimages:
+    preimages: dict[str, str]
+    specs: Step
+    journal: Step
+    missing_specs: int | None
+    journal_missing: bool
 
 
 _PUBLISHED_CACHE_SIZE = 128
@@ -105,11 +115,16 @@ def _canonicalizer_step(payload: RegistrationPayload) -> Step:
 
 
 def _committed_preimages(
-    payload: RegistrationPayload, *, git_unknown: bool, canonicalizer_matches: bool
-) -> tuple[dict[str, str], Step, Step]:
+    payload: RegistrationPayload,
+    *,
+    git_unknown: bool = False,
+    canonicalizer_matches: bool = True,
+    submitted_journal_specs: set[str] | None = None,
+) -> CommittedPreimages:
     specs = _step("spec_preimages", _SPEC_LABEL, "unknown", "Canonicalizer or committed specs are unavailable.")
     journal = _step("journal", _JOURNAL_LABEL, "pass", "The payload has no journal.")
     journal_hashes: set[str] = set()
+    journal_missing = False
     if payload.journal_head is not None:
         if git_unknown:
             journal = _step("journal", _JOURNAL_LABEL, "unknown", "The named Git commit is unavailable.")
@@ -119,7 +134,8 @@ def _committed_preimages(
                 matches = journal_commitment(entries, payload.specs) == (payload.n_trials, payload.journal_head)
             except bootstrap.GitCommitUnavailableError:
                 journal = _step("journal", _JOURNAL_LABEL, "unknown", "The named Git commit is unavailable.")
-            except OSError, ValueError:
+            except (OSError, ValueError) as error:
+                journal_missing = isinstance(error, CommittedJournalMissingError)
                 journal = _step(
                     "journal", _JOURNAL_LABEL, "fail", "The journal is missing or invalid at the named Git commit."
                 )
@@ -133,18 +149,19 @@ def _committed_preimages(
                     "The committed journal differs from the payload commitment.",
                 )
     if git_unknown or not canonicalizer_matches:
-        return {}, specs, journal
+        return CommittedPreimages({}, specs, journal, None, journal_missing)
 
     wanted = set(payload.specs)
-    required = wanted | journal_hashes
+    required = wanted | (journal_hashes if submitted_journal_specs is None else submitted_journal_specs)
     try:
         available = committed_spec_preimages(payload.git_commit, required, cwd=CHECKOUT)
     except OSError, ValueError:
-        return {}, specs, journal
+        return CommittedPreimages({}, specs, journal, None, journal_missing)
+    missing_specs = len(required - available.keys())
     specs = _check(
         "spec_preimages",
         _SPEC_LABEL,
-        available.keys() == required,
+        missing_specs == 0,
         "All required canonical spec hashes match committed Git files.",
         "A required canonical spec preimage is missing at the named Git commit.",
     )
@@ -152,7 +169,22 @@ def _committed_preimages(
         specs = _step(
             "spec_preimages", _SPEC_LABEL, "unknown", "The committed journal is needed to check all trial specs."
         )
-    return {digest: raw for digest, raw in available.items() if digest in wanted}, specs, journal
+    selected = {digest: raw for digest, raw in available.items() if digest in wanted}
+    return CommittedPreimages(selected, specs, journal, missing_specs, journal_missing)
+
+
+def registration_readiness(payload: RegistrationPayload, journal_specs: set[str]) -> dict[str, bool | int]:
+    """Check a prepared payload from a build whose frozen semantics have already been validated."""
+    committed = _committed_preimages(payload, submitted_journal_specs=journal_specs)
+    journal_status = committed.journal["status"]
+    if committed.missing_specs is None or journal_status == "unknown":
+        raise ValueError("Committed registration provenance is unavailable.")
+    return {
+        "s15_ready": committed.specs["status"] == journal_status == "pass",
+        "missing_spec_preimages": committed.missing_specs,
+        "journal_missing": committed.journal_missing,
+        "journal_invalid": journal_status == "fail" and not committed.journal_missing,
+    }
 
 
 def _revealed_preimages(payload: RegistrationPayload, reveal: VerifyRequest) -> tuple[dict[str, str], list[Step]]:
@@ -191,12 +223,12 @@ def _revealed_preimages(payload: RegistrationPayload, reveal: VerifyRequest) -> 
 def _payload_provenance(payload: RegistrationPayload) -> PayloadProvenance:
     semantics = _semantics_step(payload)
     canonicalizer = _canonicalizer_step(payload)
-    preimages, specs, journal = _committed_preimages(
+    committed = _committed_preimages(
         payload,
         git_unknown=semantics["status"] == "unknown",
         canonicalizer_matches=canonicalizer["status"] == "pass",
     )
-    return PayloadProvenance(semantics, canonicalizer, specs, journal, preimages)
+    return PayloadProvenance(semantics, canonicalizer, committed.specs, committed.journal, committed.preimages)
 
 
 def _published_provenance(payload: RegistrationPayload) -> PayloadProvenance:

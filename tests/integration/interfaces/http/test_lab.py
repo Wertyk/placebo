@@ -495,8 +495,21 @@ def test_non_finite_evidence_is_null_with_status(
 
 
 def test_security_headers_on_static_json_and_errors(lab: Lab) -> None:
-    for url in ("/", "/app.js", "/spike/", "/spike/app.css", STATUS, "/api/missing", "/missing"):
+    for url in (
+        "/",
+        "/app.js",
+        "/spike/",
+        "/spike/app.css",
+        "/terms.html",
+        "/privacy.html",
+        STATUS,
+        "/api/missing",
+        "/missing",
+    ):
         response = lab.client.get(url)
+        if url in {"/terms.html", "/privacy.html"}:
+            assert response.status_code == HTTPStatus.OK
+            assert response.headers["content-type"].startswith("text/html")
         assert response.headers["x-content-type-options"] == "nosniff"
         assert response.headers["referrer-policy"] == "no-referrer"
         csp = response.headers["content-security-policy"]

@@ -40,8 +40,8 @@ def local_cache_path(path: Path) -> Path:
     return resolved
 
 
-def purge_expired_responses(path: Path) -> int:
-    """Remove responses beyond the retention limit from an existing Placebo cache."""
+def purge_responses(path: Path, *, all_ages: bool = False) -> int:
+    """Remove expired or all responses from an existing Placebo cache."""
     if not path.is_file() or path.is_symlink():
         return 0
     now = time.time()
@@ -58,10 +58,13 @@ def purge_expired_responses(path: Path) -> int:
                     continue
                 columns = {row[1] for row in database.execute(f"PRAGMA table_info({table})")}
                 if columns == {"key", age_column, "payload"}:
-                    removed += database.execute(
-                        f"DELETE FROM {table} WHERE {age_column} <= ? OR {age_column} > ?",  # noqa: S608
-                        (now - MAX_AGE_SECONDS, now),
-                    ).rowcount
+                    if all_ages:
+                        removed += database.execute(f"DELETE FROM {table}").rowcount  # noqa: S608
+                    else:
+                        removed += database.execute(
+                            f"DELETE FROM {table} WHERE {age_column} <= ? OR {age_column} > ?",  # noqa: S608
+                            (now - MAX_AGE_SECONDS, now),
+                        ).rowcount
             return removed
     except sqlite3.DatabaseError as error:
         if error.sqlite_errorcode == sqlite3.SQLITE_NOTADB:

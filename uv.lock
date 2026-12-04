@@ -373,6 +373,7 @@ dependencies = [
 dev = [
     { name = "hypothesis" },
     { name = "import-linter" },
+    { name = "markdown-it-py" },
     { name = "pre-commit" },
     { name = "pytest" },
     { name = "ruff" },
@@ -397,6 +398,7 @@ requires-dist = [
 dev = [
     { name = "hypothesis", specifier = ">=6.170.27" },
     { name = "import-linter", specifier = ">=2.17" },
+    { name = "markdown-it-py", specifier = ">=4.3.0" },
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.6" },
