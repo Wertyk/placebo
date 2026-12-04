@@ -180,14 +180,26 @@ class LimitsResponse(BaseModel):
     max_calendar_bars: int
     max_demo_bytes: int
     max_registry_bytes: int
+    max_registry_payload_bytes: int
+    max_registry_verify_bytes: int
+    max_registration_specs: int
+    registry_ttl_seconds: int
+    registry_stale_seconds: int
     max_trades_page_size: int
     run_store_capacity: int
     run_store_ttl_seconds: float
 
 
+class WalletRegistrationStatus(BaseModel):
+    enabled: bool = False
+    git_commit: str | None = None
+    reason: str | None = None
+
+
 class StatusResponse(Envelope):
-    source_sha256: str
-    semantics: SemanticsManifest
+    source_sha256: str | None
+    semantics: SemanticsManifest | None
+    wallet_registration: WalletRegistrationStatus
     PLACEBO_B: int
     limits: LimitsResponse
     cohorts: list[CohortSummaryResponse]

@@ -279,7 +279,7 @@ function drawChart(id, option) {
 }
 
 document.addEventListener("alpine:init", () => {
-  Alpine.data("strategyLab", () => ({
+  Alpine.data("strategyLab", () => (window.placeboRegistration ?? (lab => lab))({
     cohorts: [],
     examples: [],
     limits: DEFAULT_LIMITS,
@@ -324,6 +324,7 @@ document.addEventListener("alpine:init", () => {
       const [status, examples, schema] = calls;
       if (status.status === "fulfilled") {
         this.limits = status.value.limits;
+        this.configureRegistration?.(status.value.wallet_registration);
         this.cohorts = status.value.cohorts.map(row => ({
           ...row,
           option: `${row.label === "real" ? "Real" : "Synthetic archive"} · ${row.pools_with_candles} pools · ${row.survivors} survivors / ${row.dead} dead · ${row.expires_at ? "expires " + utc(row.expires_at) : "no expiry"}`,
@@ -422,6 +423,7 @@ document.addEventListener("alpine:init", () => {
           return evaluated;
         });
         this.display(data);
+        this.selectRegistrationSpec?.(data.spec_sha256);
         await this.loadTrades(0);
       } catch (error) {
         this.runError = error.message;
@@ -708,7 +710,10 @@ document.addEventListener("alpine:init", () => {
       }
     },
     get showClear() { return !this.clearPending; },
-    get journalLocked() { return this.busy || this.importing || Boolean(this.pendingImport); },
+    prepareRegistration(body) {
+      return post("/api/registry/payload", compact(body), AbortSignal.timeout(45_000));
+    },
+    get journalLocked() { return this.busy || this.importing || this.registrationBusy || Boolean(this.pendingImport); },
     get hasJournal() { return this.journal.entries.length > 0; },
     get journalHead() { return journalHead(this.journal); },
     get journalSummary() {

@@ -98,6 +98,39 @@ the journal. The browser starts a local journal on the first run, counts distinc
 Every chart and table built from market data carries CoinGecko and GeckoTerminal attribution, and Placebo's own metrics
 are labelled as computed by Placebo. The logos in `web/assets/` are CoinGecko trademarks, not covered by the MIT license.
 
+## Register a strategy from the browser
+
+Run a strategy in the lab, then open **Register on Solana**. Choose a label, a UTC report time and up to 16 journal
+strategies, then connect Phantom or another Solana Wallet Standard wallet. Registration is permanent on Solana
+mainnet, and your wallet pays the transaction fee. The memo commits to a payload hash covering the selected specs,
+report cutoff, frozen semantics, Git commit and trial journal. The registration API prepares unsigned bytes and keeps
+no copy of your input.
+
+Approve the transaction in your wallet within about a minute, and press **Register** again if it expires.
+
+Download the registration bundle and keep it safe. The browser saves a copy before requesting wallet approval and
+updates it with the signature after submission. Before opening the wallet prompt, the browser decodes the transaction
+and checks its memo, fee payer and 0-lamport transfer to the registry. The bundle contains the canonical payload,
+strategy preimages and trial journal. Without it, nobody, including you, can later prove what was registered.
+If 50 bundles are saved, download and remove one from the registry page before preparing another.
+
+Set `PLACEBO_WALLET_REGISTRATION=true` to enable the lab's `POST /api/registry/payload` on a clean checkout with the
+frozen v1 manifest. The default is `false`. The legacy `POST /api/registry/unsigned` used by the spike still prepares the
+DEMO payload and official batches whose preimages are committed in Git. Use a finalized Solana mainnet RPC with
+registry history back to the activation slot.
+
+## Registry page
+
+Open **Solana registry** from the lab to browse finalized memos, inspect duplicates and check which official
+batches verified. The index is cached for 60 seconds and can refresh in the background. If the RPC fails, the
+page marks the previous scan stale and can show it for up to 10 minutes from its fetch time. Opening a registry
+link or selecting a memo is read-only and never sends bundle contents. To send a bundle for verification,
+explicitly verify a saved bundle or import a bundle file. The server checks chain and source provenance, and the
+browser independently recomputes payload and strategy hashes with WebCrypto. Use HTTPS or localhost for WebCrypto.
+
+The pages load local ES modules and Alpine CSP. The lab's `registration.js` exposes its registration state factory
+on `window` before loading Alpine, and the registry registers its own Alpine component before loading the same runtime.
+
 ## Development
 
 ```sh

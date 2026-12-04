@@ -19,6 +19,7 @@ from placebo.domain.spec.errors import SpecError
 from placebo.interfaces.http.envelope import api_provenance, build_provenance
 from placebo.interfaces.http.limits import MAX_DEMO_BYTES, MAX_RUN_BYTES, MAX_TRADES_PAGE_SIZE, Limits, evaluate_in_slot
 from placebo.interfaces.http.rate_limit import rate_limit
+from placebo.interfaces.http.registry_input import registration_status_cache
 from placebo.interfaces.http.request_body import read_body, read_json
 from placebo.interfaces.http.run_store import RunStore
 from placebo.interfaces.http.schemas import (
@@ -172,18 +173,23 @@ def lab_router(
     cohort_dir: Path, demo_path: Path, clock: Callable[[], float], limits: Limits, store: RunStore
 ) -> APIRouter:
     router = APIRouter()
+    registration_availability = registration_status_cache(clock)
 
     @router.get("/status", dependencies=_READ_LIMIT)
     def status(request: Request) -> StatusResponse:
-        build = request.app.state.build_info()
+        try:
+            build = request.app.state.build_info()
+        except OSError, ValueError:
+            build = None
         cohorts = bootstrap.read_cohort_summaries(cohort_dir, clock=clock)
         return StatusResponse(
-            provenance=build_provenance(build),
+            provenance=build_provenance(build) if build is not None else api_provenance(request),
             attribution=attribution("real" if any(item.label == "real" for item in cohorts) else "synthetic"),
-            source_sha256=build.source_sha256,
-            semantics=build.semantics,
+            source_sha256=build.source_sha256 if build is not None else None,
+            semantics=build.semantics if build is not None else None,
             PLACEBO_B=PLACEBO_B,
             limits=limits.describe(),
+            wallet_registration=registration_availability(),
             cohorts=[CohortSummaryResponse.model_validate(item) for item in cohorts],
         )
 

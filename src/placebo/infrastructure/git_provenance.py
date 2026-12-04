@@ -3,6 +3,7 @@
 import ast
 import subprocess
 from collections.abc import Iterator
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from shutil import which
@@ -81,16 +82,21 @@ def canonicalizer_digest(blobs: Iterator[bytes]) -> str:
     return digest.hexdigest()
 
 
+class GitCommitUnavailableError(ValueError):
+    """The requested revision cannot be resolved as a commit in this checkout."""
+
+
 def frozen_manifest(revision: str = "HEAD", *, cwd: Path | None = None) -> tuple[str, dict[str, str]]:
-    raw = _git_output(
+    revision_info = _git(
         "rev-parse",
         "--verify",
         "--end-of-options",
         f"{revision}^{{commit}}",
-        error="unable to resolve the requested Git commit",
         cwd=cwd,
     )
-    commit = raw.decode("ascii").strip()
+    if revision_info.returncode:
+        raise GitCommitUnavailableError("unable to resolve the requested Git commit")
+    commit = revision_info.stdout.decode("ascii").strip()
     artifacts = {key: _blob(commit, path, cwd) for key, path in _ARTIFACTS.items()}
     canonicalizer = canonicalizer_digest(_blob(commit, path, cwd) for path in _CANONICALIZER)
     return commit, {
@@ -132,7 +138,7 @@ _build_lock = Lock()
 _build_info: BuildInfo | None = None
 
 
-def read_build_info() -> BuildInfo:
+def read_build_info(*, refresh_status: bool = False) -> BuildInfo:
     """Return build metadata only while the package's imported sources match disk."""
     global _build_info  # noqa: PLW0603 - one process-wide build identity
     with _build_lock:
@@ -142,4 +148,7 @@ def read_build_info() -> BuildInfo:
             commit, manifest = frozen_manifest(cwd=_PACKAGE)
             dirty = bool(_git_output("status", "--porcelain", error="unable to read Git worktree status", cwd=_PACKAGE))
             _build_info = BuildInfo(SemanticsManifest(**manifest), commit, dirty, _IMPORTED_SOURCE_SHA256)
+        elif refresh_status:
+            dirty = bool(_git_output("status", "--porcelain", error="unable to read Git worktree status", cwd=_PACKAGE))
+            return replace(_build_info, dirty=dirty)
         return _build_info

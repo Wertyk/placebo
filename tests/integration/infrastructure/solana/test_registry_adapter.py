@@ -13,7 +13,7 @@ from solders.pubkey import Pubkey
 from solders.system_program import TransferParams, transfer
 from solders.transaction import VersionedTransaction
 
-from placebo.application.ports_registry import MemoV2, SystemTransfer, WalletInstruction
+from placebo.application.ports_registry import MemoV2, RecentBlockhash, SystemTransfer, WalletInstruction
 from placebo.application.use_cases.read_registry import registration_record
 from placebo.domain.registry.payload import MEMO_PROGRAM_ADDRESS, REGISTRY_ADDRESS, memo_text
 from placebo.infrastructure.solana.registry_adapter import SolanaRegistryChain, decode_registry_transaction
@@ -29,6 +29,36 @@ WIRE = (
     "EEFRI1ZlgqE80q6KUklnU3Mv3CvOC4e9B4byTHEtN3b27O2QwQCAAkD2LgFAAAAAAACAAUCQA0DAAMCAAEMAgAAACB1OAAAAAAAB"
     "AA6c29scHVtcDp0cmFuc2Zlcjp2MTo3YTQ4MDEzNy04NWE4LTRmYWYtYTNhZi00NzYxMjIzZjAxYWY6MQA="
 )
+
+
+def test_latest_blockhash_uses_confirmed_commitment() -> None:
+    blockhash = str(Hash.new_unique())
+    height = 431355322
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["method"] == "getLatestBlockhash"
+        assert body["params"] == [{"commitment": "confirmed"}]
+        return httpx.Response(200, json={"result": {"value": {"blockhash": blockhash, "lastValidBlockHeight": height}}})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        chain = SolanaRegistryChain(SolanaRpc(client, "https://rpc.example"))
+        assert chain.latest_blockhash() == RecentBlockhash(blockhash, height)
+
+
+def test_send_raw_transaction_uses_confirmed_preflight() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["method"] == "sendTransaction"
+        assert body["params"] == [
+            WIRE,
+            {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed"},
+        ]
+        return httpx.Response(200, json={"result": SIGNATURE})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        chain = SolanaRegistryChain(SolanaRpc(client, "https://rpc.example"))
+        assert chain.send_raw_transaction(b64decode(WIRE)) == SIGNATURE
 
 
 def test_finalized_public_memo_and_transfer_from_original_rpc_response() -> None:

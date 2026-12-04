@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/app.css">
   <script defer src="/vendor/echarts/echarts.min.js"></script>
   <script defer src="/app.js"></script>
-  <script defer src="/vendor/alpine-csp/alpine.min.js"></script>
+  <script type="module" src="/registration.js"></script>
 </head>
 <body x-data="strategyLab">
   <header class="masthead">
@@ -17,7 +17,10 @@
         <h1>Placebo <span>— edge or luck?</span></h1>
         <p>Research tool. Not financial advice.</p>
       </div>
-      <button type="button" class="secondary" x-on:click="loadDemo" x-bind:disabled="busy" x-text="demoButton" x-cloak></button>
+      <nav class="controls actions" aria-label="Placebo pages">
+        <a href="/registry.html">Solana registry</a>
+        <button type="button" class="secondary" x-on:click="loadDemo" x-bind:disabled="busy" x-text="demoButton" x-cloak></button>
+      </nav>
     </div>
     <p class="shell error" role="alert" x-cloak x-show="demoError" x-text="demoError"></p>
   </header>
@@ -238,6 +241,74 @@
           </template>
         </div>
       </template>
+
+      <section class="panel registration-panel" aria-labelledby="registration-title" x-show="canShowRegistration">
+        <h2 id="registration-title">Register on Solana</h2>
+        <p>Register the hashes of your strategies and trial journal. Download your bundle and keep it safe.
+          Without the bundle, nobody, including you, can later prove what was registered.</p>
+        <p class="notice" role="status" x-show="!registrationAllowed" x-text="registrationReason"></p>
+        <template x-if="registrationAllowed">
+          <form class="registration-form" x-on:submit.prevent="registerStrategy">
+            <div class="controls">
+              <div class="control grow">
+                <label for="registration-label">Registration label</label>
+                <input id="registration-label" type="text" maxlength="48" autocomplete="off" required
+                       pattern="[a-z0-9][a-z0-9\-]{0,47}" x-model="registrationLabel"
+                       x-on:input="resetRegistrationConsent" x-bind:disabled="registrationBusy">
+              </div>
+              <div class="control">
+                <label for="registration-report">Report date and time (UTC)</label>
+                <input id="registration-report" type="datetime-local" required x-model="registrationReport"
+                       x-on:input="resetRegistrationConsent" x-bind:disabled="registrationBusy">
+              </div>
+            </div>
+            <fieldset>
+              <legend>Journal strategies (select up to 16)</legend>
+              <div class="registration-specs">
+                <template x-for="spec in registrationSpecs" x-bind:key="spec.hash">
+                  <label class="check-line">
+                    <input type="checkbox" x-bind:value="spec.hash" x-bind:checked="spec.checked"
+                           x-bind:disabled="spec.disabled" x-on:change="toggleRegistrationSpec">
+                    <span x-text="spec.label"></span>
+                  </label>
+                </template>
+              </div>
+            </fieldset>
+            <div class="controls">
+              <div class="control grow">
+                <label for="registration-wallet">Wallet</label>
+                <select id="registration-wallet" x-model="walletChoice" x-on:change="changeRegistrationWallet"
+                        x-bind:disabled="walletPickerDisabled">
+                  <template x-for="wallet in walletChoices" x-bind:key="wallet.index">
+                    <option x-bind:value="wallet.index" x-text="wallet.name"></option>
+                  </template>
+                </select>
+              </div>
+              <button type="button" class="secondary" x-on:click="connectRegistrationWallet"
+                      x-bind:disabled="walletPickerDisabled">Connect</button>
+            </div>
+            <p class="muted" role="status" x-text="walletMessage"></p>
+            <p class="hash" x-show="walletAddress">Fee payer <code x-text="walletAddress"></code></p>
+            <label class="check-line">
+              <input type="checkbox" required x-model="confirmMainnet" x-bind:disabled="registrationBusy">
+              <span>This sends a permanent Solana mainnet transaction paid by my wallet</span>
+            </label>
+            <div class="controls actions">
+              <button type="submit" class="primary" x-bind:disabled="registerDisabled">Register</button>
+              <button type="button" class="secondary" x-show="registrationBundle"
+                      x-on:click="downloadRegistration">Download bundle</button>
+            </div>
+            <p class="error" role="alert" x-show="registrationError" x-text="registrationError"></p>
+            <p class="hash" role="status" x-show="registrationTransactionCheck" x-text="registrationTransactionCheck"></p>
+            <p role="status" x-show="registrationMessage" x-text="registrationMessage"></p>
+            <div class="controls actions" x-show="registrationSignature">
+              <a x-bind:href="'https://solscan.io/tx/' + registrationSignature" target="_blank"
+                 rel="noopener noreferrer">Transaction on Solscan</a>
+              <a x-show="finalizedRegistration" x-bind:href="finalizedRegistration">View registry verification</a>
+            </div>
+          </form>
+        </template>
+      </section>
 
       <section class="panel" aria-labelledby="journal-title">
         <h2 id="journal-title">Trial journal</h2>

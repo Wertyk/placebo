@@ -62,7 +62,7 @@ pre { margin: .5rem 0 0; padding: .75rem; background: var(--bg); white-space: pr
 .field p { font-size: .88rem; }
 .muted { color: var(--muted); }
 .error, .notice { padding: .6rem .8rem; border-left: 3px solid var(--negative); background: #fff4ed; }
-.error { color: #832d10; }
+.error { color: #832d10; overflow-wrap: anywhere; }
 .results { position: relative; }
 .synthetic-watermark::after {
   content: "SYNTHETIC — NOT MARKET DATA";
@@ -142,4 +142,28 @@ td details span { display: block; max-width: 24rem; min-width: 12rem; white-spac
   .chart { height: 15rem; }
   .section-heading, .masthead-inner { align-items: start; }
   .provenance dl > div { gap: .05rem; }
+}
+
+.registration-form > * + *, .registry-index > * + * { margin-top: .75rem; }
+.registration-form fieldset { min-width: 0; padding: .65rem .85rem; border: 1px solid var(--line); border-radius: .45rem; }
+.registration-form legend { font-weight: 650; font-size: .875rem; }
+.registration-specs { max-height: 14rem; overflow: auto; }
+.check-line { display: flex; align-items: start; gap: .5rem; padding-block: .25rem; overflow-wrap: anywhere; }
+.check-line input { flex: 0 0 auto; width: auto; margin: .25em 0 0; accent-color: var(--accent); }
+.registry-badge { display: inline-block; padding: .15rem .45rem; background: var(--accent-soft); border-radius: .35rem; }
+.memo-button { min-height: 2rem; padding: .2rem .4rem; font: inherit; text-decoration: underline; }
+.verification-steps li { display: grid; grid-template-columns: 4.7rem minmax(0, 1fr); gap: .65rem; padding: .55rem 0; border-top: 1px solid var(--line); }
+.step-status { text-transform: capitalize; font-weight: 750; }
+.registry-index h3 { overflow-wrap: anywhere; }
+.saved-bundles li { padding-top: .75rem; border-top: 1px solid var(--line); }
+
+@media (max-width: 900px) {
+  .registry-table, .registry-table tbody { display: block; }
+  .registry-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .registry-table tr { display: grid; padding: .5rem 0; border-top: 1px solid var(--line); }
+  .registry-table td { display: grid; grid-template-columns: minmax(6rem, 1fr) minmax(0, 1.6fr); align-items: center;
+    gap: .5rem; padding: .25rem 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
+  .registry-table td:empty { display: none; }
+  .registry-table td::before { content: attr(data-label); font-weight: 650; color: var(--muted); }
+  .registry-table td > * { justify-self: start; max-width: 100%; }
 }

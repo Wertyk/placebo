@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
+REGISTRATION_BLOCKHASH_COMMITMENT = "confirmed"
+
 
 @dataclass(frozen=True, slots=True)
 class RecentBlockhash:
@@ -57,7 +59,7 @@ class RegistryChain(Protocol):
         """Return the lowest confirmed block still available in the RPC's ledger."""
 
     def latest_blockhash(self) -> RecentBlockhash:
-        """Get a recent finalized blockhash and its expiry height from the same RPC response."""
+        """Get a recent confirmed blockhash and its expiry height from the same RPC response."""
 
     def send_raw_transaction(self, signed_transaction: bytes) -> str:
         """Submit signed wire bytes and return their first signature if acknowledged by the RPC."""

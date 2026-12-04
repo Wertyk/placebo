@@ -27,9 +27,26 @@ def test_vendor_hashes_match_readme() -> None:
     assert described == set(vendor.rglob("*")) - {p for p in vendor.rglob("*") if p.is_dir()} - {vendor / "README.md"}
 
 
-@pytest.mark.parametrize("filename", ["index.html", "app.js", "app.css"])
-def test_lab_assets_are_same_origin(filename: str) -> None:
-    _assert_same_origin((WEB / filename).read_text(), html=filename.endswith(".html"))
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "index.html",
+        "app.js",
+        "app.css",
+        "registration.js",
+        "wallet.js",
+        "registry.html",
+        "registry.js",
+        "registry-core.js",
+    ],
+)
+def test_web_assets_are_same_origin(filename: str) -> None:
+    source = (WEB / filename).read_text()
+    _assert_same_origin(source, html=filename.endswith(".html"))
+    assert not re.search(r"x-html|innerHTML|\b(?:alert|confirm|prompt)\s*\(", source)
+    if filename.endswith(".html"):
+        scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", source, re.I | re.S)
+        assert all(re.search(r'\bsrc="/[^/][^"]*"', attrs) and not body.strip() for attrs, body in scripts)
 
 
 class _AnchorLinks(HTMLParser):
@@ -39,17 +56,27 @@ class _AnchorLinks(HTMLParser):
         self.allowed_urls: list[tuple[int, int]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag != "a" or not any(name == "href" for name, _ in attrs):
+        if tag != "a" or not any(name in {"href", "x-bind:href"} for name, _ in attrs):
             return
         markup = self.get_starttag_text() or ""
         line, column = self.getpos()
         offset = self.line_offsets[line - 1] + column
         for attr in ATTRIBUTE.finditer(markup):
-            if attr[1].lower() != "href":
+            name = attr[1].lower()
+            if name not in {"href", "x-bind:href"}:
                 continue
             for value_group in (2, 3, 4):
                 if attr[value_group] is not None:
                     url = unescape(attr[value_group]).strip()
+                    if name == "x-bind:href":
+                        dynamic = re.fullmatch(
+                            r"'(https://solscan\.io/(?:tx|account)/)' \+ "
+                            r"(?:registrationSignature|row\.signature|row\.payer)",
+                            url,
+                        )
+                        if dynamic:
+                            assert set((dict(attrs).get("rel") or "").split()) >= {"noopener", "noreferrer"}
+                            url = dynamic[1]
                     if EXTERNAL.fullmatch(url):
                         assert urlsplit(url).hostname in CREDIT_AND_EXPLORER_HOSTS, url
                         start, end = attr.span(value_group)

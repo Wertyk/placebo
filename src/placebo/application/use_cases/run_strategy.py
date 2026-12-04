@@ -159,6 +159,13 @@ class CalendarGrid:
 
 
 @dataclass(frozen=True, slots=True)
+class CohortWindowMetadata:
+    migration_start_unix: int | float
+    migration_end_unix: int | float
+    cutoff_unix: int | float
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
     provenance: RunProvenance
     spec_name: str | None
@@ -173,6 +180,7 @@ class RunResult:
     counts: RunCounts
     diagnostic: bool
     status: RunStatus
+    cohort_window: CohortWindowMetadata | None = None
 
 
 def run_strategy(  # noqa: PLR0913
@@ -280,7 +288,17 @@ def run_strategy(  # noqa: PLR0913
         _counts(data, strategy),
         provenance.diagnostic,
         provenance.status,
+        _cohort_window(data.provenance.params),
     )
+
+
+def _cohort_window(params: Mapping[str, int | float | str]) -> CohortWindowMetadata | None:
+    start = params.get("migration_start_unix")
+    end = params.get("migration_end_unix")
+    cutoff = params.get("cutoff_unix")
+    if isinstance(start, int | float) and isinstance(end, int | float) and isinstance(cutoff, int | float):
+        return CohortWindowMetadata(start, end, cutoff)
+    return None
 
 
 def _verified_specs(journal: JournalInput, spec_hash: str, *, require_current: bool) -> dict[str, StrategySpec]:
