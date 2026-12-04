@@ -1,3 +1,4 @@
+import fcntl
 import json
 import subprocess
 import sys
@@ -473,7 +474,7 @@ def test_purge_handles_damaged_metadata_and_uses_independent_expiry_header(
     assert unrelated.exists()
 
 
-def test_purge_treats_writer_temporaries_like_other_archives(
+def test_purge_reclaims_abandoned_writer_temporaries_only_after_grace(
     cohort_file: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cohort = load_cohort(cohort_file)
@@ -489,10 +490,12 @@ def test_purge_treats_writer_temporaries_like_other_archives(
     directory = cohort_file.parent
     partial = directory / ".placebo-npz-tmp-partial.npz"
     partial.write_bytes(interrupted)
+    utime(partial, (acquired, acquired))
     with pytest.raises(BadZipFile), ZipFile(partial):
         pytest.fail("the interrupted write should be missing its central directory")
     expired = directory / ".placebo-npz-tmp-expired.npz"
     expired.write_bytes(cohort_file.read_bytes())
+    utime(expired, (acquired, acquired))
     legacy_temp = directory / "tmp-previous-writer.npz"
     metadata = {
         "format": "placebo/cohort-npz/v3",
@@ -513,12 +516,37 @@ def test_purge_treats_writer_temporaries_like_other_archives(
     save_cohort(
         fresh, replace(coingecko, provenance=replace(coingecko.provenance, fingerprint="", acquired_at_unix=now))
     )
-    utime(fresh, (now - 3601, now - 3601))
+    utime(fresh, (now, now))
 
-    removed = (expired, legacy_temp)
-    assert npz_cohort_store.purge_coingecko_archives(directory) == len(removed)
-    assert all(not path.exists() for path in removed)
-    assert all(path.exists() for path in (partial, cohort_file, corrupt, stale, fresh))
+    with npz_cohort_store._writer_archive(directory) as (active, stream):
+        stream.write(interrupted)
+        stream.flush()
+        utime(active, (acquired, acquired))
+        removed = (expired, legacy_temp, partial, stale)
+        assert npz_cohort_store.purge_coingecko_archives(directory) == len(removed)
+        assert all(not path.exists() for path in removed)
+        assert all(path.exists() for path in (active, cohort_file, corrupt, fresh))
+
+
+def test_purge_rechecks_the_writer_temp_inode_before_unlinking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1_800_000_000
+    old = now - 3601
+    partial = tmp_path / ".placebo-npz-tmp-race.npz"
+    partial.write_bytes(b"partial")
+    utime(partial, (old, old))
+    flock = fcntl.flock
+
+    def replace_before_recheck(fd: int, operation: int) -> None:
+        flock(fd, operation)
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"replacement inode")
+        utime(replacement, (old, old))
+        replacement.replace(partial)
+
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
+    monkeypatch.setattr(fcntl, "flock", replace_before_recheck)
+    assert npz_cohort_store.purge_coingecko_archives(tmp_path) == 0
+    assert partial.read_bytes() == b"replacement inode"
 
 
 def test_failed_replace_cleans_up_named_writer_temp(cohort_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:

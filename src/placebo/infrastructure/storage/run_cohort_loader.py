@@ -15,7 +15,7 @@ from typing import Literal
 from placebo.application.use_cases.build_cohort import COINGECKO_COHORT_ENDPOINTS
 from placebo.application.use_cases.run_strategy import LoadedCohort
 from placebo.domain.cohort.model import COINGECKO_COHORT_MAX_AGE_SECONDS, Cohort
-from placebo.infrastructure.cache.sqlite_ttl import local_cache_path
+from placebo.infrastructure.cache.sqlite_ttl import cache_directory, local_cache_path
 from placebo.infrastructure.storage.npz_cohort_store import (
     ExpiredCoinGeckoArchiveError,
     load_cohort,
@@ -65,7 +65,7 @@ def load_run_cohort(
         if path.is_symlink() or not path.is_file():
             raise CohortUnavailableError("unknown cohort fingerprint")
     elif by_fingerprint:
-        path = local_cache_path(Path(".cache/cohorts") / f"{reference}.npz")
+        path = local_cache_path(cache_directory() / "cohorts" / f"{reference}.npz")
     else:
         path = Path(reference).resolve()
 

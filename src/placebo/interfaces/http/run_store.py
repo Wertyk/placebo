@@ -20,16 +20,22 @@ class RunStore:
         self._runs: OrderedDict[str, tuple[float, TradeLedger]] = OrderedDict()
         self._lock = Lock()
 
-    def put(self, run_id: str, ledger: TradeLedger) -> None:
+    def put(self, run_id: str, ledger: TradeLedger, *, cohort_expires_at: float | None = None) -> bool:
         with self._lock:
             now = self._clock()
             expired = [key for key, (deadline, _) in self._runs.items() if now >= deadline]
             for key in expired:
                 del self._runs[key]
-            self._runs[run_id] = (now + self._ttl, ledger)
+            deadline = now + self._ttl
+            if cohort_expires_at is not None:
+                deadline = min(deadline, cohort_expires_at)
+            if deadline <= now:
+                return False
+            self._runs[run_id] = (deadline, ledger)
             self._runs.move_to_end(run_id)
             if len(self._runs) > self._capacity:
                 self._runs.popitem(last=False)
+            return True
 
     def get(self, run_id: str) -> TradeLedger | None:
         with self._lock:

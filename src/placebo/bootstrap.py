@@ -1,14 +1,17 @@
 """Composition root for wiring infrastructure adapters into application use cases."""
 
 import asyncio
+import logging
 import re
 import sqlite3
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from functools import partial
+from os import getenv
 from pathlib import Path
-from time import time
+from threading import Event, Thread
+from time import monotonic, time
 
 import httpx
 from pydantic import ValidationError
@@ -20,19 +23,34 @@ from placebo.application.use_cases.build_cohort import CandleProgress, CohortBui
 from placebo.application.use_cases.prepare_registration import PreparedRegistration, prepare_registration
 from placebo.application.use_cases.probe_data import DEFAULT_PAGE_CAP, probe_data
 from placebo.application.use_cases.record_demo import record_demo as record_demo_use_case
+from placebo.application.use_cases.refresh_cohort import (
+    RefreshPolicy,
+    RefreshState,
+    purge_expired,
+    purge_hourly,
+    refresh_cohort,
+)
 from placebo.application.use_cases.run_strategy import JournalAnchorResolver, JournalInput, RunResult, run_strategy
 from placebo.domain.cohort.model import Cohort
 from placebo.domain.errors import UpstreamError
+from placebo.domain.market.models import ApiUsageSnapshot
 from placebo.domain.registry.payload import RegistrationPayload
 from placebo.domain.semantics.version import PLACEBO_B
 from placebo.domain.spec.model import StrategySpec
 from placebo.infrastructure import git_provenance
 from placebo.infrastructure.cache.sqlite_ttl import SQLiteTTLCache, local_cache_path, purge_responses
+from placebo.infrastructure.cache.sqlite_ttl import cache_directory as configured_cache_directory
 from placebo.infrastructure.coingecko.client import CoinGeckoClient
 from placebo.infrastructure.coingecko.credentials import CredentialGuard
 from placebo.infrastructure.coingecko.endpoints import CoinGecko
 from placebo.infrastructure.coingecko.scrub import scrub_file, write_fixture
-from placebo.infrastructure.settings import Settings, WalletRegistrationSettings
+from placebo.infrastructure.settings import (
+    CohortRefreshSettings,
+    Settings,
+    SolanaCacheSettings,
+    WalletRegistrationSettings,
+)
+from placebo.infrastructure.solana.cache import prune_solana_cache
 from placebo.infrastructure.solana.decode import is_canonical_pumpswap_ref
 from placebo.infrastructure.solana.migrations import SolanaMigrationSource
 from placebo.infrastructure.solana.registry_adapter import SolanaRegistryChain
@@ -43,6 +61,7 @@ from placebo.infrastructure.solana.tx_builder import (
     build_unsigned_registration,
     registration_payer,
 )
+from placebo.infrastructure.storage.cohort_refresh_state import CohortRefreshStorage
 from placebo.infrastructure.storage.evidence_json import write_evidence_json
 from placebo.infrastructure.storage.npz_cohort_store import (
     check_projected_archive_size,
@@ -74,6 +93,8 @@ committed_json_blobs = git_provenance.committed_json_blobs
 frozen_manifest = git_provenance.frozen_manifest
 registered_payload_blobs = git_provenance.registered_payload_blobs
 require_publishable_path = git_provenance.require_publishable_path
+cache_directory = configured_cache_directory
+_LOG = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -90,7 +111,7 @@ async def coingecko(
     secret = config.coingecko_api_key
     if mode != "replay" and secret is None:
         raise UpstreamError("COINGECKO_API_KEY is required")
-    cache_path = Path(".cache/coingecko.sqlite3")
+    cache_path = cache_directory() / "coingecko.sqlite3"
     cache = SQLiteTTLCache(cache_path, ttl_seconds=config.coingecko_cache_ttl_seconds, read_only=mode == "replay")
     async with CoinGeckoClient(
         secret,
@@ -145,39 +166,181 @@ def solana_migration_source() -> Generator[CohortMigrationSource]:
     settings = SolanaSettings()
     with httpx.Client(timeout=30) as client:
         rpc = SolanaRpc(client, settings.rpc_url.get_secret_value(), min_interval=settings.rpc_min_interval_seconds)
-        yield SolanaMigrationSource(rpc, Path(".cache/solana"))
+        yield SolanaMigrationSource(rpc, cache_directory() / "solana")
 
 
-async def run_cohort_build(
+async def run_cohort_build(  # noqa: PLR0913
     window: CohortWindow,
     *,
     max_calls: int,
     additional_authorities: tuple[str, ...] = (),
     candle_concurrency: int = 1,
     progress: CandleProgress | None = None,
+    daily_refresh: bool = False,
 ) -> CohortBuild:
-    async with coingecko(max_calls=max_calls, fresh_snapshots=not window.forward) as market:
+    started = monotonic()
+    async with coingecko(max_calls=max_calls, fresh=daily_refresh, fresh_snapshots=not window.forward) as market:
         with solana_migration_source() as source:
-            return await build_cohort(
-                source,
-                market,
-                window,
-                is_canonical_pool=is_canonical_pumpswap_ref,
-                clock=lambda: datetime.now(UTC),
-                sleep=asyncio.sleep,
-                additional_authorities=additional_authorities,
-                check_archive_size=check_projected_archive_size if window.forward else None,
-                candle_concurrency=candle_concurrency,
-                progress=progress,
-                attempt_counter=lambda: market.task_attempts,
-            )
+            attempts: dict[str, int] = {}
+            result = None
+            try:
+                result = await build_cohort(
+                    source,
+                    market,
+                    window,
+                    is_canonical_pool=is_canonical_pumpswap_ref,
+                    clock=lambda: datetime.now(UTC),
+                    sleep=asyncio.sleep,
+                    additional_authorities=additional_authorities,
+                    check_archive_size=check_projected_archive_size if window.forward or daily_refresh else None,
+                    candle_concurrency=candle_concurrency,
+                    progress=progress,
+                    attempt_counter=lambda: market.task_attempts,
+                    endpoint_attempts=attempts,
+                )
+                return result
+            finally:
+                if daily_refresh:
+                    _LOG.info(
+                        "Cohort build counts: HTTP attempts=%d by endpoint=%s, "
+                        "RPC attempts=%d, pools=%s, duration=%.1fs",
+                        market.attempts,
+                        dict(sorted(attempts.items())),
+                        source.rpc_calls,
+                        len(result.report.scan.pools) if result is not None else "unknown",
+                        monotonic() - started,
+                    )
 
 
 def save_built_cohort(cohort: Cohort) -> Path:
-    path = local_cache_path(Path(".cache/cohorts") / f"{cohort.provenance.fingerprint}.npz")
+    path = local_cache_path(cache_directory() / "cohorts" / f"{cohort.provenance.fingerprint}.npz")
     path.parent.mkdir(parents=True, exist_ok=True)
     save_cohort(path, cohort)
-    return path.relative_to(Path.cwd())
+    return path.relative_to(Path.cwd()) if path.is_relative_to(Path.cwd()) else path
+
+
+class _DailyCohortPorts(CohortRefreshStorage):
+    def __init__(self, settings: Settings, directory: Path) -> None:
+        super().__init__(directory)
+        self._settings = settings
+
+    def newest_origin(self) -> float | None:
+        return next(
+            (
+                row.acquired_at
+                for row in read_cohort_summaries(self._directory / "cohorts", clock=time)
+                if row.label == "real"
+            ),
+            None,
+        )
+
+    async def api_usage(self) -> ApiUsageSnapshot:
+        async with coingecko(self._settings, max_calls=1, reserve_usage=True) as adapter:
+            try:
+                return await adapter.api_usage()
+            finally:
+                _LOG.info("Cohort budget check: /key HTTP attempts=%d", adapter.attempts)
+
+    async def build(self, window: CohortWindow, *, max_calls: int) -> CohortBuild:
+        return await run_cohort_build(window, max_calls=max_calls, daily_refresh=True, candle_concurrency=8)
+
+    def publish(self, cohort: Cohort) -> None:
+        save_built_cohort(cohort)
+
+
+async def _refresh_daily(policy: RefreshPolicy, ports: _DailyCohortPorts, *, once: bool) -> bool:
+    while True:
+        with ports.lock():
+            state = ports.read_state()
+            if state is not None and state.status == "building":
+                ports.set_state("failed", time(), "interrupted build")
+            outcome = await refresh_cohort(ports, policy, clock=time)
+        if once:
+            return not outcome.failed
+        delay = outcome.check_again_in
+        # A separate CLI process can clear a reserve hold while the daemon is running.
+        await asyncio.sleep(min(delay, policy.retry_seconds) if outcome.budget_paused else delay)
+
+
+def _refresh_config(directory: Path) -> tuple[RefreshPolicy, Settings] | None:
+    prefix = ""
+    try:
+        settings = Settings()
+        prefix = "PLACEBO_COHORT_"
+        policy = CohortRefreshSettings().policy()
+    except ValidationError as error:
+        fields = [
+            (prefix + ".".join(str(part).upper() for part in item["loc"]) if item["loc"] else "cohort window")
+            + f" ({item['msg']})"
+            for item in error.errors(include_input=False, include_context=False, include_url=False)
+        ]
+        reason = "invalid settings: " + ", ".join(fields)
+    else:
+        if settings.coingecko_api_key is not None and settings.coingecko_cache_mode != "replay":
+            return policy, settings
+        reason = "no key" if settings.coingecko_api_key is None else "replay mode"
+
+    _LOG.warning("Cohort builds disabled: %s", reason)
+    storage = CohortRefreshStorage(directory)
+    with storage.lock():
+        storage.set_state("disabled", time(), reason)
+    return None
+
+
+def _purge_refresh_cache(directory: Path) -> tuple[int, int]:
+    try:
+        return purge_market_cache(directory)
+    finally:
+        try:
+            config = SolanaCacheSettings()
+        except ValidationError:
+            _LOG.warning("Invalid Solana cache retention settings; using defaults")
+            config = SolanaCacheSettings.model_construct()
+        removed = prune_solana_cache(
+            directory / "solana", now=time(), max_age_seconds=config.max_age_seconds, max_bytes=config.max_bytes
+        )
+        _LOG.info("Solana cache purge: entries=%d", removed)
+
+
+def read_cohort_refresh_state() -> RefreshState | None:
+    return CohortRefreshStorage(cache_directory()).read_state()
+
+
+def reset_cohort_refresh_budget() -> None:
+    storage = CohortRefreshStorage(cache_directory())
+    with storage.lock():
+        storage.reset_budget()
+        state = storage.read_state()
+        if state is not None and state.status != "disabled":
+            storage.set_state("idle", time())
+    _LOG.info("Cohort refresh budget reset")
+
+
+def run_cohort_refresh(*, once: bool) -> bool:
+    directory = cache_directory()
+    purge = partial(_purge_refresh_cache, directory)
+    if once:
+        purged = purge_expired(purge)
+        config = _refresh_config(directory)
+        if config is None:
+            return purged
+        policy, settings = config
+        refreshed = asyncio.run(_refresh_daily(policy, _DailyCohortPorts(settings, directory), once=True))
+        return purged and refreshed
+    stopped = Event()
+    purger = Thread(
+        target=purge_hourly, args=(purge, stopped.wait), kwargs={"clock": monotonic}, name="market-cache-purge"
+    )
+    purger.start()
+    try:
+        if (config := _refresh_config(directory)) is not None:
+            policy, settings = config
+            return asyncio.run(_refresh_daily(policy, _DailyCohortPorts(settings, directory), once=False))
+        stopped.wait()
+        return True
+    finally:
+        stopped.set()
+        purger.join()
 
 
 def run_evidence(  # noqa: PLR0913
@@ -261,8 +424,18 @@ def purge_coingecko_response_cache(directory: Path, *, all_ages: bool = False) -
     return purge_responses(directory / "coingecko.sqlite3", all_ages=all_ages)
 
 
+def purge_market_cache(directory: Path, *, all_ages: bool = False) -> tuple[int, int]:
+    return purge_cohort_cache(directory, all_ages=all_ages), purge_coingecko_response_cache(
+        directory, all_ages=all_ages
+    )
+
+
 def wallet_registration_enabled() -> bool:
     return WalletRegistrationSettings().placebo_wallet_registration
+
+
+def wallet_registration_disabled_reason() -> str | None:
+    return getenv("PLACEBO_WALLET_REGISTRATION_DISABLED_REASON")
 
 
 def validate_registration_payer(payer: str) -> None:

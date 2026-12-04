@@ -11,6 +11,7 @@ from placebo import __version__, bootstrap
 from placebo.application.use_cases.probe_data import DEFAULT_PAGE_CAP
 from placebo.domain.errors import PlaceboError
 from placebo.interfaces.cli.cache import app as cache_app
+from placebo.interfaces.cli.cohort import app as cohort_app
 from placebo.interfaces.cli.cohort import build_cohort
 from placebo.interfaces.cli.forward import forward
 from placebo.interfaces.cli.migrations import app as migrations_app
@@ -22,6 +23,7 @@ from placebo.interfaces.cli.spec import app as spec_app
 
 app = typer.Typer()
 app.add_typer(cache_app, name="cache")
+app.add_typer(cohort_app, name="cohort")
 app.add_typer(spec_app, name="spec")
 app.add_typer(registry_app, name="registry")
 app.command("register")(register)
@@ -50,7 +52,9 @@ def serve(
     host: Annotated[str, typer.Option()] = "127.0.0.1", port: Annotated[int, typer.Option(min=1, max=65535)] = 8000
 ) -> None:
     """Serve the Placebo web app and registry API."""
-    uvicorn.run("placebo.interfaces.http.app:app", host=host, port=port, access_log=False)
+    uvicorn.run(
+        "placebo.interfaces.http.app:app", host=host, port=port, access_log=False, proxy_headers=False, workers=1
+    )
 
 
 @app.command()

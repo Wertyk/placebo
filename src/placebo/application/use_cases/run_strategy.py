@@ -220,10 +220,6 @@ def run_strategy(  # noqa: PLR0913
         specs[spec_hash] = spec
     entries = journal.entries if journal is not None else ()
     submitted_head = entries[-1].head if entries else None
-    loaded = load_cohort(cohort)
-    data = loaded.cohort
-    if data.n_global > MAX_CALENDAR_BARS:
-        raise RunInputError(f"calendar exceeds {MAX_CALENDAR_BARS} five-minute bars")
 
     anchor = JournalAnchor("none")
     if submitted_head is not None:
@@ -233,6 +229,10 @@ def run_strategy(  # noqa: PLR0913
             else JournalAnchor("self_reported", "registration_unverified")
         )
         anchor = JournalAnchor(resolved) if isinstance(resolved, str) else resolved
+    loaded = load_cohort(cohort)
+    data = loaded.cohort
+    if data.n_global > MAX_CALENDAR_BARS:
+        raise RunInputError(f"calendar exceeds {MAX_CALENDAR_BARS} five-minute bars")
     outcomes = build(spec, data)
     strategy = evaluate(spec, data, outcomes=outcomes)
     if entries or record_run:

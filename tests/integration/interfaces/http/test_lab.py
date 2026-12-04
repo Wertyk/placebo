@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -17,7 +18,7 @@ from solders.signature import Signature
 from typer.testing import CliRunner
 
 from placebo import bootstrap
-from placebo.application.use_cases.run_strategy import RunResult
+from placebo.application.use_cases.run_strategy import LoadedCohort, RunResult
 from placebo.domain.cohort.model import BAR_SECONDS, COINGECKO_COHORT_MAX_AGE_SECONDS, Cohort, Provenance
 from placebo.domain.errors import PlaceboError
 from placebo.domain.journal.chain import GENESIS_HASH, verify
@@ -28,6 +29,9 @@ from placebo.interfaces.cli.main import app as cli
 from placebo.interfaces.http.app import create_app
 from placebo.interfaces.http.limits import MAX_DEMO_BYTES, MAX_RUN_BYTES, Limits
 from placebo.interfaces.http.rate_limit import Rate
+from placebo.interfaces.http.routers import lab as lab_routes
+from placebo.interfaces.http.run_store import RunStore
+from placebo.interfaces.http.schemas import TradeLedger
 from placebo.interfaces.journal_input import MAX_JOURNAL_BYTES, parse_journal_json
 from placebo.interfaces.spec_input import MAX_SPEC_BYTES, parse_spec_json
 
@@ -274,6 +278,78 @@ def test_run_removes_expired_archive(lab: Lab, spec: dict[str, Any], *, cached: 
     lab.clock.now += COINGECKO_COHORT_MAX_AGE_SECONDS
     _wire(lab.client.post(RUN, json=_request(spec, archive)), HTTPStatus.NOT_FOUND)
     assert not archive.exists()
+
+
+def test_real_ledger_expires_with_its_source_cohort(lab: Lab, spec: dict[str, Any]) -> None:
+    archive = _real_format_archive(lab)
+    lab.clock.now += COINGECKO_COHORT_MAX_AGE_SECONDS - 2
+    run = _wire(lab.client.post(RUN, json=_request(spec, archive)), real=True)
+    url = run["trades"]["url"]
+    _wire(lab.client.get(url), real=True)
+    lab.clock.now = run["provenance"]["expires_at"]
+    _wire(lab.client.get(url), HTTPStatus.NOT_FOUND)
+
+
+def test_run_rejects_expiry_at_ledger_publication(
+    lab: Lab, spec: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _real_format_archive(lab)
+    put = RunStore.put
+
+    def expire_then_put(
+        store: RunStore, run_id: str, ledger: TradeLedger, *, cohort_expires_at: float | None = None
+    ) -> bool:
+        assert cohort_expires_at is not None
+        lab.clock.now = cohort_expires_at
+        return put(store, run_id, ledger, cohort_expires_at=cohort_expires_at)
+
+    monkeypatch.setattr(RunStore, "put", expire_then_put)
+    response = _wire(lab.client.post(RUN, json=_request(spec, archive)), HTTPStatus.CONFLICT)
+    assert response["detail"] == "The cohort expired during the run; run again on the new cohort."
+
+
+def test_run_resolves_journal_anchor_before_loading_real_cohort(
+    lab: Lab, spec: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal = _wire(lab.client.post(RUN, json=_request(spec, lab.archive)))["journal_out"]
+    archive = _real_format_archive(lab)
+
+    def expire_while_resolving(_entry_hash: str) -> str:
+        lab.clock.now += COINGECKO_COHORT_MAX_AGE_SECONDS
+        return "self_reported"
+
+    original_load = bootstrap.load_run_cohort
+    start = lab.clock.now
+
+    def load_after_resolution(
+        reference: str | int, *, cohort_dir: Path | None = None, clock: Callable[[], float] | None = None
+    ) -> LoadedCohort:
+        assert lab.clock.now > start
+        return original_load(reference, cohort_dir=cohort_dir, clock=clock)
+
+    monkeypatch.setattr(bootstrap, "load_run_cohort", load_after_resolution)
+    monkeypatch.setattr(lab_routes, "journal_anchor", expire_while_resolving)
+    _wire(lab.client.post(RUN, json={**_request(spec, archive), "journal": journal}), HTTPStatus.NOT_FOUND)
+
+
+def test_dirty_supervisor_checkout_reports_registration_reason(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
+    reason = "Wallet registration requires a clean Git checkout."
+    monkeypatch.setenv("PLACEBO_WALLET_REGISTRATION", "false")
+    monkeypatch.setenv("PLACEBO_WALLET_REGISTRATION_DISABLED_REASON", reason)
+    assert lab.client.get("/healthz").status_code == HTTPStatus.OK
+    status = _wire(lab.client.get(STATUS))
+    assert status["wallet_registration"] is False
+    assert status["wallet_registration_reason"] == reason
+
+
+def test_status_reads_refresher_state(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = lab.archive.parent.parent
+    monkeypatch.setenv("PLACEBO_CACHE_DIR", str(directory))
+    states = ("building", None), ("idle", None), ("skipped", "reserve"), ("disabled", "no key"), ("failed", "OSError")
+    for state, reason in states:
+        payload = {"status": state, "reason": reason, "updated_at": lab.clock.now}
+        (directory / "cohort-refresh-status.json").write_text(json.dumps(payload))
+        assert _wire(lab.client.get(STATUS))["cohort_refresh"] == payload
 
 
 def test_status_expires_an_archive_during_a_slow_scan(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -542,6 +618,38 @@ def test_rate_groups_burst_refill_and_ip_isolation(lab: Lab, spec: dict[str, Any
     _wire(ip1.post("/api/registry/unsigned", json={}), HTTPStatus.TOO_MANY_REQUESTS)
     lab.clock.now += 1
     _wire(ip1.post(NORMALIZE, json=spec))
+
+
+@pytest.mark.parametrize("trust_proxy", [False, True])
+def test_fly_header_only_keys_rate_limits_when_enabled(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch, *, trust_proxy: bool
+) -> None:
+    monkeypatch.setenv("PLACEBO_TRUST_FLY_PROXY", str(trust_proxy).lower())
+    app = create_app(cohort_dir=lab.archive.parent, clock=lab.clock, limits=Limits(rates={"read": Rate(1, 1)}))
+    proxy = TestClient(app, client=("192.0.2.1", 5000))
+    api = "/api/spec/examples"
+    first = {"Fly-Client-IP": "2001:db8::1"}
+    second = {"Fly-Client-IP": "2001:db8::2"}
+    assert proxy.get(api, headers=first).status_code == HTTPStatus.OK
+    assert proxy.get(api, headers=first).status_code == HTTPStatus.TOO_MANY_REQUESTS
+    assert proxy.get(api, headers=second).status_code == (
+        HTTPStatus.OK if trust_proxy else HTTPStatus.TOO_MANY_REQUESTS
+    )
+    if trust_proxy:
+        assert proxy.get(api, headers={"Fly-Client-IP": "2001:db8:0::1"}).status_code == HTTPStatus.TOO_MANY_REQUESTS
+        assert proxy.get(api, headers={"Fly-Client-IP": "invalid"}).status_code == HTTPStatus.OK
+        assert proxy.get(api, headers={"Fly-Client-IP": "also invalid"}).status_code == HTTPStatus.TOO_MANY_REQUESTS
+
+
+def test_healthz_requires_neither_archives_nor_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("the liveness check should not consult dependencies")
+
+    monkeypatch.setattr(bootstrap, "read_cohort_summaries", forbidden)
+    monkeypatch.setattr(bootstrap, "read_build_info", forbidden)
+    response = TestClient(create_app()).get("/healthz")
+    assert response.status_code == HTTPStatus.OK
+    assert response.text == "ok"
 
 
 def test_run_slots_are_shared_across_apps(lab: Lab, spec: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:

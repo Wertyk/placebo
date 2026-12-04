@@ -1,9 +1,11 @@
-"""Per-client token buckets. Deployment configures trusted Uvicorn proxy headers in TASK-22."""
+"""Per-client token buckets."""
 
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from fractions import Fraction
+from ipaddress import ip_address
 from math import ceil
 from threading import Lock
 from typing import Literal
@@ -75,6 +77,13 @@ class TokenBuckets:
 def rate_limit(group: RouteGroup) -> Callable[[Request], None]:
     def check(request: Request) -> None:
         host = request.client.host if request.client else ""
+        if request.app.state.trust_fly_proxy:
+            # Fly Proxy sets this header to the IP of its client.
+            # https://fly.io/docs/networking/request-headers/#fly-client-ip
+            forwarded = request.headers.getlist("fly-client-ip")
+            if len(forwarded) == 1 and "%" not in forwarded[0]:
+                with suppress(ValueError):
+                    host = str(ip_address(forwarded[0]))
         retry = request.app.state.rate_limiter.retry_after(host, group)
         if retry is not None:
             raise HTTPException(429, "Request limit exceeded.", headers={"Retry-After": str(retry)})

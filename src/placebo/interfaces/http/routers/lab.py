@@ -56,6 +56,7 @@ _ROOT = Path(__file__).resolve().parents[5]
 _READ_LIMIT = [Depends(rate_limit("read"))]
 _NORMALIZE_LIMIT = [Depends(rate_limit("normalize"))]
 _OBJECT = TypeAdapter(dict[str, JsonValue])
+_COHORT_EXPIRED = "The cohort expired during the run; run again on the new cohort."
 
 
 def _submitted_preimages(journal: object) -> dict[str, JsonValue]:
@@ -124,7 +125,9 @@ def _evaluate(data: RunRequest, cohort_dir: Path, clock: Callable[[], float], st
             "trades": TradesLink(count=len(ledger.rows), url=f"/api/run/{metadata.run_id}/trades"),
         }
     )
-    store.put(metadata.run_id, ledger)
+    expires_at = result.provenance.expires_at if metadata.label == "real" else None
+    if not store.put(metadata.run_id, ledger, cohort_expires_at=expires_at):
+        raise HTTPException(409, _COHORT_EXPIRED)
     return response
 
 
@@ -175,6 +178,7 @@ def lab_router(
             build = request.app.state.build_info()
         except OSError, ValueError:
             build = None
+        registration_reason = bootstrap.wallet_registration_disabled_reason()
         cohorts = bootstrap.read_cohort_summaries(cohort_dir, clock=clock)
         return StatusResponse(
             provenance=build_provenance(build) if build is not None else api_provenance(request),
@@ -183,7 +187,9 @@ def lab_router(
             semantics=build.semantics if build is not None else None,
             PLACEBO_B=PLACEBO_B,
             limits=limits.describe(),
-            wallet_registration=registration_availability(),
+            wallet_registration=False if registration_reason else registration_availability(),
+            wallet_registration_reason=registration_reason,
+            cohort_refresh=bootstrap.read_cohort_refresh_state(),
             cohorts=[CohortSummaryResponse.model_validate(item) for item in cohorts],
         )
 
@@ -242,7 +248,11 @@ def lab_router(
             raise HTTPException(
                 422, "Expected a spec, exactly one cohort fingerprint or synthetic seed, and an optional journal."
             ) from None
-        return await evaluate_in_slot(partial(_evaluate, data, cohort_dir, clock, store), limits.run_wait_seconds)
+        response = await evaluate_in_slot(partial(_evaluate, data, cohort_dir, clock, store), limits.run_wait_seconds)
+        expires_at = response.provenance.expires_at
+        if response.label == "real" and expires_at is not None and clock() >= expires_at:
+            raise HTTPException(409, _COHORT_EXPIRED)
+        return response
 
     @router.get("/run/{run_id}/trades", dependencies=_READ_LIMIT)
     def trades(

@@ -8,7 +8,7 @@ launches. Placebo is for traders and researchers who build these rules and judge
 
 ## Live demo
 
-Live URL: _added at deployment_
+Live URL `https://<app>.fly.dev` (placeholder to replace at deployment).
 
 ## Screenshots
 
@@ -87,6 +87,85 @@ paging and retries. The forward command can cover a much larger window. Its defa
 attempts, with up to 8 pool candle reads in flight. It defaults to an observation time 15 minutes behind the current time, rounded down
 to a candle boundary. [Forward options and archive reuse](registry/README.md#forward-evaluations)
 
+## Run with Docker
+
+Build from a fresh clone of the public repository. Keep its `.git` directory and build from the published commit
+you want wallet registrations to reference. The container runs one web process and a supervised cohort refresher.
+Wallet registration also requires a clean checkout with the frozen v1 manifest.
+
+```sh
+cp .env.example .env
+docker build -t placebo .
+docker run --env-file .env -p 8080:8080 -v placebo-data:/data placebo
+```
+
+Open http://127.0.0.1:8080. The recorded demo, synthetic lab, saved search, terms and privacy pages work without
+a CoinGecko key. The registry and live registration badges use the Solana RPC. The HTTP service answers
+`GET /healthz` independently of the RPC and the cache.
+
+With an Analyst or higher CoinGecko key, the refresher checks the newest valid real archive at startup. It rebuilds
+when the archive reaches 20 hours from its earliest response origin or when no real archive is available. The cutoff
+is 15 minutes behind the current time, rounded down to five minutes. The default exclusive migration bound is
+48 hours and 15 minutes before cutoff (`DEFAULT_HORIZON`, or 579 five-minute bars), giving the example
+strategies their full evaluation horizon. The inclusive bound is three days earlier. The lab selects the newest
+valid real archive when it opens.
+
+The daemon and `cohort refresh --once` share a cache lock from the archive and quota checks through publication.
+The cap includes the single `/key` probe. The refresher persists its allowance and retry deadline before spending
+and pauses paid checks at the reserve until the next UTC calendar month. Run
+`uv run placebo cohort refresh --reset-budget` after confirming the account has more headroom. Add `--once` to
+check the schedule immediately after the reset. A complete build publishes alongside the previous archive and
+schedules its next check from acquisition time. Failures wait for the retry interval.
+
+Housekeeping purges expired market data and prunes the reconstructible Solana cache on startup and hourly, even
+when builds are disabled. The container keeps the cache in `/data/cache`. Run
+`uv run placebo cohort refresh --once` for one purge and scheduled check. It exits nonzero if the purge or an
+attempted refresh fails. The current refresh state is available in `/api/status`.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `COINGECKO_API_KEY` | Unset | Paid API key for the refresher and data commands. |
+| `SOLANA_RPC_URL` | Public Solana mainnet RPC | Migration scans, registry reads and unsigned registration. Set a mainnet RPC with finalized history for deployment. |
+| `SOLANA_RPC_MIN_INTERVAL_SECONDS` | `0.55` | Minimum time between Solana RPC attempts. |
+| `COINGECKO_RPM` | `450` | CoinGecko request pacing per minute. |
+| `COINGECKO_TIMEOUT_SECONDS` | `15` | CoinGecko HTTP timeout in seconds. |
+| `COINGECKO_MAX_ATTEMPTS` | `3` | Per-request attempt limit. The refresher's usage check uses one attempt. |
+| `COINGECKO_CACHE_MODE` | `live` | Use `live` or `record` for refreshes. `replay` allows only local cache reads. |
+| `COINGECKO_CACHE_TTL_SECONDS` | `86400` | Response cache TTL. The effective read TTL is capped at 23 hours. |
+| `PLACEBO_CACHE_DIR` | `.cache` locally, `/data/cache` in Docker | Cache for cohort archives, API responses and Solana scan data. |
+| `PLACEBO_COHORT_START_DAYS` | Unset | Override the inclusive migration bound in days before cutoff. |
+| `PLACEBO_COHORT_END_DAYS` | Unset | Override the exclusive migration bound in days before cutoff. |
+| `PLACEBO_COHORT_CUTOFF_LAG_SECONDS` | `900` | Lag applied before rounding the cutoff down to five minutes. |
+| `PLACEBO_COHORT_REFRESH_AFTER_SECONDS` | `72000` | Archive age that triggers a fresh build. |
+| `PLACEBO_COHORT_RETRY_SECONDS` | `1800` | Time to wait after a failed or skipped build. |
+| `PLACEBO_COHORT_RESERVE_CALLS` | `60000` | Monthly calls reserved for the final forward evaluation. |
+| `PLACEBO_COHORT_MAX_CALLS` | `12000` | CoinGecko HTTP attempt cap per refresh, including the usage probe. |
+| `PLACEBO_SOLANA_CACHE_MAX_AGE_SECONDS` | `604800` | Maximum age for cached Solana RPC entries. |
+| `PLACEBO_SOLANA_CACHE_MAX_BYTES` | `300000000` | Total size cap for cached Solana RPC entries after housekeeping. |
+| `PLACEBO_TRUST_FLY_PROXY` | `false` locally, `true` on Fly | Use Fly's client IP header for rate limits when serving through Fly Proxy. |
+| `PLACEBO_WALLET_REGISTRATION` | `false` locally, `true` on Fly | Enable unsigned wallet registration on a clean, frozen checkout. |
+
+### Deploy to Fly.io
+
+Create the app in Fly and pass its name explicitly with `--app`. The app in `fly.toml` is a placeholder for the
+tracked configuration. Set `COINGECKO_API_KEY` as an app secret and set `SOLANA_RPC_URL` there if you use a separate RPC.
+
+Provision the 1 GB cache volume once per app. Check the existing volumes first and create `placebo_cache` only if it
+is missing. Keep its scheduled snapshots disabled.
+
+```sh
+fly volumes list --app <name>
+fly volumes create placebo_cache --app <name> --region iad --size 1 --scheduled-snapshots=false
+```
+
+Maintainers deploy using the private `ops/deploy-fly.sh <name> <expected-public-sha>` script. It builds from a fresh,
+verified clone of this repository, requires at most one Machine and exactly one `placebo_cache` volume, and deploys
+with `fly deploy --app <name> --config fly.toml --remote-only --ha=false` and the verified SHA as a build argument.
+
+Confirm `/healthz` returns 200, then check `/api/status` for a real cohort and enabled wallet registration before
+replacing the live URL placeholder. A dirty checkout reports `wallet_registration: false` and a reason.
+[Fly volume configuration](https://docs.fly.io/reference/configuration#scheduled_snapshots)
+
 ## How the CoinGecko API is used
 
 The [CoinGecko adapter](src/placebo/infrastructure/coingecko/endpoints.py) serves the cohort builder and the
@@ -100,14 +179,14 @@ CLI data probe. Endpoint paths are relative to the paid API base.
 | `/onchain/networks/solana/pools/multi/{addresses}` | Read build-time survivor volume for historical cohorts in batches of up to 50 pools. This feeds the naive-survivors rung only. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py) |
 | `/onchain/categories`, `/onchain/categories/{id}/pools` | Page through categories and sample PumpSwap pools for the data probe. | [Probe](src/placebo/application/use_cases/probe_data.py) |
 | `/onchain/networks/solana/pools/{pool}/trades`, `/onchain/networks/solana/wallets/{address}/trades` | Probe recent trades for a public sample wallet and test historical wallet-trade depth. These calls are outside the evaluation path. | [Probe](src/placebo/application/use_cases/probe_data.py) |
-| `/key` | Read account and key monthly usage before and after the probe. | [Probe](src/placebo/application/use_cases/probe_data.py) |
+| `/key` | Read account and key monthly usage before and after the probe and before a scheduled build. | [Probe](src/placebo/application/use_cases/probe_data.py) |
 
 `COINGECKO_RPM` defaults to 450 requests per minute in the client. A command’s `--max-calls` counts HTTP attempts,
 including retries. The historical build defaults to 400 attempts. CoinGecko responses are cached in
 `.cache/coingecko.sqlite3`, with an effective read TTL capped at 23 hours from response origin. CoinGecko cohort
 archives expire by 24 hours from their earliest source origin. CoinGecko data older than 24 hours is never used.
-The next applicable cache operation deletes expired data, or you can run `uv run placebo cache purge`. Schedule
-a purge, for example hourly, so idle caches are cleaned too. Keep `.cache/` on an encrypted volume.
+The next applicable cache operation deletes expired data, or you can run `uv run placebo cache purge`. The
+container purges hourly so idle caches are cleaned too. Keep persistent caches on an encrypted volume.
 [S2 cache rule](SEMANTICS_v1.md#s2-common-observation-cutoff-missing-bars-and-the-migration-census)
 
 If CoinGecko API access terminates, stop processes writing to the cache and promptly run

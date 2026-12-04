@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Awaitable, Callable
 from functools import lru_cache
+from os import getenv
 from pathlib import Path
 from time import time
 
@@ -39,7 +40,7 @@ _SECURITY_HEADERS = {
 
 def create_app(
     *,
-    cohort_dir: Path = Path(".cache/cohorts"),
+    cohort_dir: Path | None = None,
     demo_path: Path = Path("demo/recorded-run.json"),
     search_path: Path = CHECKOUT_SEARCH,
     clock: Callable[[], float] = time,
@@ -49,6 +50,7 @@ def create_app(
     application = FastAPI(title="Placebo", docs_url=None, redoc_url=None, openapi_url=None)
     application.state.build_info = lru_cache(maxsize=1)(bootstrap.read_build_info)
     application.state.rate_limiter = TokenBuckets(DEFAULT_RATES | limits.rates, clock)
+    application.state.trust_fly_proxy = getenv("PLACEBO_TRUST_FLY_PROXY", "").lower() == "true"
     application.state.clock = clock
     application.state.registry_cache = RegistryCache(clock)
     store = RunStore(clock, capacity=limits.run_store_capacity, ttl=limits.run_store_ttl_seconds)
@@ -85,9 +87,14 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    @application.get("/healthz")
+    async def healthz() -> Response:
+        return Response(content="ok", media_type="text/plain")
+
     application.include_router(registry.router, prefix="/api")
     application.include_router(registry_browser.router, prefix="/api")
-    application.include_router(lab_router(cohort_dir, demo_path, clock, limits, store), prefix="/api")
+    directory = bootstrap.cache_directory() / "cohorts" if cohort_dir is None else cohort_dir
+    application.include_router(lab_router(directory, demo_path, clock, limits, store), prefix="/api")
     application.include_router(search_router(search_path), prefix="/api")
     application.mount("/", StaticFiles(directory=_WEB, html=True), name="web")
     return application

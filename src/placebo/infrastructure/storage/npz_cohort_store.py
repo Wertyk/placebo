@@ -10,6 +10,7 @@ from hashlib import sha256
 from io import BytesIO
 from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, fdopen, fstat
 from os import open as open_fd
+from os.path import samestat
 from pathlib import Path
 from stat import S_ISREG
 from struct import Struct
@@ -38,6 +39,7 @@ _EXPIRY_MEMBER = "placebo-expiry-v1.bin"
 _EXPIRY_HEADER = Struct("!Bd")
 _MAX_COMPRESSED_EXPIRY_BYTES = 64
 _TEMP_PREFIX = ".placebo-npz-tmp-"
+_TEMP_GRACE_SECONDS = 3600
 _PROVIDERS = ("fixture", "synthetic", "coingecko")
 _NO_ACQUISITION = -1.0
 _BAR_NDIM = 2
@@ -544,5 +546,30 @@ def purge_coingecko_archives(directory: Path, *, all_ages: bool = False) -> int:
     removed = 0
     for root, _, files in directory.resolve().walk():
         for name in files:
-            removed += _remove_coingecko_archive(root / name, clock=clock, max_metadata_bytes=_MAX_PURGE_METADATA_BYTES)
+            path = root / name
+            if name.startswith(_TEMP_PREFIX) and name.endswith(".npz"):
+                removed += _remove_abandoned_writer_archive(path)
+            else:
+                removed += _remove_coingecko_archive(path, clock=clock, max_metadata_bytes=_MAX_PURGE_METADATA_BYTES)
     return removed
+
+
+def _remove_abandoned_writer_archive(path: Path) -> bool:
+    from fcntl import LOCK_EX, LOCK_NB, flock  # noqa: PLC0415
+
+    try:
+        before = path.lstat()
+        if not S_ISREG(before.st_mode) or time() - before.st_mtime < _TEMP_GRACE_SECONDS:
+            return False
+        with fdopen(open_fd(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK), "rb") as stream:
+            inode = fstat(stream.fileno())
+            if not S_ISREG(inode.st_mode) or not samestat(before, inode):
+                return False
+            flock(stream.fileno(), LOCK_EX | LOCK_NB)
+            current = path.lstat()
+            if not samestat(inode, current) or time() - current.st_mtime < _TEMP_GRACE_SECONDS:
+                return False
+            path.unlink()
+    except FileNotFoundError, BlockingIOError:
+        return False
+    return True

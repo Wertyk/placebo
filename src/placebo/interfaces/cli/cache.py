@@ -5,21 +5,19 @@ from typing import Annotated
 
 import typer
 
-from placebo.bootstrap import purge_cohort_cache, purge_coingecko_response_cache
+from placebo.bootstrap import cache_directory, purge_market_cache
 
 app = typer.Typer(help="Maintain local market data caches.")
-_DEFAULT_CACHE_DIR = Path(".cache")
 
 
 @app.command()
 def purge(
-    directory: Annotated[Path, typer.Argument(help="Cache directory.")] = _DEFAULT_CACHE_DIR,
+    directory: Annotated[Path | None, typer.Argument(help="Cache directory (default .cache).")] = None,
     all_ages: Annotated[bool, typer.Option("--all", help="Remove CoinGecko data regardless of age.")] = False,
 ) -> None:
     """Remove expired CoinGecko cohort archives discovered recursively by format and expired API responses."""
     try:
-        removed = purge_cohort_cache(directory, all_ages=all_ages)
-        rows = purge_coingecko_response_cache(directory, all_ages=all_ages)
+        removed, rows = purge_market_cache(directory or cache_directory(), all_ages=all_ages)
     except OSError as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(2) from error

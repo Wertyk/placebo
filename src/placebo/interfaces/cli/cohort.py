@@ -1,6 +1,9 @@
 """Build and publish a historical cohort locally."""
 
 import asyncio
+import logging
+import signal
+import sys
 import time
 from collections import Counter
 from typing import Annotated
@@ -12,6 +15,37 @@ from placebo.application.ports_onchain import OnchainReadError
 from placebo.application.use_cases.build_cohort import DEFAULT_MAX_CALLS, CohortCoverage, CohortWindow
 from placebo.domain.errors import PlaceboError
 from placebo.interfaces.cli.migrations import _print_authority_history, _utc_bound
+
+app = typer.Typer(help="Maintain the daily PumpSwap cohort.")
+
+
+@app.command()
+def refresh(
+    once: Annotated[bool, typer.Option(help="Purge and check the refresh schedule once, then exit.")] = False,
+    reset_budget: Annotated[bool, typer.Option(help="Clear the persisted refresh budget and quota hold.")] = False,
+) -> None:
+    """Keep the lab supplied with unexpired CoinGecko cohorts."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+    http_log = logging.getLogger("httpx")
+    previous_level = http_log.level
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        http_log.setLevel(logging.WARNING)
+        if reset_budget:
+            bootstrap.reset_cohort_refresh_budget()
+            if not once:
+                return
+        succeeded = bootstrap.run_cohort_refresh(once=once)
+    except KeyboardInterrupt:
+        return
+    except Exception as error:
+        logging.error("Cohort refresher stopped (%s)", type(error).__name__)
+        raise typer.Exit(1) from None
+    finally:
+        http_log.setLevel(previous_level)
+        signal.signal(signal.SIGTERM, previous)
+    if not succeeded:
+        raise typer.Exit(1)
 
 
 def build_cohort(

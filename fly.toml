@@ -1,0 +1,39 @@
+app = "placebo-placeholder"
+primary_region = "iad"
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[env]
+  PLACEBO_TRUST_FLY_PROXY = "true"
+  PLACEBO_WALLET_REGISTRATION = "true"
+  PLACEBO_COHORT_CUTOFF_LAG_SECONDS = "900"
+  PLACEBO_COHORT_REFRESH_AFTER_SECONDS = "72000"
+  PLACEBO_COHORT_RETRY_SECONDS = "1800"
+  PLACEBO_COHORT_RESERVE_CALLS = "60000"
+  PLACEBO_COHORT_MAX_CALLS = "12000"
+
+[mounts]
+  source = "placebo_cache"
+  destination = "/data"
+  scheduled_snapshots = false
+
+[[restart]]
+  policy = "always"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/healthz"
+    interval = "30s"
+    timeout = "2s"
+    grace_period = "20s"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "1gb"

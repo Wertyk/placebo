@@ -242,6 +242,7 @@
                 <input id="seed" type="number" min="0" max="4294967295" step="1" x-model="seed" x-bind:disabled="busy">
               </div>
               <p class="muted" x-text="cohortDetail"></p>
+              <p class="muted" x-show="dailyCohortMessage" x-text="dailyCohortMessage" x-cloak></p>
               <div class="controls actions">
                 <button type="button" class="secondary" x-on:click="check" x-bind:disabled="cannotCheck" x-text="checkButton"></button>
                 <button type="button" class="primary" x-on:click="run" x-bind:disabled="cannotRun" x-text="runButton"></button>

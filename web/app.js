@@ -132,6 +132,8 @@ export function strategyLab() {
     limits: DEFAULT_LIMITS,
     schemaFields: [],
     cohortChoice: "seed",
+    cohortStatusLoaded: false,
+    cohortRefresh: null,
     seed: 123,
     exampleChoice: "",
     specText: "",
@@ -173,7 +175,10 @@ export function strategyLab() {
       const [status, examples, schema] = calls;
       if (status.status === "fulfilled") {
         this.limits = status.value.limits;
-        this.configureRegistration?.(status.value.wallet_registration);
+        const walletStatus = status.value.wallet_registration === false
+          ? { enabled: false, reason: status.value.wallet_registration_reason }
+          : status.value.wallet_registration;
+        this.configureRegistration?.(walletStatus);
         this.cohorts = status.value.cohorts.map(row => {
           const dead = row.dead == null ? "dead count unknown" : `${count(row.dead)} dead`;
           const expiry = row.expires_at ? `expires ${utc(row.expires_at)}` : "no expiry";
@@ -182,6 +187,8 @@ export function strategyLab() {
           };
         });
         this.cohortChoice = this.cohorts.find(row => row.label === "real")?.fingerprint ?? "seed";
+        this.cohortRefresh = status.value.cohort_refresh;
+        this.cohortStatusLoaded = true;
       }
       if (examples.status === "fulfilled") {
         this.examples = examples.value.examples;
@@ -197,6 +204,14 @@ export function strategyLab() {
     },
 
     get usingSeed() { return this.cohortChoice === "seed"; },
+    get dailyCohortMessage() {
+      if (!this.cohortStatusLoaded || this.cohorts.some(row => row.label === "real")) return "";
+      if (this.cohortRefresh?.status === "building") {
+        const started = new Date(this.cohortRefresh.updated_at * 1000).toISOString().slice(11, 16);
+        return `The daily cohort is being built (started ${started} UTC).`;
+      }
+      return "No daily cohort is available yet.";
+    },
     get cohortDetail() {
       if (this.usingSeed) return "Generated candles for repeatable experiments.";
       const row = this.cohorts.find(item => item.fingerprint === this.cohortChoice);

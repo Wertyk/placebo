@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
+from os import getenv
 from pathlib import Path
 from typing import Any
 
@@ -32,11 +33,16 @@ def request_key(method: str, path: str, params: Mapping[str, QueryValue]) -> str
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def cache_directory() -> Path:
+    return Path(getenv("PLACEBO_CACHE_DIR") or ".cache")
+
+
 def local_cache_path(path: Path) -> Path:
-    root = Path.cwd().resolve() / ".cache"
+    directory = cache_directory()
+    root = directory.resolve()
     resolved = path.resolve()
-    if root.is_symlink() or not resolved.is_relative_to(root) or resolved == root:
-        raise ValueError("The CoinGecko cache must be local to .cache/")
+    if directory.is_symlink() or not resolved.is_relative_to(root) or resolved == root:
+        raise ValueError("The CoinGecko cache must be local to the configured cache directory")
     return resolved
 
 

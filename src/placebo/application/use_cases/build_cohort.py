@@ -258,6 +258,7 @@ async def build_cohort(  # noqa: PLR0913
     candle_concurrency: int = 1,
     progress: CandleProgress | None = None,
     attempt_counter: Callable[[], int] | None = None,
+    endpoint_attempts: dict[str, int] | None = None,
 ) -> CohortBuild:
     """Return a census even when required chain, chart or listing coverage is incomplete."""
     window.validate(clock())
@@ -271,7 +272,7 @@ async def build_cohort(  # noqa: PLR0913
     migrations = sorted(scan.pools, key=lambda pool: pool.pool_address)
     if check_archive_size is not None:
         check_archive_size(len(migrations), int((window.t_end - window.t0).total_seconds()) // BAR_SECONDS)
-    read = _MarketRead(market, attempt_counter)
+    read = _MarketRead(market, attempt_counter, endpoint_calls={} if endpoint_attempts is None else endpoint_attempts)
     candles, no_trades, gaps = await _collect_candles(read, migrations, window, candle_concurrency, progress)
     listing, chain_gaps = await _cross_check(
         source, read, window, clock, scan, is_canonical_pool=is_canonical_pool, sleep=sleep

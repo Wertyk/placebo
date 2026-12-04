@@ -21,6 +21,7 @@ from pydantic import (
 
 from placebo.application.use_cases.forward_evaluate import MAX_FORWARD_FALLBACK_STRATA, ForwardRowStatus
 from placebo.application.use_cases.record_demo import ladder_step_details, normalized_spec_document
+from placebo.application.use_cases.refresh_cohort import RefreshState
 from placebo.application.use_cases.run_strategy import (
     CalendarGrid,
     JournalAnchorReason,
@@ -201,7 +202,9 @@ class WalletRegistrationStatus(BaseModel):
 class StatusResponse(Envelope):
     source_sha256: str | None
     semantics: SemanticsManifest | None
-    wallet_registration: WalletRegistrationStatus
+    wallet_registration: WalletRegistrationStatus | Literal[False]
+    wallet_registration_reason: str | None = None
+    cohort_refresh: RefreshState | None = None
     PLACEBO_B: int
     limits: LimitsResponse
     cohorts: list[CohortSummaryResponse]

@@ -146,6 +146,43 @@ test("replay percentages use the observed count rather than the corrected p-valu
   assert.equal(searchGrid(batch, searchSummary(batch).best).discovery.tail, "99.73%");
 });
 
+test("lab selects the newest real cohort and only shows building while a build is active", async t => {
+  const { strategyLab } = await moduleAt("app.js");
+  t.mock.method(globalThis, "fetch", async url => ({ ok: true, json: async () => responses[url] }));
+  const previousWindow = globalThis.window;
+  globalThis.window = { addEventListener() {} };
+  t.after(() => { globalThis.window = previousWindow; });
+  const synthetic = { fingerprint: "archive", label: "synthetic" };
+  const status = { cohorts: [synthetic] };
+  const responses = {
+    "/api/status": status,
+    "/api/spec/examples": { examples: [] },
+    "/api/spec/schema": { schema: {} },
+  };
+  const lab = strategyLab();
+  lab.loadDemo = async () => {};
+  lab.refreshJournal = () => {};
+  await lab.init();
+  assert.equal(lab.cohortChoice, "seed");
+  assert.equal(lab.dailyCohortMessage, "No daily cohort is available yet.");
+  assert.match(source("lab.html"), /x-text="dailyCohortMessage"/);
+  for (const [phase, reason] of [["disabled", "no key"], ["skipped", "reserve"], ["failed", "incomplete cohort"]]) {
+    status.cohort_refresh = { status: phase, reason };
+    await lab.init();
+    assert.equal(lab.dailyCohortMessage, "No daily cohort is available yet.");
+  }
+  status.cohort_refresh = { status: "building", updated_at: Date.parse("2026-12-04T08:03:00Z") / 1000 };
+  await lab.init();
+  assert.equal(lab.dailyCohortMessage, "The daily cohort is being built (started 08:03 UTC).");
+  status.wallet_registration = false;
+  status.wallet_registration_reason = "Wallet registration requires a clean Git checkout.";
+  status.cohorts = [synthetic, { fingerprint: "newest", label: "real" }, { fingerprint: "older", label: "real" }];
+  await lab.init();
+  assert.equal(lab.cohortChoice, "newest");
+  assert.equal(lab.dailyCohortMessage, "");
+  assert.equal(lab.registrationReason, status.wallet_registration_reason);
+});
+
 test("ledger links use validated Solana pool addresses and a fixed origin", async () => {
   const { strategyLab } = await moduleAt("app.js");
   const { REGISTRY } = await moduleAt("registry-core.js");

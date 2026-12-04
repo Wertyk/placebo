@@ -72,7 +72,11 @@ def _require_distinct_output(output: Path, spec: Path, journal: Path | None, coh
     if journal is not None:
         sources.append(journal)
     if cohort is not None:
-        sources.append(Path(".cache/cohorts") / f"{cohort}.npz" if fullmatch(r"[a-f0-9]{64}", cohort) else Path(cohort))
+        sources.append(
+            bootstrap.cache_directory() / "cohorts" / f"{cohort}.npz"
+            if fullmatch(r"[a-f0-9]{64}", cohort)
+            else Path(cohort)
+        )
     if any(_same_file(output, source) for source in sources):
         raise ValueError("output path matches an input file")
 
