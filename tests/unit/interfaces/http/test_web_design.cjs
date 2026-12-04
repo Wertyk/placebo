@@ -375,7 +375,8 @@ test("the execution rung names the metric, discloses coverage and matches all th
     { label: "realistic_execution", assumptions: [{ key: "latency_bars", value: 1, source: "spec" }] },
   ] } };
   const lastAssumption = () => lab.ladderSteps[1].assumptions.at(-1);
-  const unverified = "Bar-open prediction error against the first in-bar buy was not verified for this window";
+  const metric = "Bar-open prediction error against the first in-bar buy, amounts verified on-chain";
+  const unverified = `${metric}. No samples verified on-chain for this window`;
   assert.equal(lastAssumption(), unverified);
   let response = { available: false };
   t.mock.method(globalThis, "fetch", async url => {
@@ -387,15 +388,19 @@ test("the execution rung names the metric, discloses coverage and matches all th
   response = {
     available: true, provenance: identity,
     summary: {
-      n_verified: 47, n_ambiguous: 1, n_incomplete: 2,
-      denominator: "47 verified of 50 sampled model-accepted entries (49 entries rejected by the slippage limit were not sampled)",
-      bar_open_vs_first_in_bar_buy_error_bp: { median_abs_bp: 42, p90_abs_bp: 90, bias_bp: -5 },
+      n_verified: 44, n_no_tape: 0, n_ambiguous: 1, n_incomplete: 2,
+      n_unreadable: 1, n_undecodable: 1, n_token_mismatch: 1, n_rpc_budget_exhausted: 0,
+      denominator: "44 verified on-chain of 50 sampled model-accepted entries (49 entries rejected by the slippage limit were not sampled)",
+      gross_price_error_bp: { median_abs_bp: 42, p90_abs_bp: 90, bias_bp: -5 },
+      curve_price_error_bp: { median_abs_bp: 12, p90_abs_bp: 30, bias_bp: 2 },
     },
   };
   await lab.loadExecutionCheck();
-  assert.match(lastAssumption(), /^Run checked-run\. Bar-open prediction error against the first in-bar buy — median \|error\| 42 bp, P90 90 bp, bias −5 bp/);
-  assert.match(lastAssumption(), /47 verified of 50 sampled model-accepted entries \(49 entries rejected by the slippage limit were not sampled\)/);
-  assert.match(lastAssumption(), /1 ambiguous and 2 incomplete/);
+  assert.ok(lastAssumption().startsWith(`Run checked-run. ${metric}. Gross basis median |error| 42 bp, P90 90 bp, bias −5 bp`));
+  assert.match(lastAssumption(), /Curve basis median \|error\| 12 bp, P90 30 bp, bias \+2 bp/);
+  assert.match(lastAssumption(), /44 verified on-chain of 50 sampled model-accepted entries \(49 entries rejected by the slippage limit were not sampled\)/);
+  assert.match(lastAssumption(), /1 ambiguous, 2 incomplete tape reads/);
+  assert.match(lastAssumption(), /1 unreadable, 1 undecodable, 1 tape token mismatch/);
   assert.match(lastAssumption(), /without replacement/);
   assert.match(lastAssumption(), /Trades between the bar open and the first buy, including sells, contribute/);
   assert.equal(lab.showExecutionAttribution, true);
@@ -405,9 +410,10 @@ test("the execution rung names the metric, discloses coverage and matches all th
     assert.match(lastAssumption(), /^Measured on run checked-run.*not verified for this window/);
     lab.result.provenance[field] = identity[field];
   }
-  lab.executionCheck.summary.bar_open_vs_first_in_bar_buy_error_bp = null;
-  lab.executionCheck.summary.message = "not verified: tape fee convention could not be reconciled";
-  assert.match(lastAssumption(), /not verified: tape fee convention could not be reconciled/);
+  lab.executionCheck.summary.n_verified = 0;
+  lab.executionCheck.summary.gross_price_error_bp = null;
+  lab.executionCheck.summary.curve_price_error_bp = null;
+  assert.match(lastAssumption(), /No samples verified on-chain for this window/);
   assert.doesNotMatch(lastAssumption(), /P90/);
   assert.match(source("lab.html"), /<li x-text="assumption"><\/li>/);
 });

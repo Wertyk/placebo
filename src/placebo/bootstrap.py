@@ -60,7 +60,7 @@ from placebo.infrastructure.settings import (
     WalletAuditSettings,
     WalletRegistrationSettings,
 )
-from placebo.infrastructure.solana.buy_calibration import SolanaBuyCalibration
+from placebo.infrastructure.solana.buy_evidence import SolanaBuyEvidence
 from placebo.infrastructure.solana.cache import prune_solana_cache
 from placebo.infrastructure.solana.decode import is_canonical_pumpswap_ref
 from placebo.infrastructure.solana.migrations import SolanaMigrationSource
@@ -444,7 +444,7 @@ async def run_wallet_audit(  # noqa: PLR0913
 
 
 async def run_execution_check(  # noqa: PLR0913
-    spec: StrategySpec, reference: str, *, sample: int, seed: int, max_calls: int, calibrate: int
+    spec: StrategySpec, reference: str, *, sample: int, seed: int, max_calls: int, max_rpc: int
 ) -> tuple[RunProvenance, ExecutionCheck]:
     build = read_build_info(refresh_status=True)
     if build.dirty:
@@ -464,11 +464,14 @@ async def run_execution_check(  # noqa: PLR0913
     except ValidationError:
         raise ValueError("invalid Solana RPC settings") from None
     with httpx.Client(timeout=30) as client:
-        rpc = SolanaRpc(client, solana.rpc_url.get_secret_value(), min_interval=solana.rpc_min_interval_seconds)
+        rpc = SolanaRpc(
+            client,
+            solana.rpc_url.get_secret_value(),
+            min_interval=solana.rpc_min_interval_seconds,
+            max_calls=max_rpc,
+        )
         async with coingecko(config, fresh=True, max_calls=max_calls, cache_responses=False) as tape:
-            result = await check_execution(
-                spec, cohort, tape, sample, seed, rpc=SolanaBuyCalibration(rpc), calibrate=calibrate
-            )
+            result = await check_execution(spec, cohort, tape, sample, seed, rpc=SolanaBuyEvidence(rpc))
     if read_build_info(refresh_status=True) != build:
         raise ValueError("checkout changed during the execution check")
     return identity, result

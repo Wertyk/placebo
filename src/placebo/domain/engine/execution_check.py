@@ -6,18 +6,26 @@ from math import isfinite
 from statistics import median
 from typing import Literal
 
-type TapeConvention = Literal["gross_wallet_spend", "curve_input"]
-type SampleStatus = Literal["verified", "no_tape", "ambiguous", "incomplete", "unverified"]
+type SampleStatus = Literal[
+    "verified",
+    "no_tape",
+    "ambiguous",
+    "incomplete",
+    "unreadable",
+    "undecodable",
+    "token_mismatch",
+    "rpc_budget_exhausted",
+]
 
-CALIBRATION_FAILED = "not verified: tape fee convention could not be reconciled"
-NO_VERIFIED_TAPE = "Bar-open prediction error against the first in-bar buy was not verified for this window"
+NO_VERIFIED_BUYS = "No samples verified on-chain for this window"
 
 
 @dataclass(frozen=True, slots=True)
-class Calibration:
-    convention: TapeConvention | None
-    n_matched: int
-    n_read: int
+class TapeSolMatches:
+    gross: int
+    curve: int
+    curve_plus_lp_fee: int
+    none: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,12 +42,17 @@ class ExecutionSummary:
     n_sampled: int
     n_verified: int
     n_slippage_rejected: int
+    n_no_tape: int
     n_ambiguous: int
     n_incomplete: int
+    n_unreadable: int
+    n_undecodable: int
+    n_token_mismatch: int
+    n_rpc_budget_exhausted: int
     coverage: float
     denominator: str
-    bar_open_vs_first_in_bar_buy_error_bp: ErrorStatistics | None
-    one_sol_bar_open_vs_first_in_bar_buy_error_bp: ErrorStatistics | None
+    gross_price_error_bp: ErrorStatistics | None
+    curve_price_error_bp: ErrorStatistics | None
 
 
 def price_error_bp(model: float, actual: float) -> float:
@@ -64,23 +77,25 @@ def summarize_errors(
     statuses: Sequence[SampleStatus], errors: Sequence[tuple[float, float]], n_slippage_rejected: int
 ) -> ExecutionSummary:
     n_sampled, n_verified = len(statuses), len(errors)
-    message = None
-    if not n_verified:
-        message = CALIBRATION_FAILED if "unverified" in statuses else NO_VERIFIED_TAPE
     denominator = (
-        f"{n_verified} verified of {n_sampled} sampled model-accepted entries "
+        f"{n_verified} verified on-chain of {n_sampled} sampled model-accepted entries "
         f"({n_slippage_rejected} entries rejected by the slippage limit were not sampled)"
     )
     return ExecutionSummary(
         status="verified" if n_verified else "not_verified",
-        message=message,
+        message=None if n_verified else NO_VERIFIED_BUYS,
         n_sampled=n_sampled,
         n_verified=n_verified,
         n_slippage_rejected=n_slippage_rejected,
+        n_no_tape=statuses.count("no_tape"),
         n_ambiguous=statuses.count("ambiguous"),
         n_incomplete=statuses.count("incomplete"),
+        n_unreadable=statuses.count("unreadable"),
+        n_undecodable=statuses.count("undecodable"),
+        n_token_mismatch=statuses.count("token_mismatch"),
+        n_rpc_budget_exhausted=statuses.count("rpc_budget_exhausted"),
         coverage=n_verified / n_sampled if n_sampled else 0.0,
         denominator=denominator,
-        bar_open_vs_first_in_bar_buy_error_bp=error_statistics([error for error, _ in errors]),
-        one_sol_bar_open_vs_first_in_bar_buy_error_bp=error_statistics([naive for _, naive in errors]),
+        gross_price_error_bp=error_statistics([gross for gross, _ in errors]),
+        curve_price_error_bp=error_statistics([curve for _, curve in errors]),
     )

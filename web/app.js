@@ -19,27 +19,35 @@ const LABELS = {
 };
 
 function executionCheckAssumption(report, run) {
-  const metric = "Bar-open prediction error against the first in-bar buy";
+  const metric = "Bar-open prediction error against the first in-bar buy, amounts verified on-chain";
+  const unverified = "No samples verified on-chain for this window";
   if (!report?.available) {
-    return `${metric} was not verified for this window`;
+    return `${metric}. ${unverified}`;
   }
   const { provenance, summary } = report;
-  const stats = summary.bar_open_vs_first_in_bar_buy_error_bp;
   const runId = short(provenance.run_id);
   const matchingRun = run?.cohort_fingerprint === provenance.cohort_fingerprint &&
     run?.spec_sha256 === provenance.spec_sha256 && run?.source_sha256 === provenance.source_sha256;
   const source = matchingRun
     ? `Run ${runId}`
     : `Measured on run ${runId} (cohort ${short(provenance.cohort_fingerprint)}). Metric not verified for this window`;
-  const result = stats
-    ? `${metric} — median |error| ${number(stats.median_abs_bp)} bp, P90 ${number(stats.p90_abs_bp)} bp, bias ${signed(stats.bias_bp)} bp`
-    : summary.message ?? `${metric} was not verified for this window`;
+  const bases = [
+    ["Gross basis", summary.gross_price_error_bp],
+    ["Curve basis", summary.curve_price_error_bp],
+  ];
+  const results = summary.n_verified
+    ? bases.map(([basis, stats]) =>
+      `${basis} median |error| ${number(stats.median_abs_bp)} bp, P90 ${number(stats.p90_abs_bp)} bp, bias ${signed(stats.bias_bp)} bp`)
+    : [summary.message ?? unverified];
   return [
     source,
-    result,
+    metric,
+    ...results,
     summary.denominator,
-    `${count(summary.n_ambiguous)} ambiguous and ${count(summary.n_incomplete)} incomplete`,
+    `${count(summary.n_no_tape)} without a buy, ${count(summary.n_ambiguous)} ambiguous, ${count(summary.n_incomplete)} incomplete tape reads`,
+    `${count(summary.n_unreadable)} unreadable, ${count(summary.n_undecodable)} undecodable, ${count(summary.n_token_mismatch)} tape token mismatches, ${count(summary.n_rpc_budget_exhausted)} skipped at the RPC limit`,
     "Model-accepted fills, including entries later written off, are sorted by pool and fill bar and sampled without replacement using the seed",
+    "Gross basis includes modeled versus actual pool fees. Curve basis matches the actual curve input",
     "Trades between the bar open and the first buy, including sells, contribute to the error",
   ].join(". ");
 }

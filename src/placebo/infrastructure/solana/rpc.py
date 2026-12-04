@@ -37,6 +37,10 @@ class RpcBlockhashNotFoundError(RpcResponseError):
     """Send preflight reported the BlockhashNotFound transaction error."""
 
 
+class RpcCallBudgetError(OnchainReadError):
+    """The client has no remaining HTTP attempts."""
+
+
 class SolanaRpc:
     def __init__(  # noqa: PLR0913
         self,
@@ -45,6 +49,7 @@ class SolanaRpc:
         *,
         min_interval: float = DEFAULT_MIN_INTERVAL_SECONDS,
         max_retries: int = 5,
+        max_calls: int | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         utcnow: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -56,6 +61,7 @@ class SolanaRpc:
         self._url = url
         self._min_interval = min_interval
         self._max_retries = max_retries
+        self._max_calls = max_calls
         self._monotonic = monotonic
         self._sleep = sleep
         self._utcnow = utcnow
@@ -68,8 +74,13 @@ class SolanaRpc:
         self._sleep(seconds)
 
     def call(self, method: str, params: list[object], *, raise_on_codes: Container[int] = ()) -> object:
-        for attempt in range(self._max_retries + 1):
-            last_attempt = attempt == self._max_retries
+        remaining = self._max_retries + 1
+        if self._max_calls is not None:
+            remaining = min(remaining, self._max_calls - self.calls)
+            if remaining <= 0:
+                raise RpcCallBudgetError("Solana RPC call budget exhausted")
+        for attempt in range(remaining):
+            last_attempt = attempt == remaining - 1
             try:
                 result = self._attempt(method, params)
             except httpx.TimeoutException as exc:

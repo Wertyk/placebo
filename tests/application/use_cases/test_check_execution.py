@@ -7,11 +7,12 @@ from decimal import Decimal
 
 import pytest
 
-from placebo.application.ports import BuyAmounts, BuyRequest
+from placebo.application.ports import BuyAmounts, BuyRead, BuyRequest
 from placebo.application.use_cases import run_strategy as run_module
 from placebo.application.use_cases.check_execution import check_execution
 from placebo.application.use_cases.run_strategy import LoadedCohort, run_strategy, unjournaled_run_provenance
 from placebo.domain.cohort.model import Cohort
+from placebo.domain.engine.execution_check import TapeSolMatches
 from placebo.domain.engine.outcomes import OutcomeTable, build
 from placebo.domain.market.models import CursorPage, PoolRef, PoolSnapshot, Trade
 from placebo.domain.semantics.reference_v1 import ReferenceResult
@@ -66,17 +67,20 @@ class Tape:
         self.windows = windows
         self.calls: list[tuple[str, str | None]] = []
         self.attempts = 0
+        self.rpc_attempts = 0
         self.last_receipt_unix: float | None = None
         self.origins: dict[tuple[str, str | None], float | None] = {}
         self.wsol_listed_as_base = wsol_listed_as_base
         self.base_mint = base_mint
 
     def read_buy(self, request: BuyRequest) -> BuyAmounts:
+        self.rpc_attempts += 1
         assert request.trade.to_token_amount is not None
         return BuyAmounts(
             round(SOL_IN * 10**9),
             round(SOL_IN / 1.0125 * 10**9),
             round(request.trade.to_token_amount * 10**request.base_decimals),
+            2_000_000,
         )
 
     async def pools_multi(self, network: str, pools: Sequence[str]) -> tuple[PoolSnapshot, ...]:
@@ -107,7 +111,7 @@ class Tape:
         return self.windows.get((pool, cursor), CursorPage(()))
 
 
-def test_measure_size_matched_and_naive_error_on_first_buy() -> None:
+def test_measure_gross_and_curve_error_on_first_buy() -> None:
     late = FILLED_AT + timedelta(seconds=42)
     buyer = _buy(FILLED_AT, 50)
     sell = Trade(0, FILLED_AT, "sig", "maker", "sell", 0.0, from_token_address=BASE_MINT, to_token_address=WSOL_MINT)
@@ -123,24 +127,17 @@ def test_measure_size_matched_and_naive_error_on_first_buy() -> None:
     assert tape.calls == [("pool-0", None), ("pool-0", "next"), ("pool-1", None), ("pool-2", None)]
     assert report.coingecko_http_attempts == len(tape.calls)
     first, second, missing = report.rows
-    assert (first.pool_id, first.fill_bar_time, first.tape_size_sol) == ("pool-0", 600, 2.35)
-    assert first.bar_open_vs_first_in_bar_buy_error_bp == pytest.approx(50, abs=0.0001)
-    assert second.bar_open_vs_first_in_bar_buy_error_bp == pytest.approx(0, abs=0.0001)
-    gross_one_sol = 1.0125 + 0.01
-    assert buyer.to_token_amount is not None
-    actual = SOL_IN / float(buyer.to_token_amount)
-    assert first.one_sol_bar_open_vs_first_in_bar_buy_error_bp == pytest.approx(
-        10_000 * (gross_one_sol - actual) / actual
-    )
-    assert (
-        missing.tape_size_sol,
-        missing.bar_open_vs_first_in_bar_buy_error_bp,
-        missing.one_sol_bar_open_vs_first_in_bar_buy_error_bp,
-    ) == (None, None, None)
+    assert (first.pool_id, first.fill_bar_time) == ("pool-0", 600)
+    assert first.gross_price_error_bp == pytest.approx(50, abs=0.0001)
+    assert first.curve_price_error_bp == pytest.approx(50, abs=0.0001)
+    assert second.gross_price_error_bp == pytest.approx(0, abs=0.0001)
+    assert second.curve_price_error_bp == pytest.approx(0, abs=0.0001)
+    assert (missing.status, missing.gross_price_error_bp, missing.curve_price_error_bp) == ("no_tape", None, None)
+    assert report.rpc_http_attempts == report.summary.n_verified
     assert (report.summary.n_sampled, report.summary.n_verified) == (3, 2)
     assert report.summary.coverage == 2 / 3
-    assert report.summary.bar_open_vs_first_in_bar_buy_error_bp is not None
-    assert report.summary.bar_open_vs_first_in_bar_buy_error_bp.p90_abs_bp == pytest.approx(50, abs=0.0001)
+    assert report.summary.gross_price_error_bp is not None
+    assert report.summary.gross_price_error_bp.p90_abs_bp == pytest.approx(50, abs=0.0001)
 
 
 def test_sampling_is_seeded_and_zero_verified_has_no_statistics() -> None:
@@ -152,8 +149,8 @@ def test_sampling_is_seeded_and_zero_verified_has_no_statistics() -> None:
         report = asyncio.run(check_execution(SPEC, data, tape, sample=sample_size, seed=seed, rpc=tape))
         assert report.summary.n_sampled == sample_size
         assert report.summary.n_verified == report.summary.coverage == 0
-        assert report.summary.bar_open_vs_first_in_bar_buy_error_bp is None
-        assert report.summary.one_sol_bar_open_vs_first_in_bar_buy_error_bp is None
+        assert report.summary.gross_price_error_bp is None
+        assert report.summary.curve_price_error_bp is None
         return tuple(row.pool_id for row in report.rows)
 
     assert sampled(12) == sampled(12)
@@ -188,7 +185,7 @@ def test_first_buy_uses_the_pool_mints_in_either_listing_orientation(wsol_listed
     tape = Tape({("pool-0", None): CursorPage((unrelated, buy))}, wsol_listed_as_base=wsol_listed_as_base)
     report = asyncio.run(check_execution(SPEC, _cohort(1), tape, rpc=tape))
     assert report.summary.n_verified == 1
-    assert report.rows[0].bar_open_vs_first_in_bar_buy_error_bp == pytest.approx(50, abs=0.0001)
+    assert report.rows[0].gross_price_error_bp == pytest.approx(50, abs=0.0001)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -216,7 +213,8 @@ def test_reports_slippage_rejections_outside_the_sample() -> None:
     assert report.summary.n_sampled == 0
     assert report.summary.n_slippage_rejected == POOL_COUNT
     assert report.summary.denominator == (
-        "0 verified of 0 sampled model-accepted entries (3 entries rejected by the slippage limit were not sampled)"
+        "0 verified on-chain of 0 sampled model-accepted entries "
+        "(3 entries rejected by the slippage limit were not sampled)"
     )
 
 
@@ -275,62 +273,69 @@ def test_bar_open_prediction_error_includes_a_sale_before_the_first_buy() -> Non
     )
     spec = replace(SPEC, exec=replace(SPEC.exec, pool_fee_bp=0))
     tape = Tape({("pool-0", None): CursorPage((sell, buy))})
-    report = asyncio.run(check_execution(spec, _cohort(1), tape, rpc=CalibrationSource()))
-    assert report.calibration.convention == "curve_input"
-    assert report.rows[0].bar_open_vs_first_in_bar_buy_error_bp == pytest.approx(
-        (1.01 / 0.648 - 1) * 10_000, abs=0.0001
-    )
+    rpc = Evidence({"pool-0": BuyAmounts(1_000_000_000, 1_000_000_000, 154_320_988, 0)})
+    report = asyncio.run(check_execution(spec, _cohort(1), tape, rpc=rpc))
+    for error in (report.rows[0].gross_price_error_bp, report.rows[0].curve_price_error_bp):
+        assert error == pytest.approx((1.01 / 0.648 - 1) * 10_000, abs=0.0001)
+    # A fee-free buy can match all three quantities.
+    assert report.tape_sol_matches == TapeSolMatches(1, 1, 1, 0)
 
 
-class CalibrationSource:
-    def __init__(self) -> None:
+class Evidence:
+    def __init__(self, results: dict[str, BuyRead]) -> None:
+        self.results = results
         self.read_pools: list[str] = []
 
-    def read_buy(self, request: BuyRequest) -> BuyAmounts:
+    @property
+    def rpc_attempts(self) -> int:
+        return len(self.read_pools) - self.read_pools.count("pool-7")
+
+    def read_buy(self, request: BuyRequest) -> BuyRead:
         self.read_pools.append(request.pool_id)
-        trade = request.trade
-        assert trade.to_token_amount is not None
-        return BuyAmounts(1_012_500_000, 1_000_000_000, round(trade.to_token_amount * 10**request.base_decimals))
+        return self.results[request.pool_id]
 
 
-@pytest.mark.parametrize(
-    ("sol_amounts", "convention", "matched"),
-    [
-        ((1.0125, 1.0125), "gross_wallet_spend", 2),
-        ((1.0, 1.0), "curve_input", 2),
-        ((1.0125, 1.0), None, 2),
-        ((1.0125, 1.006), None, 1),
-    ],
-)
-def test_calibrates_tape_convention_before_computing_errors(
-    sol_amounts: tuple[float, float], convention: str | None, matched: int
-) -> None:
-    trade = _buy(FILLED_AT, 0)
-    tokens = round(100 / 101, 8)
-    tape = Tape(
-        {
-            ("pool-0", None): CursorPage(
-                (replace(trade, from_token_amount=Decimal(str(sol_amounts[0])), to_token_amount=Decimal(str(tokens))),)
-            ),
-            ("pool-1", None): CursorPage(
-                (replace(trade, from_token_amount=Decimal(str(sol_amounts[1])), to_token_amount=Decimal(str(tokens))),)
-            ),
-            ("pool-2", None): CursorPage(
-                (replace(trade, from_token_amount=Decimal(str(sol_amounts[0])), to_token_amount=Decimal(str(tokens))),)
-            ),
-        }
+def test_verifies_every_candidate_and_uses_chain_amounts_regardless_of_tape_sol() -> None:
+    tokens = Decimal("0.99009901")
+    tape_sizes = ["1.0065", "1.0000009", "1.002", "2.5", "1", "1", "1", "1"]
+    buys = [replace(_buy(FILLED_AT, 0), from_token_amount=Decimal(size), to_token_amount=tokens) for size in tape_sizes]
+    buys[6] = replace(buys[6], to_token_amount=tokens + Decimal("0.00000001"))
+    tape = Tape({(f"pool-{i}", None): CursorPage((trade,)) for i, trade in enumerate(buys)})
+    # Actual fees are 65 bp including 20 bp LP. The model still charges 125 bp.
+    taken = BuyAmounts(1_006_500_000, 1_000_000_000, 99_009_901, 2_000_000)
+    results: list[BuyRead] = [taken, taken, taken, taken, "unreadable", "undecodable", taken, "rpc_budget_exhausted"]
+    rpc = Evidence({f"pool-{i}": result for i, result in enumerate(results)})
+    report = asyncio.run(check_execution(SPEC, _cohort(len(buys)), tape, rpc=rpc))
+
+    assert rpc.read_pools == [f"pool-{i}" for i in range(len(buys))]
+    assert report.rpc_http_attempts == len(buys) - 1
+    assert report.tape_sol_matches == TapeSolMatches(1, 1, 1, 1)
+    assert [row.status for row in report.rows] == [
+        "verified",
+        "verified",
+        "verified",
+        "verified",
+        "unreadable",
+        "undecodable",
+        "token_mismatch",
+        "rpc_budget_exhausted",
+    ]
+    gross_net = 1.0065 / 1.0125
+    gross_model_price = 1.0125 * (1 + gross_net / 100)
+    gross_error = 10_000 * (gross_model_price / (1.0065 / float(tokens)) - 1)
+    verified_count = 4
+    for row in report.rows[:verified_count]:
+        assert row.gross_price_error_bp == pytest.approx(gross_error)
+        assert row.curve_price_error_bp == pytest.approx(0, abs=0.0001)
+    for row in report.rows[verified_count:]:
+        assert row.gross_price_error_bp is row.curve_price_error_bp is None
+    summary = report.summary
+    assert summary.n_verified == verified_count
+    assert (summary.n_unreadable, summary.n_undecodable, summary.n_token_mismatch, summary.n_rpc_budget_exhausted) == (
+        1,
+        1,
+        1,
+        1,
     )
-    source = CalibrationSource()
-    report = asyncio.run(check_execution(SPEC, _cohort(3), tape, rpc=source, calibrate=2))
-    assert source.read_pools == ["pool-0", "pool-1"]
-    assert report.calibration.convention == convention
-    assert (report.calibration.n_matched, report.calibration.n_read) == (matched, 2)
-    if convention is None:
-        assert report.summary.message == "not verified: tape fee convention could not be reconciled"
-        assert report.summary.n_verified == 0
-        assert report.summary.bar_open_vs_first_in_bar_buy_error_bp is None
-        assert report.summary.one_sol_bar_open_vs_first_in_bar_buy_error_bp is None
-        assert all(row.status == "unverified" for row in report.rows)
-    else:
-        assert report.summary.n_verified == POOL_COUNT
-        assert all(row.bar_open_vs_first_in_bar_buy_error_bp == pytest.approx(0, abs=0.0001) for row in report.rows)
+    assert summary.gross_price_error_bp is not None
+    assert summary.gross_price_error_bp.median_abs_bp == pytest.approx(abs(gross_error))

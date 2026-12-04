@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol, override
+from typing import Literal, Protocol, override
 
 from placebo.domain.market.models import (
     ApiUsageSnapshot,
@@ -81,10 +81,18 @@ class BuyAmounts:
     gross_lamports: int
     curve_lamports: int
     tokens_raw: int
+    lp_lamports: int
 
 
-class BuyCalibrationSource(Protocol):
-    def read_buy(self, request: BuyRequest) -> BuyAmounts | None:
+type BuyRead = BuyAmounts | Literal["unreadable", "undecodable", "rpc_budget_exhausted"]
+
+
+class BuyEvidenceSource(Protocol):
+    @property
+    def rpc_attempts(self) -> int:
+        """Number of upstream RPC attempts, including retries."""
+
+    def read_buy(self, request: BuyRequest) -> BuyRead:
         """Read a finalized swap and reconcile its transfers in memory."""
 
 

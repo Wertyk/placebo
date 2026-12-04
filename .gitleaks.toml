@@ -40,3 +40,27 @@ condition = "AND"
 paths = ['(?:^|/)tests/unit/interfaces/http/test_web_assets\.py$']
 regexTarget = "secret"
 regexes = ['^be12825ed7491411768ef01b8c1d64d67ec5cb49a8e23e4ec6bfcb3f05038bbe$']
+
+[[allowlists]]
+description = "Verified public address-table account keys in the finalized PumpSwap event clock fixture"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['(?:^|/)tests/fixtures/solana/pumpswap_buy_event_clock\.json$']
+regexTarget = "secret"
+regexes = ['^2CV8c1kGfCMuyBRLY6Pp3Dzw5siaQZwQUBfFMFcpb6GB$', '^3oy9ojnsDzqmMNi87Gs7Hn5v3MPVqnWjG9k8BmzKR7yW$']
+
+[[allowlists]]
+description = "Verified public address-table account keys in the finalized PumpSwap router exact quote fixture"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['(?:^|/)tests/fixtures/solana/pumpswap_buy_router_exact_quote\.json$']
+regexTarget = "secret"
+regexes = ['^415XQ4eYMAfzS1BD1egfWgzZk9uUxm2zv3PpSPC2RzHa$', '^CYsGNwRZfYxzhhx3oBQduEyDvLj3AC5QiQzDtoiqNCRq$']
+
+[[allowlists]]
+description = "Verified public address-table account keys in the finalized PumpSwap router buy fixture"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['(?:^|/)tests/fixtures/solana/pumpswap_buy_router_buy\.json$']
+regexTarget = "secret"
+regexes = ['^2M9Gv8Ew3iXUTzxKZ2Mh3tkG2NrPdBtN7iU2GbQLgvbj$', '^3vwxVdZD5vQHxQkRoNvbS4XZbSqwBUmU3GQyuPNysca7$', '^8sfehAX22hJh9tk4c19Jmni8yMJYK7M7XfoWAGzBNstE$', '^9N9Chw3edzTnY2bDMpzMZxEXDdgnDCLEF7gvkk4CLQbC$']

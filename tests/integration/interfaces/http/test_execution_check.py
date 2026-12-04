@@ -13,15 +13,15 @@ from placebo.interfaces.http.app import create_app
 from placebo.interfaces.http.limits import Limits
 from placebo.interfaces.http.rate_limit import Rate
 
-ERROR = "bar_open_vs_first_in_bar_buy_error_bp"
-ONE_SOL = "one_sol_bar_open_vs_first_in_bar_buy_error_bp"
+ERROR = "gross_price_error_bp"
+CURVE = "curve_price_error_bp"
 
 
 @pytest.fixture
 def document() -> dict:
     return {
         "kind": "placebo_execution_check",
-        "version": 2,
+        "version": 3,
         "method": METHOD,
         "seed": 0,
         "provenance": {
@@ -34,25 +34,24 @@ def document() -> dict:
             "source_sha256": "f" * 64,
             "coingecko_endpoint": TRADE_ENDPOINT,
             "coingecko_http_attempts": 2,
+            "rpc_http_attempts": 1,
             "computed_at": 1_800_000_000,
         },
-        "calibration": {"convention": "gross_wallet_spend", "n_matched": 1, "n_read": 1},
+        "tape_sol_matches": {"gross": 1, "curve": 0, "curve_plus_lp_fee": 0, "none": 0},
         "rows": [
             {
                 "pool_id": "1" * 32,
                 "fill_bar_time": 600,
                 "status": "verified",
-                "tape_size_sol": 2.35,
                 ERROR: 50.0,
-                ONE_SOL: -75.0,
+                CURVE: -75.0,
             },
             {
                 "pool_id": "2" * 32,
                 "fill_bar_time": 600,
                 "status": "no_tape",
-                "tape_size_sol": None,
                 ERROR: None,
-                ONE_SOL: None,
+                CURVE: None,
             },
         ],
         "summary": asdict(summarize_errors(["verified", "no_tape"], [(50.0, -75.0)], 49)),
@@ -79,15 +78,15 @@ def test_execution_check_serves_attributed_verified_and_zero_verified_reports(tm
         assert payload["attribution"][0]["text"] == "Powered by CoinGecko API"
         assert payload["attribution"][1]["text"] == "On-chain data provided by GeckoTerminal"
 
-        document["rows"][0].update(status="unverified", tape_size_sol=None, **{ERROR: None, ONE_SOL: None})
-        document["calibration"].update(convention=None, n_matched=0)
-        document["summary"] = asdict(summarize_errors(["unverified", "no_tape"], [], 49))
+        document["rows"][0].update(status="unreadable", **{ERROR: None, CURVE: None})
+        document["tape_sol_matches"]["gross"] = 0
+        document["summary"] = asdict(summarize_errors(["unreadable", "no_tape"], [], 49))
         path.write_text(json.dumps(document))
         payload = client.get("/api/execution-check").json()
         assert payload["available"]
         assert payload["summary"]["status"] == "not_verified"
-        assert payload["summary"]["message"] == "not verified: tape fee convention could not be reconciled"
-        assert payload["summary"][ERROR] is payload["summary"][ONE_SOL] is None
+        assert payload["summary"]["message"] == "No samples verified on-chain for this window"
+        assert payload["summary"][ERROR] is payload["summary"][CURVE] is None
 
 
 @pytest.mark.parametrize(
@@ -96,18 +95,21 @@ def test_execution_check_serves_attributed_verified_and_zero_verified_reports(tm
         (("rows", 0), "tx_hash", "no-leak"),
         (("rows", 0), "tape_size_sol", 2.345),
         (("rows", 0), ERROR, 51),
-        (("rows", 1), ONE_SOL, 1),
+        (("rows", 1), CURVE, 1),
         (("summary", ERROR), "p90_abs_bp", 49.0),
-        (("summary", ONE_SOL), "bias_bp", 75),
+        (("summary", CURVE), "bias_bp", 75),
         (("summary",), "n_sampled", 3),
         (("summary",), "n_verified", 2),
         (("summary",), "coverage", 1),
         (("summary",), "n_ambiguous", 1),
         (("summary",), "denominator", "1 of 2"),
-        (("calibration",), "convention", None),
-        (("calibration",), "n_matched", 0),
+        (("tape_sol_matches",), "none", 1),
+        (("tape_sol_matches",), "gross", 0),
+        (("summary",), "n_unreadable", 1),
+        ((), "version", 2),
         (("provenance",), "dirty", True),
         (("provenance",), "coingecko_http_attempts", "2"),
+        (("provenance",), "rpc_http_attempts", 0),
         ((), "raw_tape", "no-leak"),
     ],
 )

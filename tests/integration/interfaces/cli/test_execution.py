@@ -19,6 +19,7 @@ from placebo.domain.cohort.model import Cohort
 from placebo.domain.errors import CallBudgetExceeded
 from placebo.domain.market.models import CursorPage, PoolRef, PoolSnapshot, Trade
 from placebo.domain.universe.migration import WSOL_MINT
+from placebo.infrastructure.solana.rpc import SolanaRpc
 from placebo.interfaces import execution_report
 from placebo.interfaces.cli import execution, registry
 from placebo.interfaces.cli.main import app
@@ -110,7 +111,12 @@ def test_cli_canonical_report_and_budget(monkeypatch: pytest.MonkeyPatch, tmp_pa
         yield tape
 
     monkeypatch.setattr(bootstrap, "coingecko", coingecko)
-    monkeypatch.setattr(bootstrap, "SolanaBuyCalibration", lambda _: Tape({}))
+
+    def evidence(rpc: SolanaRpc) -> Tape:
+        assert rpc._max_calls == 1
+        return Tape({})
+
+    monkeypatch.setattr(bootstrap, "SolanaBuyEvidence", evidence)
     monkeypatch.setattr(bootstrap, "load_run_cohort", lambda _: LoadedCohort(data))
     monkeypatch.setattr(bootstrap, "read_build_info", build_info)
     monkeypatch.setenv("COINGECKO_CACHE_MODE", "live")
@@ -126,7 +132,7 @@ def test_cli_canonical_report_and_budget(monkeypatch: pytest.MonkeyPatch, tmp_pa
             "cohort.npz",
             "--max-calls",
             "3",
-            "--calibrate",
+            "--max-rpc",
             "1",
             "--out",
             str(destination),
@@ -137,9 +143,11 @@ def test_cli_canonical_report_and_budget(monkeypatch: pytest.MonkeyPatch, tmp_pa
         assert destination.read_text() == "prior report"
         return
     assert result.exit_code == 0, (result.output, result.exception)
-    assert "1 verified of 1 sampled model-accepted entries" in result.output
+    assert "1 verified on-chain of 1 sampled model-accepted entries" in result.output
     assert "Bar-open prediction error against the first in-bar buy" in result.output
-    assert "1 matched of 1 read" in result.output
+    assert "gross 1, curve 0, curve + LP fee 0, none 0" in result.output
+    assert "Gross basis" in result.output
+    assert "Curve basis" in result.output
     assert "Powered by CoinGecko API" in result.output
     assert tape.requests == 1
     raw = destination.read_text()
@@ -149,14 +157,16 @@ def test_cli_canonical_report_and_budget(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert report["summary"]["n_verified"] == 1
     assert "private-tx-hash" not in raw
     assert "private-wallet" not in raw
-    assert report["calibration"] == {"convention": "gross_wallet_spend", "n_matched": 1, "n_read": 1}
+    version = 3
+    assert report["version"] == version
+    assert report["provenance"]["rpc_http_attempts"] == 1
+    assert report["tape_sol_matches"] == {"gross": 1, "curve": 0, "curve_plus_lp_fee": 0, "none": 0}
     assert set(report["rows"][0]) == {
         "pool_id",
         "fill_bar_time",
         "status",
-        "tape_size_sol",
-        "bar_open_vs_first_in_bar_buy_error_bp",
-        "one_sol_bar_open_vs_first_in_bar_buy_error_bp",
+        "gross_price_error_bp",
+        "curve_price_error_bp",
     }
     with TestClient(create_app(execution_check_path=destination)) as client:
         assert client.get("/api/execution-check").status_code == HTTPStatus.OK
@@ -216,3 +226,16 @@ def test_size_limit_applies_to_the_bytes_actually_written(monkeypatch: pytest.Mo
     assert result.exit_code == 1, (result.output, result.exception)
     assert "report exceeds" in result.output
     assert path.read_bytes() == b"prior report"
+
+
+@pytest.mark.parametrize("extra", [[], ["--sample", "7"]])
+def test_default_rpc_budget_is_twice_the_sample_size(monkeypatch: pytest.MonkeyPatch, extra: list[str]) -> None:
+    async def stop(_spec: object, _cohort: str, *, sample: int, max_rpc: int, **_kwargs: object) -> None:
+        assert sample == (7 if extra else 50)
+        assert max_rpc == 2 * sample
+        raise ValueError("budget checked")
+
+    monkeypatch.setattr(bootstrap, "run_execution_check", stop)
+    result = CliRunner().invoke(app, ["execution", "check", "--cohort", "cohort.npz", *extra])
+    assert result.exit_code == 1
+    assert "budget checked" in result.output

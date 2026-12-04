@@ -798,6 +798,9 @@ _BUY_EVENT = bytes.fromhex("67f4521f2cf57777")
 _BUY_EVENT_KEYS = struct.calcsize("<q13Q")
 _CREATOR_FEE_OFFSET = _BUY_EVENT_KEYS + 7 * Pubkey.LENGTH
 _BUY_IX_NAME_OFFSET = _CREATOR_FEE_OFFSET + 16 + struct.calcsize("<?3QqQ")
+# PumpSwap v2 has emitted an event timestamp one second before the finalized RPC blockTime.
+_BUY_EVENT_CLOCK_TOLERANCE_SECONDS = 2
+_LEGACY_SPLIT_BUY_ACCOUNTS = 26
 
 
 def decode_buy_amounts(value: object, request: BuyRequest) -> BuyAmounts | None:
@@ -814,18 +817,19 @@ def decode_buy_amounts(value: object, request: BuyRequest) -> BuyAmounts | None:
             return None
         keys = _account_keys(result)
         roots = _invocations(result, keys)
+        trace = _ordered_trace(roots)
         (swap,) = (
             node
-            for root in roots
-            for node in root.walk()
+            for node, _ in trace
             if node.program == _PUMP_SWAP
             and node.discriminator in _BUY_FORMS
             and node.accounts[:1] == (request.pool_id,)
         )
         if swap.damaged or swap.accounts[3:5] != (request.base_mint, WSOL_MINT):
             return None
+        _check_vault_isolation(swap, trace)
         events = tuple(_events(swap, _BUY_EVENT))
-        if not events and (logs := meta.get("logMessages")) and _bind_logs(_ordered_trace(roots), logs):
+        if not events and (logs := meta.get("logMessages")) and _bind_logs(trace, logs):
             # Some legacy swaps emit this event through program logs.
             events = tuple(_logged_events(swap, _BUY_EVENT))
         (event,) = events
@@ -843,17 +847,23 @@ class _SwapTransfer:
     mint_precision: tuple[str, int]
 
 
+def _check_vault_isolation(swap: _Invocation, trace: tuple[tuple[_Invocation, int], ...]) -> None:
+    vaults = set(swap.accounts[7:9])
+    for node, _ in (*trace[: swap.start], *trace[swap.stop :]):
+        if node.program in _TOKEN_PROGRAMS and (
+            vaults.intersection(node.accounts) or (node.damaged and not node.accounts)
+        ):
+            raise ValueError("token instruction touches a swap vault outside the swap")
+
+
 def _reconcile_buy(swap: _Invocation, event: bytes, meta: _Meta, keys: list[str], request: BuyRequest) -> BuyAmounts:
     timestamp, tokens, _, _, _, _, _, quote_in, _, lp, _, protocol, with_lp, _ = struct.unpack_from("<q13Q", event)
     _, creator = struct.unpack_from("<QQ", event, _CREATOR_FEE_OFFSET)
     event_accounts = tuple(_pubkey(event, _BUY_EVENT_KEYS + n * Pubkey.LENGTH) for n in range(4))
     pool, trader, _, base_mint, _, user_base, user_quote, base_vault, quote_vault = swap.accounts[:9]
-    if timestamp != request.trade.block_timestamp.timestamp() or event_accounts != (
-        pool,
-        trader,
-        user_base,
-        user_quote,
-    ):
+    if abs(
+        timestamp - request.trade.block_timestamp.timestamp()
+    ) > _BUY_EVENT_CLOCK_TOLERANCE_SECONDS or event_accounts != (pool, trader, user_base, user_quote):
         raise ValueError("BuyEvent identity differs from the swap")
     curve = with_lp - lp if swap.discriminator in _BUY_EXACT_QUOTE_FORMS else quote_in
     gross = curve + lp + protocol + creator
@@ -862,7 +872,8 @@ def _reconcile_buy(swap: _Invocation, event: bytes, meta: _Meta, keys: list[str]
 
     quote_precision = (WSOL_MINT, WSOL_DECIMALS)
     base_precision = (base_mint, request.base_decimals)
-    fees = _buy_fee_transfers(swap, event, protocol, creator)
+    transfers = _buy_transfers(swap, base_precision)
+    fees = _buy_fee_transfers(swap, event, transfers, protocol, creator)
     vault_gain = gross - sum(amount for _, amount in fees)
     expected: Counter[_SwapTransfer] = Counter(
         [
@@ -875,30 +886,56 @@ def _reconcile_buy(swap: _Invocation, event: bytes, meta: _Meta, keys: list[str]
         for destination, amount in fees
         if amount
     )
-    if _buy_transfers(swap, base_precision) != expected:
+    if transfers != expected:
         raise ValueError("BuyEvent does not agree with the swap transfers")
+    # Routers can forward the user's output and close the account in the same transaction.
+    # The swap transfers prove the user side while the vault deltas must reconcile across the whole transaction.
     for account, precision, delta in (
         (quote_vault, quote_precision, vault_gain),
         (base_vault, base_precision, -tokens),
-        (user_base, base_precision, tokens),
     ):
         before = _swap_token_balance(meta.get("preTokenBalances"), keys, account, precision)
         after = _swap_token_balance(meta.get("postTokenBalances"), keys, account, precision)
-        if after is None or (before is None and account != user_base) or after - (before or 0) != delta:
+        if before is None or after is None or after - before != delta:
             raise ValueError("BuyEvent does not agree with token balances")
-    return BuyAmounts(gross, curve, tokens)
+    return BuyAmounts(gross, curve, tokens, lp)
 
 
-def _buy_fee_transfers(swap: _Invocation, event: bytes, protocol: int, creator: int) -> tuple[tuple[str, int], ...]:
+def _buy_fee_transfers(
+    swap: _Invocation, event: bytes, transfers: Counter[_SwapTransfer], protocol: int, creator: int
+) -> tuple[tuple[str, int], ...]:
     if swap.discriminator in _BUY_V2_FORMS:
         # V2 retains protocol and creator accruals in the vault, less the protocol buyback.
-        (size,) = struct.unpack_from("<I", event, _BUY_IX_NAME_OFFSET)
-        (_, _, _, buyback) = struct.unpack_from("<4Q", event, _BUY_IX_NAME_OFFSET + 4 + size)
-        if buyback > protocol:
-            raise ValueError("buyback exceeds protocol fee")
+        buyback = _declared_buyback(event)
+        if buyback is None or buyback > protocol:
+            raise ValueError("invalid v2 buyback fee")
         return ((swap.accounts[14], buyback),)
     # Legacy buys pay protocol and creator separately, leaving the LP fee in the vault.
-    return ((swap.accounts[10], protocol), (swap.accounts[17], creator))
+    recipient, creator_vault = swap.accounts[10], swap.accounts[17]
+    if swap.discriminator != _BUY_EXACT_QUOTE or len(swap.accounts) != _LEGACY_SPLIT_BUY_ACCOUNTS:
+        return ((recipient, protocol), (creator_vault, creator))
+    buyback_account = swap.accounts[25]
+    buyback = _declared_buyback(event)
+    if buyback is None:
+        # Older events can omit the buyback field. The checked swap transfer set then
+        # requires the two WSOL payments to accounts 10 and 25 to sum to the protocol fee.
+        buyback = sum(
+            transfer.amount * count for transfer, count in transfers.items() if transfer.destination == buyback_account
+        )
+    if buyback > protocol:
+        raise ValueError("buyback exceeds protocol fee")
+    return ((recipient, protocol - buyback), (buyback_account, buyback), (creator_vault, creator))
+
+
+def _declared_buyback(event: bytes) -> int | None:
+    if len(event) <= _BUY_IX_NAME_OFFSET:
+        return None
+    (name_size,) = struct.unpack_from("<I", event, _BUY_IX_NAME_OFFSET)
+    tail = _BUY_IX_NAME_OFFSET + 4 + name_size
+    first_buyback_byte = tail + struct.calcsize("<3Q")  # Cashback bps, cashback, buyback bps, then buyback.
+    if tail <= len(event) <= first_buyback_byte and (len(event) - tail) % 8 == 0:
+        return None
+    return struct.unpack_from("<Q", event, first_buyback_byte)[0]
 
 
 def _buy_transfers(swap: _Invocation, base_precision: tuple[str, int]) -> Counter[_SwapTransfer]:

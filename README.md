@@ -175,7 +175,7 @@ Endpoint paths are relative to the paid API base. [CoinGecko adapter](src/placeb
 | Endpoint | What Placebo uses it for | Code |
 | --- | --- | --- |
 | `/onchain/networks/solana/pools/{pool}/ohlcv/minute` | Read five-minute candles. Join SOL prices from `currency=token` with USD volume from `currency=usd` at each candle start. Page backward by oldest candle with an inclusive overlap until launch or exhaustion. The probe checks candle coverage and timestamps. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py), [probe](src/placebo/application/use_cases/probe_data.py) |
-| `/onchain/networks/solana/pools/{pool}/trades/range` | Check whether trades are absent before the first candle or through the cutoff for a no-trade pool. The probe checks candle timestamp conventions and trade depth. The execution check reads the first buy in each sampled entry bar. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py), [probe](src/placebo/application/use_cases/probe_data.py), [execution check](#check-execution-against-the-trade-tape) |
+| `/onchain/networks/solana/pools/{pool}/trades/range` | Check whether trades are absent before the first candle or through the cutoff for a no-trade pool. The probe checks candle timestamp conventions and trade depth. The execution check reads the first buy in each sampled entry bar. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py), [probe](src/placebo/application/use_cases/probe_data.py), [execution check](#bar-open-prediction-error-against-the-first-in-bar-buy-amounts-verified-on-chain) |
 | `/onchain/pools/megafilter` | Cross-check the finalized migration census. Page overlapping pool-age queries tied to absolute creation times. The probe also samples pools by age and reserve. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py), [probe](src/placebo/application/use_cases/probe_data.py) |
 | `/onchain/networks/solana/pools/multi/{addresses}` | Read build-time survivor volume for historical cohorts in batches of up to 50 pools. This feeds the naive-survivors rung. Wallet audits also read base mints for older cohorts that lack them. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py) |
 | `/onchain/categories`, `/onchain/categories/{id}/pools` | Page through categories and sample PumpSwap pools for the data probe. | [Probe](src/placebo/application/use_cases/probe_data.py) |
@@ -345,9 +345,9 @@ Powered by [CoinGecko](https://www.coingecko.com/en/api) · On-chain data provid
 ## Limitations
 
 - The model uses five-minute candles and the candle open as a price proxy. It omits MEV. The
-  `placebo execution check` command compares modeled entries against the CoinGecko trade tape. The lab shows
+  `placebo execution check` command compares modeled prices against the first in-bar buy found on the CoinGecko tape and verified on Solana. The lab shows
   the published check under the Real execution assumptions, and `GET /api/execution-check` serves the derived report.
-  [Command reference](#check-execution-against-the-trade-tape),
+  [Command reference](#bar-open-prediction-error-against-the-first-in-bar-buy-amounts-verified-on-chain),
   [lab](web/lab.html),
   [S1](SEMANTICS_v1.md#s1-grid-candles-and-decision-times) and [S9](SEMANTICS_v1.md#s9-reserve-reconstruction-at-a-candle-price-proxy)
 - The placebo assumes exchangeability within matched groups. Calendar effects within a launch bucket can
@@ -458,44 +458,50 @@ Run JSON includes the calendar series and the trade ledger with execution prices
 Use `--demo PATH` for an allowlisted snapshot with provenance, aggregates, the placebo histogram and evidence
 statistics. Demo exports require a reportable run.
 
-### Bar-open prediction error against the first in-bar buy
+### Bar-open prediction error against the first in-bar buy, amounts verified on-chain
 
 ```sh
 uv run placebo execution check --cohort COHORT_FINGERPRINT \
-  --spec specs/examples/control.json --sample 50 --seed 0 --max-calls 200 --calibrate 5
+  --spec specs/examples/control.json --sample 50 --seed 0 --max-calls 200 --max-rpc 100
 ```
 
 Pass a cached fingerprint or an NPZ path for an unexpired CoinGecko cohort. All flags except `--cohort` are optional.
 The default spec is the age-six control. Publication requires a clean checkout, CoinGecko Analyst or higher access
-to trade range reads, and finalized Solana RPC history for the calibration trades (`SOLANA_RPC_URL`). A full
-50-pool sample uses one pool-metadata request and one first-page trade request per pool. Additional pages and
-retries count against `--max-calls`. If an upstream request fails or the budget runs out, the command leaves the prior
-report in place.
+to trade range reads, and finalized Solana RPC history (`SOLANA_RPC_URL`). A full 50-pool sample ordinarily uses
+one batched pool-metadata request and 50 first-page trade requests. Extra pages and retries count against the
+CoinGecko limit of 200 HTTP attempts by default. A CoinGecko request failure or exhausted CoinGecko budget leaves
+the prior report in place.
 
-The report gives **verified of sampled model-accepted entries** and the count of entries rejected by the slippage
-limit and excluded from sampling. The check sorts model-accepted fills, including entries later written off, by
-pool and fill bar and samples without replacement using the seed. It finds the earliest buy by timestamp and block
-that spends WSOL for the pool token in the sampled five-minute bar. The denominator includes bars without a buy,
-ambiguous first buys with tied timestamps and blocks, and incomplete reads. Each trade page must originate at
-or after bar close, and the final page must explicitly end pagination.
+The report gives **verified on-chain of sampled model-accepted entries** and counts entries the slippage limit
+excluded from sampling. The check sorts model-accepted fills, including entries later written off, by pool and
+fill bar, then samples without replacement using the seed. It finds the earliest buy by timestamp and block that
+spends WSOL for the pool token during the sampled five-minute bar. Each trade page must originate at or after bar
+close, and the final page must explicitly end pagination. The denominator includes bars without a buy, ambiguous
+first buys with tied timestamps and blocks, and incomplete tape reads.
 
-Calibration reconciles trader spend, vault movements, pool fees and tokens received for up to five finalized
-PumpSwap buys. It uses a relative tolerance of 1e-6 to identify gross wallet spend or curve input and compares both
-prices on that basis. Network and priority fees and account rent are excluded. If the calibration reads disagree
-or cannot be reconciled, the report says `not verified: tape fee convention could not be reconciled` and omits the
-error statistics. It records only the convention and the number matched of the number read.
+Each candidate buy requires one finalized Solana `getTransaction` read in the ordinary case. Reads run sequentially
+using the configured RPC pacing. The RPC limit defaults to twice the sample size, so 50 candidate buys typically
+take 50 RPC requests with a cap of 100 attempts including retries. The report counts unreadable transactions,
+decoding failures, tape token amounts that disagree with chain, and candidates skipped when the RPC budget runs out.
+Both price statistics use only verified buys.
 
-The model uses the fill candle's open and the opening reserve product, applying the spec's pool fee. Trades between
-the bar open and the first buy, including sells, contribute to the error. The main quote uses the tape trade's size,
-and the secondary quote uses a gross 1 SOL input. Positive error means the model predicts a higher price. P90 is
-the absolute error at rank `ceil(0.90 × n_verified)`.
+- **Gross basis (primary).** Quote the model using actual swap spend, which includes curve input and the LP,
+  protocol and creator fees. Compare gross SOL per token. This includes the effect of the model's 125 bp pool fee
+  in the default spec versus the pool's actual fees. Swap spend excludes network fees, priority fees and account rent.
+- **Curve basis (secondary).** Choose the model input that yields the actual on-chain curve input and compare
+  curve SOL per token. This measures the price model at the matched trade size.
+
+The model uses the fill candle's open and the opening reserve product. Trades between the bar open and the first buy,
+including sells, contribute to the error. Positive error means the model predicts a higher price. P90 is the
+absolute error at rank `ceil(0.90 × n_verified)`. The report counts how often verified buys' tape SOL matches gross
+spend, curve input or curve input plus LP fee at relative tolerance 1e-6. A buy can match several quantities or none.
 
 The command defaults to `registry/checks/execution.json` in the checkout root. An explicit `--out` path resolves
-relative to the caller. The JSON contains derived errors, trade sizes rounded to three significant digits, coverage,
-calibration and run provenance. The execution check keeps tape and transaction data in memory and computes strategy
-fills without running the placebo. The run ID identifies the corresponding reportable run without a journal.
-The lab matches the report on the current run's spec hash, cohort fingerprint and evaluator source hash. The
-[local API](http://127.0.0.1:8000/api/execution-check) serves the published report with CoinGecko attribution.
+relative to the caller. Report version 3 contains price errors in basis points, coverage, counts and run provenance.
+The tape and transactions stay in memory, and the report omits transaction hashes and trade amounts. The check computes
+strategy fills without running the placebo. The run ID identifies the corresponding reportable run without a journal.
+The lab matches the report on the current run's spec hash, cohort fingerprint and evaluator source hash.
+[Local API with CoinGecko attribution](http://127.0.0.1:8000/api/execution-check)
 
 ## Strategy lab
 

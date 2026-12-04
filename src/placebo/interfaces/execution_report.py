@@ -8,15 +8,16 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, FiniteFloat, NonNegativeInt, model_validator
 
 from placebo import bootstrap
-from placebo.application.use_cases.check_execution import DEFAULT_CALIBRATE, METHOD, TRADE_ENDPOINT, ExecutionCheck
+from placebo.application.use_cases.check_execution import METHOD, TRADE_ENDPOINT, ExecutionCheck
 from placebo.application.use_cases.run_strategy import RunProvenance
 from placebo.domain.cohort.model import BAR_SECONDS
-from placebo.domain.engine.execution_check import SampleStatus, TapeConvention, summarize_errors
+from placebo.domain.engine.execution_check import SampleStatus, summarize_errors
 from placebo.interfaces.http.schemas import ReportModel, Sha256, unique_report_fields
 
 REPORT_PATH = Path(__file__).resolve().parents[3] / "registry" / "checks" / "execution.json"
 MAX_REPORT_BYTES = 4 * 1024**2
 _KIND = "placebo_execution_check"
+_VERSION = 3
 
 
 class ExecutionProvenance(ReportModel):
@@ -29,6 +30,7 @@ class ExecutionProvenance(ReportModel):
     source_sha256: Sha256
     coingecko_endpoint: str
     coingecko_http_attempts: NonNegativeInt
+    rpc_http_attempts: NonNegativeInt
     computed_at: NonNegativeInt
 
     @model_validator(mode="after")
@@ -42,25 +44,19 @@ class Row(ReportModel):
     pool_id: Annotated[str, Field(pattern=r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")]
     fill_bar_time: NonNegativeInt
     status: SampleStatus
-    tape_size_sol: Annotated[FiniteFloat, Field(gt=0)] | None
-    bar_open_vs_first_in_bar_buy_error_bp: FiniteFloat | None
-    one_sol_bar_open_vs_first_in_bar_buy_error_bp: FiniteFloat | None
+    gross_price_error_bp: FiniteFloat | None
+    curve_price_error_bp: FiniteFloat | None
 
     @model_validator(mode="after")
     def check_fill(self) -> Self:
         if self.fill_bar_time % BAR_SECONDS:
             raise ValueError("fill bar time must align to the five-minute grid")
-        values = (
-            self.tape_size_sol,
-            self.bar_open_vs_first_in_bar_buy_error_bp,
-            self.one_sol_bar_open_vs_first_in_bar_buy_error_bp,
-        )
+        values = (self.gross_price_error_bp, self.curve_price_error_bp)
         if self.status == "verified":
-            size = self.tape_size_sol
-            if any(value is None for value in values) or size is None or size != float(format(size, ".3g")):
-                raise ValueError("verified rows require both errors and a size rounded to three significant digits")
+            if any(value is None for value in values):
+                raise ValueError("verified rows require gross and curve errors")
         elif any(value is not None for value in values):
-            raise ValueError("excluded rows cannot contain prices or errors")
+            raise ValueError("excluded rows cannot contain errors")
         return self
 
 
@@ -76,27 +72,33 @@ class Summary(ReportModel):
     n_sampled: NonNegativeInt
     n_verified: NonNegativeInt
     n_slippage_rejected: NonNegativeInt
+    n_no_tape: NonNegativeInt
     n_ambiguous: NonNegativeInt
     n_incomplete: NonNegativeInt
+    n_unreadable: NonNegativeInt
+    n_undecodable: NonNegativeInt
+    n_token_mismatch: NonNegativeInt
+    n_rpc_budget_exhausted: NonNegativeInt
     coverage: FiniteFloat
     denominator: str
-    bar_open_vs_first_in_bar_buy_error_bp: Statistics | None
-    one_sol_bar_open_vs_first_in_bar_buy_error_bp: Statistics | None
+    gross_price_error_bp: Statistics | None
+    curve_price_error_bp: Statistics | None
 
 
-class CalibrationReport(ReportModel):
-    convention: TapeConvention | None
-    n_matched: NonNegativeInt
-    n_read: Annotated[int, Field(ge=0, le=DEFAULT_CALIBRATE)]
+class TapeSolMatchCounts(ReportModel):
+    gross: NonNegativeInt
+    curve: NonNegativeInt
+    curve_plus_lp_fee: NonNegativeInt
+    none: NonNegativeInt
 
 
 class ExecutionReport(ReportModel):
     kind: Literal["placebo_execution_check"]
-    version: Annotated[int, Field(ge=2, le=2)]
+    version: Annotated[int, Field(ge=_VERSION, le=_VERSION)]
     method: str
     seed: int
     provenance: ExecutionProvenance
-    calibration: CalibrationReport
+    tape_sol_matches: TapeSolMatchCounts
     rows: list[Row]
     summary: Summary
 
@@ -110,23 +112,22 @@ class ExecutionReport(ReportModel):
         statuses = [row.status for row in self.rows]
         if self.summary.model_dump() != asdict(summarize_errors(statuses, errors, self.summary.n_slippage_rejected)):
             raise ValueError("execution check summary does not match the sampled rows")
-        count = statuses.count("verified") + statuses.count("unverified")
-        calibration = self.calibration
-        if not 0 <= calibration.n_matched <= calibration.n_read <= count or bool(calibration.n_read) != bool(count):
-            raise ValueError("invalid calibration counts")
-        if calibration.convention is None:
-            if errors or calibration.n_read == calibration.n_matched == 1:
-                raise ValueError("unreconciled calibration cannot verify rows")
-        elif not errors or count != len(errors) or calibration.n_matched != calibration.n_read:
-            raise ValueError("verified rows require one reconciled tape convention")
+        reads = sum(statuses.count(status) for status in ("verified", "unreadable", "undecodable", "token_mismatch"))
+        if self.provenance.rpc_http_attempts < reads:
+            raise ValueError("execution check rows require RPC attempts")
+        tape = self.tape_sol_matches
+        matching = self.summary.n_verified - tape.none
+        counts = (tape.gross, tape.curve, tape.curve_plus_lp_fee)
+        if not max(counts) <= matching <= sum(counts):
+            raise ValueError("invalid tape SOL match counts")
         return self
 
     def _row_errors(self) -> list[tuple[float, float]]:
         result = []
         for row in self.rows:
-            error, naive = row.bar_open_vs_first_in_bar_buy_error_bp, row.one_sol_bar_open_vs_first_in_bar_buy_error_bp
-            if error is not None and naive is not None:
-                result.append((error, naive))
+            gross, curve = row.gross_price_error_bp, row.curve_price_error_bp
+            if row.status == "verified" and gross is not None and curve is not None:
+                result.append((gross, curve))
         return result
 
 
@@ -134,7 +135,7 @@ def execution_document(identity: RunProvenance, check: ExecutionCheck, computed_
     document = ExecutionReport.model_validate(
         {
             "kind": _KIND,
-            "version": 2,
+            "version": _VERSION,
             "method": METHOD,
             "seed": check.seed,
             "provenance": {
@@ -147,9 +148,10 @@ def execution_document(identity: RunProvenance, check: ExecutionCheck, computed_
                 "source_sha256": identity.source_sha256,
                 "coingecko_endpoint": TRADE_ENDPOINT,
                 "coingecko_http_attempts": check.coingecko_http_attempts,
+                "rpc_http_attempts": check.rpc_http_attempts,
                 "computed_at": computed_at,
             },
-            "calibration": asdict(check.calibration),
+            "tape_sol_matches": asdict(check.tape_sol_matches),
             "rows": [asdict(row) for row in check.rows],
             "summary": asdict(check.summary),
         }
