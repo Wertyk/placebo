@@ -19,6 +19,9 @@ from placebo.interfaces.registry_provenance import (
     journal_commitment,
 )
 
+_SPEC_LABEL = "Canonical spec preimages committed in Git"
+_JOURNAL_LABEL = "Trial journal committed in Git"
+
 type StepStatus = Literal["pass", "fail", "unknown"]
 
 
@@ -33,6 +36,7 @@ class Step(TypedDict):
 class Verification:
     steps: list[Step]
     spec_preimages: dict[str, str]
+    s15_verified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,75 +96,95 @@ def _canonicalizer_step(payload: RegistrationPayload) -> Step:
     )
 
 
-def _preimages(
-    payload: RegistrationPayload,
-    reveal: VerifyRequest | None,
-    *,
-    git_unknown: bool,
-    canonicalizer_matches: bool,
+def _committed_preimages(
+    payload: RegistrationPayload, *, git_unknown: bool, canonicalizer_matches: bool
 ) -> tuple[dict[str, str], Step, Step]:
-    specs_label = "Canonical strategy preimages"
-    journal_label = "Trial journal commitment"
-    spec_step = _step("spec_preimages", specs_label, "unknown", "Canonicalizer or committed specs are unavailable.")
-    journal_step = (
-        _step("journal", journal_label, "pass", "no journal")
-        if payload.journal_head is None
-        else _step("journal", journal_label, "unknown", "Journal preimages are unavailable.")
-    )
-    if not canonicalizer_matches or (reveal is None and git_unknown):
-        return {}, spec_step, journal_step
+    specs = _step("spec_preimages", _SPEC_LABEL, "unknown", "Canonicalizer or committed specs are unavailable.")
+    journal = _step("journal", _JOURNAL_LABEL, "pass", "The payload has no journal.")
+    journal_hashes: set[str] = set()
+    if payload.journal_head is not None:
+        if git_unknown:
+            journal = _step("journal", _JOURNAL_LABEL, "unknown", "The named Git commit is unavailable.")
+        else:
+            try:
+                entries = committed_journal(payload, cwd=CHECKOUT)
+                matches = journal_commitment(entries, payload.specs) == (payload.n_trials, payload.journal_head)
+            except bootstrap.GitCommitUnavailableError:
+                journal = _step("journal", _JOURNAL_LABEL, "unknown", "The named Git commit is unavailable.")
+            except OSError, ValueError:
+                journal = _step(
+                    "journal", _JOURNAL_LABEL, "fail", "The journal is missing or invalid at the named Git commit."
+                )
+            else:
+                journal_hashes = {entry.spec_sha256 for entry in entries}
+                journal = _check(
+                    "journal",
+                    _JOURNAL_LABEL,
+                    matches,
+                    "Committed journal head and distinct trial count match.",
+                    "The committed journal differs from the payload commitment.",
+                )
+    if git_unknown or not canonicalizer_matches:
+        return {}, specs, journal
 
     wanted = set(payload.specs)
-    entries = ()
-    journal_specs = None
-    if payload.journal_head is not None:
-        try:
-            if reveal is None:
-                entries = committed_journal(payload, cwd=CHECKOUT)
-            elif reveal.journal is not None:
-                journal = validated_journal(reveal.journal)
-                entries, journal_specs = journal.entries, journal.specs.keys()
-            if journal_commitment(entries, payload.specs) != (payload.n_trials, payload.journal_head):
-                raise ValueError
-        except OSError, SpecError, ValueError:
-            journal_step = _step(
-                "journal", journal_label, "fail", "Journal is missing, invalid, or differs from the commitment."
-            )
-        else:
-            journal_step = _step("journal", journal_label, "pass", "Journal head and distinct trial count match.")
-
-    journal_hashes = {entry.spec_sha256 for entry in entries}
+    required = wanted | journal_hashes
     try:
-        if reveal is None:
-            available = committed_spec_preimages(payload.git_commit, wanted | journal_hashes, cwd=CHECKOUT)
-            preimages = {digest: raw for digest, raw in available.items() if digest in wanted}
-            journal_specs = available.keys()
-        else:
-            preimages = spec_preimages(reveal.specs)
-    except OSError, SpecError, ValueError:
-        preimages = {}
-    if (
-        journal_step["status"] == "pass"
-        and journal_hashes
-        and (journal_specs is None or journal_hashes - journal_specs)
-    ):
-        journal_step = _step("journal", journal_label, "fail", "A trial is missing its canonical spec preimage.")
-    spec_step = _check(
+        available = committed_spec_preimages(payload.git_commit, required, cwd=CHECKOUT)
+    except OSError, ValueError:
+        return {}, specs, journal
+    specs = _check(
         "spec_preimages",
-        specs_label,
-        preimages.keys() == wanted,
-        "Canonical spec hashes match the payload.",
-        "Spec preimages are missing or differ from the payload.",
+        _SPEC_LABEL,
+        available.keys() == required,
+        "All required canonical spec hashes match committed Git files.",
+        "A required canonical spec preimage is missing at the named Git commit.",
     )
-    return preimages, spec_step, journal_step
+    if specs["status"] == "pass" and journal["status"] != "pass":
+        specs = _step(
+            "spec_preimages", _SPEC_LABEL, "unknown", "The committed journal is needed to check all trial specs."
+        )
+    return {digest: raw for digest, raw in available.items() if digest in wanted}, specs, journal
 
 
-def _payload_provenance(payload: RegistrationPayload, reveal: VerifyRequest | None) -> PayloadProvenance:
+def _revealed_preimages(payload: RegistrationPayload, reveal: VerifyRequest) -> tuple[dict[str, str], list[Step]]:
+    try:
+        preimages = spec_preimages(reveal.specs)
+    except SpecError, ValueError:
+        preimages = {}
+    journal_matches = reveal.journal is None and payload.journal_head is None
+    if reveal.journal is not None:
+        try:
+            journal = validated_journal(reveal.journal)
+            journal_matches = journal_commitment(journal.entries, payload.specs) == (
+                payload.n_trials,
+                payload.journal_head,
+            )
+        except SpecError, ValueError:
+            journal_matches = False
+    return preimages, [
+        _check(
+            "revealed_specs",
+            "Revealed specs match the payload",
+            preimages.keys() == set(payload.specs),
+            "Self-reported canonical spec hashes match the payload.",
+            "Self-reported spec preimages are missing or differ from the payload.",
+        ),
+        _check(
+            "revealed_journal",
+            "Revealed journal matches the commitment",
+            journal_matches,
+            "Self-reported journal matches the payload commitment.",
+            "Self-reported journal is missing, invalid, or differs from the commitment.",
+        ),
+    ]
+
+
+def _payload_provenance(payload: RegistrationPayload) -> PayloadProvenance:
     semantics = _semantics_step(payload)
     canonicalizer = _canonicalizer_step(payload)
-    preimages, specs, journal = _preimages(
+    preimages, specs, journal = _committed_preimages(
         payload,
-        reveal,
         git_unknown=semantics["status"] == "unknown",
         canonicalizer_matches=canonicalizer["status"] == "pass",
     )
@@ -170,12 +194,18 @@ def _payload_provenance(payload: RegistrationPayload, reveal: VerifyRequest | No
 def _published_provenance(payload: RegistrationPayload) -> PayloadProvenance:
     key = (payload.sha256(), payload.git_commit)
     with _published_lock:
-        if key not in _published:
-            _published[key] = _payload_provenance(payload, None)
+        cached = _published.get(key)
+        if cached is not None:
+            _published.move_to_end(key)
+            return cached
+        result = _payload_provenance(payload)
+        if all(
+            step["status"] == "pass" for step in (result.semantics, result.canonicalizer, result.specs, result.journal)
+        ):
+            _published[key] = result
             if len(_published) > _PUBLISHED_CACHE_SIZE:
                 _published.popitem(last=False)
-        _published.move_to_end(key)
-        return _published[key]
+        return result
 
 
 def require_published_provenance(payload: RegistrationPayload) -> None:
@@ -218,12 +248,17 @@ def verify_registration_steps(
             [
                 onchain,
                 _step("payload_hash", hash_label, "unknown", "The payload has not been published or revealed."),
-                _step("spec_preimages", "Canonical strategy preimages", "unknown", "The payload is unavailable."),
-                _step("journal", "Trial journal commitment", "unknown", "The payload is unavailable."),
+                _step("spec_preimages", _SPEC_LABEL, "unknown", "The payload is unavailable."),
+                _step("journal", _JOURNAL_LABEL, "unknown", "The payload is unavailable."),
                 _step("semantics", "Frozen semantics at the Git commit", "unknown", "The payload is unavailable."),
                 _step("canonicalizer", "Canonicalizer source digest", "unknown", "The payload is unavailable."),
                 before,
-                _step("forward", "Forward evaluation", "unknown", "The cohort cutoff is unavailable."),
+                _step(
+                    "forward",
+                    "Forward evaluation",
+                    "unknown",
+                    "No forward result has been published. The cohort cutoff is unavailable.",
+                ),
             ],
             {},
         )
@@ -232,14 +267,14 @@ def verify_registration_steps(
         _check(
             "payload_hash",
             hash_label,
-            payload.sha256() == records[0].memo_hash,
+            payload.sha256() == (authority or records[0]).memo_hash,
             "Canonical payload hashes to the on-chain memo digest.",
             "Canonical payload differs from the memo hash.",
         )
         if records
         else _step("payload_hash", hash_label, "unknown", "There is no matching on-chain memo to compare.")
     )
-    provenance = _published_provenance(payload) if reveal is None else _payload_provenance(payload, reveal)
+    provenance = _published_provenance(payload)
     if authority is not None:
         try:
             verify_registration_commitment(authority, payload)
@@ -253,17 +288,21 @@ def verify_registration_steps(
         cutoff = datetime.fromtimestamp(payload.t_end, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     except OSError, OverflowError, ValueError:
         cutoff = f"Unix time {payload.t_end} (UTC)"
-    forward = _step("forward", "Forward evaluation", "unknown", f"Forward evaluation is available after {cutoff}")
-    return Verification(
-        [
-            onchain,
-            payload_hash,
-            provenance.specs,
-            provenance.journal,
-            provenance.semantics,
-            provenance.canonicalizer,
-            before,
-            forward,
-        ],
-        provenance.preimages,
+    forward = _step(
+        "forward", "Forward evaluation", "unknown", f"No forward result has been published. Cohort cutoff: {cutoff}."
     )
+    steps = [
+        onchain,
+        payload_hash,
+        provenance.specs,
+        provenance.journal,
+        provenance.semantics,
+        provenance.canonicalizer,
+        before,
+    ]
+    verified = all(step["status"] == "pass" for step in steps)
+    preimages = provenance.preimages
+    if reveal is not None:
+        preimages, revealed = _revealed_preimages(payload, reveal)
+        steps.extend(revealed)
+    return Verification([*steps, forward], preimages, verified)

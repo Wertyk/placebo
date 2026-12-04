@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # The sha256 of each payload carried by its finalized mainnet memo. A new batch adds its digest here once finalized.
 REGISTERED = {
     "batch-1": "1bc09db8adf7fe97d96697e368d5ef8fea945bd722cf1342a04c425c7615de93",
+    "batch-2": "6dce9c2b9ddd5f73ae478e5ae95d71b828572bc19a5ddbb971bc78bf12ac9a60",
 }
 # Listed independently of interfaces/registry_provenance.py so a change there cannot silently shrink the freeze.
 FROZEN_FILES = {
@@ -83,7 +84,7 @@ def test_registered_payload_pins_frozen_semantics(batch: str) -> None:
     assert raw == payload.canonical_bytes()
     assert payload.batch == batch
     assert dict(payload.semantics) == _working_tree_manifest()
-    assert frozen_manifest("HEAD")[1] == dict(payload.semantics), "committed frozen blobs drifted"
+    assert frozen_manifest("HEAD", cwd=ROOT)[1] == dict(payload.semantics), "committed frozen blobs drifted"
 
 
 @pytest.mark.parametrize("batch", sorted(REGISTERED))
@@ -100,4 +101,4 @@ def test_registered_payload_provenance_holds_at_its_git_commit(batch: str) -> No
     if not _has_commit(payload.git_commit):
         pytest.skip(f"Git history lacks {payload.git_commit}; fetch the full history to check provenance")
 
-    verify_provenance(payload)
+    verify_provenance(payload, cwd=ROOT)

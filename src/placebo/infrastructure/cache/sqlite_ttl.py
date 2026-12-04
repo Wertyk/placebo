@@ -40,6 +40,35 @@ def local_cache_path(path: Path) -> Path:
     return resolved
 
 
+def purge_expired_responses(path: Path) -> int:
+    """Remove responses beyond the retention limit from an existing Placebo cache."""
+    if not path.is_file() or path.is_symlink():
+        return 0
+    now = time.time()
+    try:
+        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=rw", uri=True)) as database, database:
+            (version,) = database.execute("PRAGMA user_version").fetchone()
+            if version not in (0, 1, _ORIGIN_CACHE_VERSION):
+                return 0
+            database.execute("BEGIN IMMEDIATE")
+            database.execute("PRAGMA secure_delete = ON")
+            removed = 0
+            for table, age_column in (("origin_responses", "origin_at"), ("responses", "stored_at")):
+                if table == "origin_responses" and version != _ORIGIN_CACHE_VERSION:
+                    continue
+                columns = {row[1] for row in database.execute(f"PRAGMA table_info({table})")}
+                if columns == {"key", age_column, "payload"}:
+                    removed += database.execute(
+                        f"DELETE FROM {table} WHERE {age_column} <= ? OR {age_column} > ?",  # noqa: S608
+                        (now - MAX_AGE_SECONDS, now),
+                    ).rowcount
+            return removed
+    except sqlite3.DatabaseError as error:
+        if error.sqlite_errorcode == sqlite3.SQLITE_NOTADB:
+            return 0
+        raise OSError(f"Could not purge the CoinGecko response cache: {error}") from error
+
+
 class SQLiteTTLCache:
     def __init__(
         self, path: Path, *, ttl_seconds: int, now: Callable[[], float] = time.time, read_only: bool = False

@@ -1,6 +1,7 @@
 """Judge-facing interpretation of the primary placebo evidence."""
 
 from math import isfinite
+from typing import Literal
 
 from placebo.interfaces.http.schemas import Verdict
 
@@ -33,22 +34,23 @@ def verdict(  # noqa: PLR0913
         reason = "The Monte Carlo resolution cannot reach 5% significance after the Šidák adjustment."
     elif adjusted_p_value is None or not isfinite(adjusted_p_value):
         reason = "The adjusted p-value is undefined."
-    elif adjusted_p_value < _ALPHA and t_obs <= 0:
-        return Verdict(
-            status="beats_placebo_unprofitable",
-            text=(
-                "The selection beats this placebo test at 5% after the Šidák adjustment, but the realistic mean "
-                "is not positive. No profitable edge."
-            ),
-        )
-    elif adjusted_p_value < _ALPHA:
-        return Verdict(
-            status="edge_survives_placebo",
-            text="The edge survives this placebo test. Evidence at 5% after the Šidák adjustment, not a guarantee.",
-        )
+    elif adjusted_p_value <= _ALPHA:
+        return conclusive_verdict("edge_survives_placebo" if t_obs > 0 else "beats_placebo_unprofitable")
     else:
-        return Verdict(
-            status="indistinguishable_from_luck",
-            text="The result is indistinguishable from luck at 5% after the Šidák adjustment.",
-        )
+        return conclusive_verdict("indistinguishable_from_luck")
     return Verdict(status="inconclusive", reason=reason, text=f"Inconclusive. {reason}")
+
+
+def conclusive_verdict(
+    status: Literal["edge_survives_placebo", "beats_placebo_unprofitable", "indistinguishable_from_luck"],
+) -> Verdict:
+    text = {
+        "edge_survives_placebo": (
+            "The edge survives this placebo test. Evidence at 5% after the Šidák adjustment, not a guarantee."
+        ),
+        "beats_placebo_unprofitable": (
+            "The strategy beats the placebo at 5% after the Šidák adjustment but still loses money."
+        ),
+        "indistinguishable_from_luck": "The result is indistinguishable from luck at 5% after the Šidák adjustment.",
+    }
+    return Verdict(status=status, text=text[status])

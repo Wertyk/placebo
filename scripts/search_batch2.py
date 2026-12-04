@@ -18,15 +18,16 @@ import json
 import re
 import subprocess
 from collections.abc import Iterable
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from itertools import product
-from math import inf, isfinite
+from math import isfinite
 from os import fsdecode, stat_result
 from os.path import samestat
 from pathlib import Path
 from shlex import quote
-from shutil import which
+from shutil import copy2, which
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, TypedDict
 
@@ -34,6 +35,7 @@ import placebo
 from placebo import bootstrap
 from placebo.application.use_cases.run_strategy import MAX_RECOMPUTED_TRIALS, JournalInput, RunResult
 from placebo.domain.journal.chain import TrialEntry, TrialStatus
+from placebo.domain.journal.search_selection import BATCH_2_SELECTION_RULE, select_batch_2_winner
 from placebo.domain.semantics.version import PLACEBO_B
 from placebo.domain.spec.canonical import spec_sha256
 from placebo.domain.spec.model import StrategySpec
@@ -51,13 +53,8 @@ _SPEC_DIR = Path("specs/search/batch-2")
 _SUMMARY_PATH = Path("registry/search/batch-2.json")
 _JOURNAL_DIR = Path("registry/journals")
 _GRID_SIZE = 54
-_MIN_ATTEMPTS = 30
 _ALPHA = 0.05
 _REPORT_AT = 1797120000
-_SELECTION_RULE = (
-    f"Highest finite t_obs among journal trials with status ok and at least {_MIN_ATTEMPTS} uncensored attempts. "
-    "Break ties by ascending spec SHA-256."
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,21 +166,9 @@ def generate_grid(*, commit: str | None = None) -> tuple[Variant, ...]:
 
 
 def select_best(trials: Iterable[VariantSummary]) -> VariantSummary | None:
-    best = None
-    best_key = (inf, "")
-    for trial in trials:
-        score = trial["t_obs"]
-        if (
-            trial["status"] != "ok"
-            or trial["uncensored_attempts"] < _MIN_ATTEMPTS
-            or score is None
-            or not isfinite(score)
-        ):
-            continue
-        key = (-score, trial["spec_sha256"])
-        if key < best_key:
-            best, best_key = trial, key
-    return best
+    return select_batch_2_winner(
+        trials, lambda row: (row["status"], row["uncensored_attempts"], row["t_obs"], row["spec_sha256"])
+    )
 
 
 def _finite(value: float | None) -> float | None:
@@ -235,41 +220,49 @@ def _require_directory(path: Path) -> None:
             raise ValueError(f"output parent is not a directory: {parent}")
 
 
-def _write_atomic(path: Path, data: bytes, *, force: bool, created: dict[Path, stat_result]) -> None:
-    with TemporaryDirectory(dir=path.parent) as directory:
-        staged = Path(directory) / path.name
-        staged.write_bytes(data)
-        staged_stat = staged.stat()
-        try:
-            path.hardlink_to(staged)
-        except FileExistsError:
-            if not force:
-                raise ValueError(f"refusing to overwrite {path}. Use --force to replace it.") from None
-            staged.replace(path)
-        else:
-            created[path] = staged_stat
+def _write_atomic(
+    path: Path, data: bytes, *, force: bool, staging: Path
+) -> tuple[stat_result, Path | None]:
+    staged = staging / "new"
+    staged.write_bytes(data)
+    staged_stat = staged.stat()
+    backup = None
+    try:
+        path.hardlink_to(staged)
+    except FileExistsError:
+        if not force:
+            raise ValueError(f"refusing to overwrite {path}. Use --force to replace it.") from None
+        backup = staging / "previous"
+        copy2(path, backup, follow_symlinks=False)
+        staged.replace(path)
+    return staged_stat, backup
 
 
 def _publish(outputs: list[tuple[Path, bytes]], *, force: bool) -> None:
     for parent in dict.fromkeys(path.parent for path, _ in outputs):
         parent.mkdir(parents=True, exist_ok=True)
-    created: dict[Path, stat_result] = {}
-    try:
-        for path, raw in outputs:
-            _write_atomic(path, raw, force=force, created=created)
-    except (OSError, ValueError) as error:
-        failures = []
-        for path, written in reversed(created.items()):
-            try:
-                if samestat(path.lstat(), written):
-                    path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_error:
-                failures.append(str(cleanup_error))
-        if failures:
-            raise OSError(f"{error}\nPublication rollback failed: {', '.join(failures)}") from error
-        raise
+    written: dict[Path, tuple[stat_result, Path | None]] = {}
+    with ExitStack() as staging:
+        try:
+            for path, raw in outputs:
+                directory = Path(staging.enter_context(TemporaryDirectory(dir=path.parent)))
+                written[path] = _write_atomic(path, raw, force=force, staging=directory)
+        except (OSError, ValueError) as error:
+            failures = []
+            for path, (installed, backup) in reversed(written.items()):
+                try:
+                    if samestat(path.lstat(), installed):
+                        if backup is None:
+                            path.unlink()
+                        else:
+                            backup.replace(path)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_error:
+                    failures.append(str(cleanup_error))
+            if failures:
+                raise OSError(f"{error}\nPublication rollback failed: {', '.join(failures)}") from error
+            raise
 
 
 def _evaluate_grid(
@@ -375,7 +368,7 @@ def _run_search(  # noqa: PLR0913
         }
         if grid is None
         else {"variants": [variant.name for variant in variants]},
-        "selection_rule": _SELECTION_RULE,
+        "selection_rule": BATCH_2_SELECTION_RULE,
         "journal_head": head,
         "n_trials": n_trials,
         "variants": rows,

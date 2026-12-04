@@ -2,19 +2,22 @@
 
 from base64 import b64encode
 from collections.abc import Callable
+from hashlib import sha256
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from placebo import bootstrap
+from placebo.application.ports_onchain import OnchainReadError
+from placebo.application.use_cases.prepare_registration import PreparedRegistration
 from placebo.application.use_cases.read_registry import RegistrationAlreadyFinalizedError, RegistryIssue, RegistryRead
 from placebo.domain.registry.payload import REGISTRY_ACTIVATION_SLOT, RegistrationPayload, report_cutoff
 from placebo.domain.registry.record import RegistrationRecord
 from placebo.domain.spec.errors import SpecError
 from placebo.interfaces.http.limits import MAX_REGISTRATION_SPECS, MAX_REGISTRY_PAYLOAD_BYTES
 from placebo.interfaces.http.rate_limit import rate_limit
-from placebo.interfaces.http.registry_cache import REGISTRY_RETRY_SECONDS, RegistryCache
+from placebo.interfaces.http.registry_cache import REGISTRY_RETRY_SECONDS, RegistryCache, RegistrySnapshot
 from placebo.interfaces.http.registry_input import (
     CHECKOUT,
     HEX_DIGEST,
@@ -99,22 +102,7 @@ def _prepare(
         count,
         head,
     )
-    snapshot = cache.get()
-    digest = payload.sha256()
-    try:
-        if _matching_records(snapshot.index, digest) or cache.has_unindexed_finality(digest):
-            raise RegistrationAlreadyFinalizedError
-        direct_check = not snapshot.complete()
-        if direct_check and (snapshot.waited_for_scan or snapshot.refreshing):
-            raise _incomplete_index()
-        prepared = bootstrap.prepare_wallet_registration(
-            payload, data.payer, reject_duplicates=direct_check, clock=clock
-        )
-    except RegistrationAlreadyFinalizedError:
-        raise HTTPException(409, "Payload already has a finalized registration.") from None
-    except ValueError:
-        raise HTTPException(422, "The fee payer or forward observation window is invalid.") from None
-
+    prepared = _prepare_transaction(payload, data.payer, cache, clock)
     return {
         "canonical_payload": prepared.canonical_payload.decode("ascii"),
         "payload_sha256": prepared.payload_sha256,
@@ -126,6 +114,31 @@ def _prepare(
         "journal": data.journal,
         **registry_envelope(request, preparing=True),
     }
+
+
+def _prepare_transaction(
+    payload: RegistrationPayload, payer: str, cache: RegistryCache, clock: Callable[[], float]
+) -> PreparedRegistration:
+    digest = payload.sha256()
+    try:
+        snapshot = cache.get()
+        if _matching_records(snapshot.index, digest) or cache.has_unindexed_finality(digest):
+            raise RegistrationAlreadyFinalizedError
+        complete = snapshot.complete(digest)
+        if not complete and (snapshot.waited_for_scan or snapshot.refreshing):
+            raise _incomplete_index()
+        return bootstrap.prepare_wallet_registration(
+            payload,
+            payer,
+            checked_through=snapshot.index.newest_signature if complete else None,
+            clock=clock,
+        )
+    except RegistrationAlreadyFinalizedError:
+        raise HTTPException(409, "Payload already has a finalized registration.") from None
+    except OnchainReadError:
+        raise _incomplete_index() from None
+    except ValueError:
+        raise HTTPException(422, "The fee payer or forward observation window is invalid.") from None
 
 
 @router.post("/registry/payload", dependencies=[Depends(rate_limit("registry_payload"))])
@@ -197,9 +210,31 @@ def _issue(issue: RegistryIssue) -> dict[str, object]:
     }
 
 
+def _batch_2(
+    published: dict[str, RegistrationPayload], cache: RegistryCache, snapshot: RegistrySnapshot
+) -> dict[str, object] | None:
+    try:
+        digest = sha256((_PAYLOADS / "batch-2.json").read_bytes()).hexdigest()
+    except OSError:
+        return None
+    payload = published.get(digest)
+    if payload is None or payload.batch != "batch-2":
+        return None
+    complete = not snapshot.refreshing and snapshot.complete(digest) and not cache.has_unindexed_finality(digest)
+    return {
+        "payload_sha256": digest,
+        "report_at": payload.report_at,
+        "journal_head": payload.journal_head,
+        "n_trials": payload.n_trials,
+        "specs": payload.specs,
+        "index_complete": complete,
+    }
+
+
 @router.get("/registry", dependencies=_READ_LIMIT)
 def registry_index(request: Request) -> dict[str, object]:
-    snapshot = request.app.state.registry_cache.get()
+    cache: RegistryCache = request.app.state.registry_cache
+    snapshot = cache.get()
     index = snapshot.index
     published, _ = load_published_payloads(_PAYLOADS)
     return {
@@ -215,6 +250,7 @@ def registry_index(request: Request) -> dict[str, object]:
         "fetched_at": snapshot.fetched_at,
         "stale": snapshot.stale,
         "refreshing": snapshot.refreshing,
+        "batch_2": _batch_2(published, cache, snapshot),
         **registry_envelope(request),
     }
 
@@ -240,6 +276,7 @@ def registry_detail(request: Request, memo_hash: str) -> dict[str, object]:
         "spec_preimages": verified.spec_preimages,
         "records": [_record(row, published, has_activation_history=index.has_activation_history) for row in matching],
         "steps": verified.steps,
+        "s15_verified": verified.s15_verified,
         "stale": snapshot.stale,
         "refreshing": snapshot.refreshing,
         **registry_envelope(request),
@@ -273,6 +310,7 @@ def _verify(request: Request, data: VerifyRequest) -> dict[str, object]:
         "spec_preimages": verified.spec_preimages,
         "records": [_record(row, published, has_activation_history=index.has_activation_history) for row in matching],
         "steps": verified.steps,
+        "s15_verified": verified.s15_verified,
         "stale": snapshot.stale,
         "refreshing": snapshot.refreshing,
         **registry_envelope(request),

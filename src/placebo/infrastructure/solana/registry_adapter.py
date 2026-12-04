@@ -28,6 +28,7 @@ _SYSTEM_PROGRAM_ADDRESS = "11111111111111111111111111111111"
 _TRANSFER_DISCRIMINANT = b"\x02\x00\x00\x00"
 _TRANSFER_DATA_SIZE = 12
 _TRANSFER_ACCOUNT_COUNT = 2
+_MAX_U64 = (1 << 64) - 1
 _FINALIZED = {"commitment": "finalized"}
 
 
@@ -117,7 +118,16 @@ def decode_registry_transaction(value: object, *, signature: str) -> RegistryTra
         meta = _object(result["meta"])
         keys = _account_keys(tx, meta)
         instructions = tuple(_decode_instruction(instruction, keys) for instruction in tx.message.instructions)
-        return RegistryTransaction(signature, slot, block_time, keys[0], instructions, failed=meta["err"] is not None)
+        fee = meta.get("fee")
+        return RegistryTransaction(
+            signature,
+            slot,
+            block_time,
+            keys[0],
+            instructions,
+            failed=meta["err"] is not None,
+            fee_lamports=fee if type(fee) is int and 0 <= fee <= _MAX_U64 else None,
+        )
     except IndexError, KeyError, SanitizeError, ValueError:
         raise OnchainReadError("getTransaction returned invalid registry transaction evidence") from None
 

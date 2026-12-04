@@ -30,9 +30,7 @@ def test_synthetic_run_prints_label_and_round_trips_full_json(tmp_path: Path) ->
     variant_json = json.loads(CONTROL.read_bytes())
     variant_json["exit"]["max_hold_bars"] -= 1
     variant = parse_spec_json(json.dumps(variant_json).encode())
-    manifest_cmd = runner.invoke(app, ["semantics", "manifest"])
-    assert manifest_cmd.exit_code == 0, manifest_cmd.stderr
-    manifest = json.loads(manifest_cmd.stdout)
+    _, manifest = bootstrap.frozen_manifest("HEAD", cwd=ROOT)
     control_entry = append_entry(
         None,
         spec_sha256=spec_sha256(control),
@@ -260,7 +258,7 @@ def test_cli_and_demo_disclose_fallback_and_its_submitted_journal_anchor(
     spec = tmp_path / "spec.json"
     spec.write_text(json.dumps(document))
     runner = CliRunner()
-    semantics = json.loads(runner.invoke(app, ["semantics", "manifest"]).stdout)["semantics_sha256"]
+    semantics = bootstrap.frozen_manifest("HEAD", cwd=ROOT)[1]["semantics_sha256"]
     entry = append_entry(
         None,
         spec_sha256=spec_sha256(parse_spec_json(spec.read_bytes())),

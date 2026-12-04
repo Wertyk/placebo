@@ -88,15 +88,16 @@ def _required_spec_digests(payload: RegistrationPayload, cwd: Path | None) -> se
 def verify_provenance(
     payload: RegistrationPayload, manifest: dict[str, str] | None = None, *, cwd: Path | None = None
 ) -> None:
-    if manifest is None:
-        commit, manifest = frozen_manifest(payload.git_commit, cwd=cwd)
-        if commit != payload.git_commit:
-            raise ValueError("git_commit must identify a Git commit object")
-    if manifest != payload.semantics:
+    commit, committed = frozen_manifest(payload.git_commit, cwd=cwd)
+    if commit != payload.git_commit:
+        raise ValueError("git_commit must identify a Git commit object")
+    if committed != payload.semantics or (manifest is not None and manifest != committed):
         raise ValueError(f"payload semantics manifest does not match Git commit {payload.git_commit}")
     # Compare against trusted installed sources before parsing; a payload can name arbitrary local Git objects.
-    if installed_canonicalizer_digest() != manifest["canonicalizer_sha256"]:
+    if installed_canonicalizer_digest() != committed["canonicalizer_sha256"]:
         raise ValueError(f"installed canonicalizer differs from Git commit {payload.git_commit}")
+    if payload.semantics != frozen_v1_manifest(cwd=_CHECKOUT):
+        raise ValueError("the payload manifest is not the frozen v1 semantics")
 
     required = _required_spec_digests(payload, cwd)
     missing = required - committed_spec_preimages(payload.git_commit, required, cwd=cwd).keys()

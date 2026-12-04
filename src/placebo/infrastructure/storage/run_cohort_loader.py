@@ -40,7 +40,7 @@ class CohortSummary:
     expires_at: int | float | None
     pools_with_candles: int
     survivors: int
-    dead: int
+    dead: int | None
     no_trade_pools: int
 
 
@@ -167,6 +167,7 @@ def _load_summary(path: Path, clock: Callable[[], float]) -> CohortSummary:
     acquired = cohort.provenance.acquired_at_unix
     real = cohort.provenance.is_coingecko
     survivors = int(cohort.alive_now.sum())
+    missing = cohort.provenance.snapshot_missing_pool_ids
     return CohortSummary(
         fingerprint=cohort.provenance.fingerprint,
         label="real" if real else "synthetic",
@@ -176,6 +177,6 @@ def _load_summary(path: Path, clock: Callable[[], float]) -> CohortSummary:
         expires_at=acquired + COINGECKO_COHORT_MAX_AGE_SECONDS if real and acquired is not None else None,
         pools_with_candles=len(cohort.pool_ids),
         survivors=survivors,
-        dead=len(cohort.pool_ids) - survivors,
+        dead=len(cohort.pool_ids) - survivors - len(missing) if missing is not None else None,
         no_trade_pools=cohort.provenance.no_trade_pool_count,
     )

@@ -7,7 +7,8 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 from http import HTTPStatus
 from pathlib import Path
-from subprocess import CompletedProcess
+from shutil import which
+from subprocess import CompletedProcess, run
 from threading import Event
 from typing import TYPE_CHECKING, Any
 
@@ -21,7 +22,7 @@ from placebo import bootstrap
 from placebo.application.ports_registry import RegistryChain
 from placebo.application.use_cases.read_registry import RegistryIssue, RegistryRead
 from placebo.application.use_cases.run_strategy import BuildInfo, SemanticsManifest
-from placebo.domain.journal.chain import append_entry
+from placebo.domain.journal.chain import TrialEntry, append_entry
 from placebo.domain.registry.payload import (
     MEMO_PROGRAM_ADDRESS,
     REGISTRY_ACTIVATION_SLOT,
@@ -30,7 +31,8 @@ from placebo.domain.registry.payload import (
 )
 from placebo.domain.spec.canonical import spec_sha256
 from placebo.infrastructure import git_provenance
-from placebo.interfaces.http import registry_cache
+from placebo.interfaces import registry_provenance
+from placebo.interfaces.http import registry_cache, registry_verification
 from placebo.interfaces.http.app import create_app
 from placebo.interfaces.http.routers import registry_browser
 from placebo.interfaces.spec_input import parse_spec_json
@@ -52,6 +54,79 @@ STEP_IDS = (
     "before_t_end",
     "forward",
 )
+
+
+def _pre_freeze_entries() -> list[TrialEntry]:
+    entries: list[TrialEntry] = []
+    for digest in PUBLISHED.specs:
+        entries.append(
+            append_entry(
+                entries[-1] if entries else None,
+                spec_sha256=digest,
+                status="ok",
+                cohort_fingerprint="a" * 64,
+                semantics_hash="b" * 64,
+            )
+        )
+    return entries
+
+
+@pytest.fixture
+def pre_freeze_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str, dict[str, str]]:
+    repo = tmp_path / "pre-freeze-source"
+    repo.mkdir()
+    git = which("git")
+    assert git is not None
+
+    def git_run(*args: str) -> str:
+        return run(  # noqa: S603
+            [
+                git,
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Registry Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "core.hooksPath=/dev/null",
+                *args,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git_run("init", "--quiet")
+    for path in [
+        "SEMANTICS_v1.md",
+        "src/placebo/domain/semantics/reference_v1.py",
+        "src/placebo/domain/semantics/version.py",
+        "schemas/spec-v1.schema.json",
+        "registry/batch-1.json",
+        *[str(item.relative_to(ROOT)) for item in (ROOT / "specs/examples").glob("*.json")],
+        *[
+            str(Path(module.__file__).relative_to(ROOT))
+            for module in registry_provenance._CANONICALIZER
+            if module.__file__ is not None
+        ],
+    ]:
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / path).read_bytes())
+    entries = _pre_freeze_entries()
+    journal = repo / "registry" / "journals" / f"{entries[-1].entry_hash}.json"
+    journal.parent.mkdir()
+    journal.write_text(json.dumps([asdict(entry) for entry in entries]))
+    semantics = repo / "SEMANTICS_v1.md"
+    semantics.write_bytes(semantics.read_bytes() + b"\nPrior draft.\n")
+    git_run("add", ".")
+    git_run("commit", "--quiet", "--no-gpg-sign", "-m", "Earlier semantics draft")
+    commit, manifest = bootstrap.frozen_manifest("HEAD", cwd=repo)
+    assert manifest["canonicalizer_sha256"] == PUBLISHED.semantics["canonicalizer_sha256"]
+    assert {key for key, value in manifest.items() if value != PUBLISHED.semantics[key]} == {"semantics_sha256"}
+    monkeypatch.setattr(registry_verification, "CHECKOUT", repo)
+    return repo, commit, manifest
 
 
 @pytest.fixture
@@ -247,8 +322,8 @@ def test_new_finality_expires_preexisting_index(
     ("part", "expected_failure"),
     [
         ("good", None),
-        ("spec", "spec_preimages"),
-        ("journal", "journal"),
+        ("spec", "revealed_specs"),
+        ("journal", "revealed_journal"),
         ("payload", "onchain_memo"),
         ("unknown commit", None),
         ("pre-freeze", "semantics"),
@@ -257,6 +332,7 @@ def test_new_finality_expires_preexisting_index(
 @pytest.mark.usefixtures("clean_build")
 def test_bundle_reveal(
     registry_rpc: RegistryRpcMock,
+    request: pytest.FixtureRequest,
     submission: dict[str, Any],
     part: str,
     expected_failure: str | None,
@@ -270,8 +346,7 @@ def test_bundle_reveal(
         if part == "unknown commit":
             payload = replace(payload, git_commit="e" * 40)
         else:
-            commit, manifest = bootstrap.frozen_manifest("64dda6b", cwd=ROOT)
-            assert manifest["canonicalizer_sha256"] == PUBLISHED.semantics["canonicalizer_sha256"]
+            _, commit, manifest = request.getfixturevalue("pre_freeze_revision")
             payload = replace(payload, git_commit=commit, semantics=manifest)
         wire = bootstrap.build_unsigned_registration(str(payer.pubkey()), str(registry_rpc.blockhash), payload.memo())
     else:
@@ -294,8 +369,13 @@ def test_bundle_reveal(
     response = TestClient(create_app(clock=lambda: NOW)).post(f"{URL}/verify", json=reveal)
     assert response.status_code == HTTPStatus.OK, response.text
     result = response.json()
-    expected = dict.fromkeys(STEP_IDS, "pass")
-    expected["forward"] = "unknown"
+    expected = dict.fromkeys((*STEP_IDS, "revealed_specs", "revealed_journal"), "pass")
+    expected.update(journal="fail", spec_preimages="unknown", forward="unknown")
+    assert result["s15_verified"] is False
+    assert {step["label"] for step in result["steps"]} >= {
+        "Revealed specs match the payload",
+        "Revealed journal matches the commitment",
+    }
     if expected_failure:
         expected[expected_failure] = "fail"
     if part == "payload":
@@ -304,12 +384,46 @@ def test_bundle_reveal(
     else:
         assert result["records"][0]["signature"] == str(tx.signatures[0])
     if part == "unknown commit":
-        expected["semantics"] = "unknown"
+        expected.update(semantics="unknown", journal="unknown", spec_preimages="unknown")
     if part == "pre-freeze":
-        assert "not the frozen v1 semantics" in result["steps"][4]["detail"]
+        assert "not the frozen v1 semantics" in next(
+            step["detail"] for step in result["steps"] if step["id"] == "semantics"
+        )
     assert {step["id"]: step["status"] for step in result["steps"]} == expected
-    assert tuple(step["id"] for step in result["steps"]) == STEP_IDS
     assert "sendTransaction" not in registry_rpc.methods
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_revealed_batch_requires_committed_journal_and_preimages(
+    registry_rpc: RegistryRpcMock,
+    committed: bool,
+) -> None:
+    batch = RegistrationPayload.from_json((ROOT / "registry/batch-2.json").read_bytes())
+    assert batch.journal_head is not None
+    entries = json.loads((ROOT / f"registry/journals/{batch.journal_head}.json").read_bytes())
+    wanted = {row["spec_sha256"] for row in entries}
+    specs = registry_provenance.committed_spec_preimages(batch.git_commit, wanted, cwd=ROOT)
+    payload = batch if committed else replace(batch, git_commit=PUBLISHED.git_commit)
+    key = Keypair()
+    tx = Transaction.from_bytes(
+        bootstrap.build_unsigned_registration(str(key.pubkey()), str(registry_rpc.blockhash), payload.memo())
+    )
+    tx.sign([key], registry_rpc.blockhash)
+    registry_rpc.transactions.append(tx)
+    response = TestClient(create_app(clock=lambda: NOW)).post(
+        f"{URL}/verify",
+        json={
+            "payload": json.loads(payload.canonical_bytes()),
+            "specs": [json.loads(specs[digest]) for digest in payload.specs],
+            "journal": {"entries": entries, "specs": {digest: json.loads(raw) for digest, raw in specs.items()}},
+        },
+    )
+    assert response.status_code == HTTPStatus.OK, response.text
+    result = response.json()
+    steps = {step["id"]: step["status"] for step in result["steps"]}
+    assert steps["revealed_specs"] == steps["revealed_journal"] == "pass"
+    assert steps["journal"] == steps["spec_preimages"] == ("pass" if committed else "fail")
+    assert result["s15_verified"] is committed
 
 
 def test_published_batch_verification(registry_rpc: RegistryRpcMock) -> None:
@@ -334,16 +448,75 @@ def test_published_batch_verification(registry_rpc: RegistryRpcMock) -> None:
     assert records[1]["duplicate_of"] == first
     assert records[0]["published"] == {"batch": "batch-1", "verification": "verified", "reason": None}
     assert [step["status"] for step in result["steps"]] == ["pass"] * 7 + ["unknown"]
+    assert result["s15_verified"] is True
+    assert result["steps"][-1]["detail"].startswith("No forward result has been published")
     assert "2026-12-13 00:00:00 UTC" in result["steps"][-1]["detail"]
     assert client.get(f"{URL}/{'A' * 64}").status_code == HTTPStatus.UNPROCESSABLE_ENTITY
     assert client.get(f"{URL}/{'0' * 64}").status_code == HTTPStatus.NOT_FOUND
     assert "sendTransaction" not in registry_rpc.methods
 
 
+def test_index_identifies_exact_batch_2_publication_without_extra_rpc(
+    registry_rpc: RegistryRpcMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(registry_browser, "_PAYLOADS", tmp_path)
+    batch = replace(PUBLISHED, batch="batch-2")
+    payer = Keypair()
+    tx = Transaction.from_bytes(
+        bootstrap.build_unsigned_registration(str(payer.pubkey()), str(registry_rpc.blockhash), batch.memo())
+    )
+    tx.sign([payer], registry_rpc.blockhash)
+    registry_rpc.transactions.append(tx)
+    client = TestClient(create_app(clock=lambda: NOW))
+
+    (tmp_path / "other.json").write_bytes(batch.canonical_bytes())
+    index = client.get(URL).json()
+    assert index["batch_2"] is None
+    assert index["records"][0]["memo_hash"] == batch.sha256()
+    calls = registry_rpc.methods.copy()
+
+    (tmp_path / "batch-2.json").write_bytes(batch.canonical_bytes() + b"\n")
+    assert client.get(URL).json()["batch_2"] is None
+
+    (tmp_path / "batch-2.json").write_bytes(batch.canonical_bytes())
+    index = client.get(URL).json()
+    assert index["batch_2"] == {
+        "payload_sha256": batch.sha256(),
+        "report_at": batch.report_at,
+        "journal_head": batch.journal_head,
+        "n_trials": batch.n_trials,
+        "specs": list(batch.specs),
+        "index_complete": True,
+    }
+    assert index["records"][0]["signature"] == str(tx.signatures[0])
+    assert registry_rpc.methods == calls
+
+
 def finish_refresh(cache: registry_cache.RegistryCache) -> None:
     flight = cache._flight
     if flight is not None:
         flight.result(timeout=5)
+
+
+def test_batch_2_absence_requires_activation_history(
+    registry_rpc: RegistryRpcMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(registry_browser, "_PAYLOADS", tmp_path)
+    batch = replace(PUBLISHED, batch="batch-2")
+    (tmp_path / "batch-2.json").write_bytes(batch.canonical_bytes())
+    for first_available in (0, REGISTRY_ACTIVATION_SLOT + 1):
+        registry_rpc.first_available_block = first_available
+        index = TestClient(create_app(clock=lambda: NOW)).get(URL).json()
+        assert index["records"] == []
+        assert index["batch_2"]["index_complete"] is (first_available == 0)
+
+
+def _with_flags(index: dict[str, Any], **flags: bool) -> dict[str, Any]:
+    """Expect the same index view with new freshness flags; batch-2 finality needs a fresh, complete index."""
+    view = index | flags
+    if index["batch_2"] is not None and any(flags.values()):
+        view["batch_2"] = index["batch_2"] | {"index_complete": False}
+    return view
 
 
 def test_registry_index_ttl_and_stale_fallback(registry_rpc: RegistryRpcMock, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -376,20 +549,20 @@ def test_registry_index_ttl_and_stale_fallback(registry_rpc: RegistryRpcMock, mo
     monkeypatch.setattr(bootstrap, "solana_registry_chain", slow_chain)
     now += 1
     try:
-        assert client.get(URL).json() == first | {"refreshing": True}
+        assert client.get(URL).json() == _with_flags(first, refreshing=True)
         assert scanning.wait(5)
         lookup = client.get(f"{URL}/{'0' * 64}")
         assert lookup.status_code == HTTPStatus.SERVICE_UNAVAILABLE
         assert lookup.headers["Retry-After"]
-        assert client.get(URL).json() == first | {"refreshing": True}
+        assert client.get(URL).json() == _with_flags(first, refreshing=True)
     finally:
         release.set()
     finish_refresh(app.state.registry_cache)
-    assert client.get(URL).json() == first | {"stale": True}
+    assert client.get(URL).json() == _with_flags(first, stale=True)
     assert client.get(f"{URL}/{'0' * 64}").status_code == HTTPStatus.SERVICE_UNAVAILABLE
     assert registry_rpc.methods == ["getGenesisHash"]
     now = NOW + 600
-    assert client.get(URL).json() == first | {"refreshing": True}
+    assert client.get(URL).json() == _with_flags(first, refreshing=True)
     finish_refresh(app.state.registry_cache)
     now += 1
     failure = client.get(URL)
@@ -477,8 +650,9 @@ def test_registry_index_shares_one_inflight_scan(
         assert first.result().status_code == second.result().status_code == HTTPStatus.OK
         if waiter == "reader":
             assert first.result().json() == second.result().json()
-    assert registry_rpc.methods.count("getFirstAvailableBlock") == 1
-    assert registry_rpc.methods.count("getSignaturesForAddress") == 1
+    expected_checks = 1 if waiter == "reader" else 2
+    assert registry_rpc.methods.count("getFirstAvailableBlock") == expected_checks
+    assert registry_rpc.methods.count("getSignaturesForAddress") == expected_checks
 
 
 @pytest.mark.usefixtures("clean_build")
@@ -486,9 +660,12 @@ def test_preparations_populate_and_reuse_index(registry_rpc: RegistryRpcMock, su
     client = TestClient(create_app(clock=lambda: NOW))
     assert client.post(f"{URL}/payload", json=submission).status_code == HTTPStatus.OK
     assert client.post(f"{URL}/payload", json=submission).status_code == HTTPStatus.OK
+    index_scan_and_two_preflight_checks = 3
+    assert registry_rpc.methods.count("getFirstAvailableBlock") == index_scan_and_two_preflight_checks
+    assert registry_rpc.methods.count("getSignaturesForAddress") == index_scan_and_two_preflight_checks
+    registry_rpc.methods.clear()
     assert client.get(URL).status_code == HTTPStatus.OK
-    assert registry_rpc.methods.count("getFirstAvailableBlock") == 1
-    assert registry_rpc.methods.count("getSignaturesForAddress") == 1
+    assert not registry_rpc.methods
 
 
 def test_reveal_payload_spec_limit_checked_before_index(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -557,9 +734,12 @@ def test_warm_registry_and_status_reuse_git_checks(
 
 
 def test_published_pre_freeze_manifest_fails(
-    registry_rpc: RegistryRpcMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    registry_rpc: RegistryRpcMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pre_freeze_revision: tuple[Path, str, dict[str, str]],
 ) -> None:
-    commit, manifest = bootstrap.frozen_manifest("64dda6b", cwd=ROOT)
+    _, commit, manifest = pre_freeze_revision
     payload = replace(PUBLISHED, batch="pre-freeze", git_commit=commit, semantics=manifest)
     (tmp_path / "pre-freeze.json").write_bytes(payload.canonical_bytes())
     monkeypatch.setattr(registry_browser, "_PAYLOADS", tmp_path)
@@ -576,8 +756,90 @@ def test_published_pre_freeze_manifest_fails(
     assert result["records"][0]["published"]["verification"] == "provenance-unverified"
 
 
+@pytest.mark.parametrize("supplied", [False, True])
+def test_shared_provenance_rejects_an_earlier_semantics_manifest(
+    pre_freeze_revision: tuple[Path, str, dict[str, str]],
+    supplied: bool,
+) -> None:
+    repo, commit, manifest = pre_freeze_revision
+    payload = replace(PUBLISHED, batch="pre-freeze", git_commit=commit, semantics=manifest)
+    with pytest.raises(ValueError, match="frozen v1"):
+        registry_provenance.verify_provenance(payload, manifest if supplied else None, cwd=repo)
+
+
+def test_journal_anchor_rejects_pre_freeze_manifest(
+    pre_freeze_revision: tuple[Path, str, dict[str, str]],
+    registry_rpc: RegistryRpcMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, commit, manifest = pre_freeze_revision
+    head = _pre_freeze_entries()[-1].entry_hash
+    payload = replace(PUBLISHED, batch="pre-freeze-anchor", git_commit=commit, semantics=manifest, journal_head=head)
+    monkeypatch.setattr(registry_provenance, "_CHECKOUT", repo)
+    monkeypatch.setattr(bootstrap, "registered_payload_blobs", lambda: iter((payload.canonical_bytes(),)))
+    payer = Keypair()
+    tx = Transaction.from_bytes(
+        bootstrap.build_unsigned_registration(str(payer.pubkey()), str(registry_rpc.blockhash), payload.memo())
+    )
+    tx.sign([payer], registry_rpc.blockhash)
+    registry_rpc.transactions.append(tx)
+    anchor = registry_provenance.journal_anchor(head)
+    assert (anchor.label, anchor.reason) == ("self_reported", "registration_unverified")
+    assert not registry_rpc.methods
+
+
+def test_published_provenance_retries_after_git_becomes_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = replace(PUBLISHED, batch="retry-git-objects")
+    frozen_manifest = bootstrap.frozen_manifest
+
+    def missing_commit(*_args: str, **_kwargs: Path) -> tuple[str, dict[str, str]]:
+        raise bootstrap.GitCommitUnavailableError("missing commit")
+
+    monkeypatch.setattr(bootstrap, "frozen_manifest", missing_commit)
+    assert registry_verification._published_provenance(payload).semantics["status"] == "unknown"
+    monkeypatch.setattr(bootstrap, "frozen_manifest", frozen_manifest)
+    assert registry_verification._published_provenance(payload).semantics["status"] == "pass"
+
+
+@pytest.mark.parametrize("missing_body", [False, True])
 @pytest.mark.usefixtures("clean_build")
-def test_preparation_does_not_wait_for_two_scans(registry_rpc: RegistryRpcMock, submission: dict[str, Any]) -> None:
+def test_preparation_rechecks_new_finalized_signatures(
+    registry_rpc: RegistryRpcMock,
+    submission: dict[str, Any],
+    missing_body: bool,
+) -> None:
+    payer = Keypair()
+    submission["payer"] = str(payer.pubkey())
+    now = NOW
+    client = TestClient(create_app(clock=lambda: now))
+    # Keep one unrelated, already checked transaction in the cached snapshot.
+    other = replace(PUBLISHED, batch="other")
+    tx = Transaction.from_bytes(
+        bootstrap.build_unsigned_registration(str(payer.pubkey()), str(registry_rpc.blockhash), other.memo())
+    )
+    tx.sign([payer], registry_rpc.blockhash)
+    registry_rpc.transactions.append(tx)
+    first = client.post(f"{URL}/payload", json=submission)
+    assert first.status_code == HTTPStatus.OK
+    tx = Transaction.from_bytes(b64decode(first.json()["transaction_base64"]))
+    tx.sign([payer], registry_rpc.blockhash)
+    if missing_body:
+        registry_rpc.newer_signatures.append(str(tx.signatures[0]))
+    else:
+        registry_rpc.transactions.append(tx)
+    now += 20
+    registry_rpc.methods.clear()
+    response = client.post(f"{URL}/payload", json=submission)
+    assert response.status_code == (HTTPStatus.SERVICE_UNAVAILABLE if missing_body else HTTPStatus.CONFLICT)
+    assert registry_rpc.methods.count("getTransaction") == 1
+    assert "getLatestBlockhash" not in registry_rpc.methods
+    assert "transaction_base64" not in response.json()
+
+
+@pytest.mark.usefixtures("clean_build")
+def test_preparation_remains_unavailable_when_activation_history_is_pruned(
+    registry_rpc: RegistryRpcMock, submission: dict[str, Any]
+) -> None:
     registry_rpc.first_available_block = REGISTRY_ACTIVATION_SLOT + 1
     client = TestClient(create_app(clock=lambda: NOW))
     first = client.post(f"{URL}/payload", json=submission)
@@ -587,9 +849,8 @@ def test_preparation_does_not_wait_for_two_scans(registry_rpc: RegistryRpcMock, 
     assert "getLatestBlockhash" not in registry_rpc.methods
 
     registry_rpc.methods.clear()
-    assert client.post(f"{URL}/payload", json=submission).status_code == HTTPStatus.OK
-    assert registry_rpc.methods.count("getSignaturesForAddress") == 1
-    assert "getFirstAvailableBlock" not in registry_rpc.methods
+    assert client.post(f"{URL}/payload", json=submission).status_code == HTTPStatus.SERVICE_UNAVAILABLE
+    assert "getLatestBlockhash" not in registry_rpc.methods
     assert client.get(f"{URL}/{'f' * 64}").status_code == HTTPStatus.SERVICE_UNAVAILABLE
 
 
@@ -597,7 +858,6 @@ def test_preparation_does_not_wait_for_two_scans(registry_rpc: RegistryRpcMock, 
 def test_legacy_unsigned_works_with_lab_flag_disabled(
     registry_rpc: RegistryRpcMock, monkeypatch: pytest.MonkeyPatch, publication: str, submission: dict[str, Any]
 ) -> None:
-    monkeypatch.chdir(ROOT)
     monkeypatch.setenv("PLACEBO_WALLET_REGISTRATION", "false")
     client = TestClient(create_app(clock=lambda: NOW))
     selected = ROOT / ("registry/batch-1.json" if publication == "batch-1" else "web/spike/demo-payload.json")
@@ -608,3 +868,23 @@ def test_legacy_unsigned_works_with_lab_flag_disabled(
     assert response.json()["demo"] is (publication == "demo")
     assert client.get("/spike/").status_code == HTTPStatus.OK
     assert "sendTransaction" not in registry_rpc.methods
+
+
+def test_legacy_unsigned_rejects_unpublished_payload(
+    registry_rpc: RegistryRpcMock,
+    monkeypatch: pytest.MonkeyPatch,
+    submission: dict[str, Any],
+) -> None:
+    monkeypatch.setenv("PLACEBO_WALLET_REGISTRATION", "false")
+    payload = replace(PUBLISHED, batch="unpublished-user-label")
+    client = TestClient(create_app(clock=lambda: NOW))
+    response = client.post(
+        f"{URL}/unsigned",
+        json={
+            "payer": submission["payer"],
+            "payload": json.loads(payload.canonical_bytes()),
+        },
+    )
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert "/api/registry/payload" in response.json()["detail"]
+    assert not registry_rpc.methods

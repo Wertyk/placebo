@@ -16,6 +16,7 @@ from solders.signature import Signature
 from solders.system_program import ID, TransferParams, transfer
 from solders.transaction import Transaction
 
+from placebo import bootstrap
 from placebo.application.ports_registry import WalletInstruction
 from placebo.domain.registry.payload import MEMO_PROGRAM_ADDRESS, REGISTRY_ADDRESS, RegistrationPayload
 from placebo.interfaces.http.app import create_app
@@ -150,6 +151,8 @@ def test_status_waits_for_finality(client: TestClient, registry_rpc: RegistryRpc
     assert response.json()["finalized"] is False
     assert response.json()["registration"] is False
     assert response.json()["block_time"] is None
+    assert response.json()["fee_lamports"] is None
+    assert response.json()["payer"] is None
     assert response.json()["provenance"]["commitment"] == "finalized"
     assert "blockhash_commitment" not in response.json()["provenance"]
     assert registry_rpc.methods == ["getGenesisHash", "getTransaction"]
@@ -202,6 +205,8 @@ def test_status_parses_finalized_transaction(
     assert result["finalized"] is True
     assert result["block_time"] == BLOCK_TIME
     assert result["slot"] == SLOT
+    assert result["fee_lamports"] == registry_rpc.transaction_fee
+    assert result["payer"] == str(payer)
     valid = kind in {"valid", "phantom"}
     assert result["registration"] is valid
     assert result["failed"] is (kind == "failed")
@@ -221,7 +226,7 @@ def test_serves_spike_and_local_esm(client: TestClient, registry_rpc: RegistryRp
 
 
 @pytest.mark.parametrize("batch", ["batch-1", "DEMO-phantom-spike"])
-def test_unsigned_requires_provenance_for_any_payload_other_than_bundled_demo(
+def test_unsigned_rejects_modified_publication_payloads(
     client: TestClient, registry_rpc: RegistryRpcMock, payload: RegistrationPayload, batch: str
 ) -> None:
     forged = replace(payload, batch=batch, git_commit="a" * 40)
@@ -229,5 +234,16 @@ def test_unsigned_requires_provenance_for_any_payload_other_than_bundled_demo(
         UNSIGNED_URL, json={"payer": str(PAYER.pubkey()), "payload": json.loads(forged.canonical_bytes())}
     )
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
-    assert "provenance" in response.json()["detail"]
+    assert "/api/registry/payload" in response.json()["detail"]
     assert not registry_rpc.methods
+
+
+def test_default_app_paths_are_isolated_from_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def list_cohorts(directory: Path, **_kwargs: object) -> tuple[()]:
+        assert directory.resolve() == tmp_path / ".cache/cohorts"
+        return ()
+
+    monkeypatch.setattr(bootstrap, "read_cohort_summaries", list_cohorts)
+    client = TestClient(create_app())
+    assert client.get("/api/status").status_code == HTTPStatus.OK
+    assert Path("demo/recorded-run.json").resolve() == tmp_path / "demo/recorded-run.json"

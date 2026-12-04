@@ -5,7 +5,7 @@ import pytest
 
 from placebo.application.ports_onchain import OnchainReadError
 from placebo.application.ports_registry import MemoV2, RegistrySignature, RegistryTransaction, SystemTransfer
-from placebo.application.use_cases.read_registry import read_registry
+from placebo.application.use_cases.read_registry import read_registry, require_unregistered
 from placebo.domain.registry.payload import REGISTRY_ADDRESS, memo_text
 
 BLOCK_TIME = 1796227470
@@ -218,3 +218,15 @@ def test_pre_activation_transactions_cannot_register() -> None:
     report = read_registry(Registry())
     assert [record.signature for record in report.authoritative_records] == ["earliest"]
     assert [issue.signature for issue in report.issues] == ["before-activation"]
+
+
+@pytest.mark.parametrize("first_block", [None, ACTIVATION + 1])
+def test_duplicate_check_requires_activation_history(first_block: int | None) -> None:
+    class PrunedRegistry(DuplicateRegistryStub):
+        def first_available_block(self) -> int:
+            if first_block is None:
+                raise OnchainReadError("activation history is unavailable")
+            return first_block
+
+    with pytest.raises(OnchainReadError):
+        require_unregistered(PrunedRegistry(), "f" * 64)

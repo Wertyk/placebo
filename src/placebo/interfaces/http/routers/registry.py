@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
 
 from placebo import bootstrap
+from placebo.application.ports_onchain import OnchainReadError
 from placebo.application.ports_registry import REGISTRATION_BLOCKHASH_COMMITMENT
 from placebo.application.use_cases.read_registry import RegistrationAlreadyFinalizedError, registration_record
 from placebo.domain.registry.payload import InvalidRegistrationWindowError, RegistrationPayload
@@ -15,10 +16,13 @@ from placebo.interfaces.http.envelope import api_provenance
 from placebo.interfaces.http.limits import MAX_REGISTRY_BYTES
 from placebo.interfaces.http.rate_limit import rate_limit
 from placebo.interfaces.http.request_body import read_json
+from placebo.interfaces.published_registry import load_published_payloads
 from placebo.interfaces.registry_provenance import verify_provenance
 
 router = APIRouter()
-_DEMO_PAYLOAD = Path(__file__).resolve().parents[5] / "web" / "spike" / "demo-payload.json"
+_CHECKOUT = Path(__file__).resolve().parents[5]
+_DEMO_PAYLOAD = _CHECKOUT / "web" / "spike" / "demo-payload.json"
+_PUBLISHED_PAYLOADS = _CHECKOUT / "registry"
 
 
 def registry_envelope(request: Request, *, preparing: bool = False) -> dict[str, object]:
@@ -41,11 +45,16 @@ async def _registration_request(request: Request) -> tuple[str, RegistrationPayl
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Invalid registration payload or request.") from None
 
 
-def _verify_wallet_provenance(payload: RegistrationPayload) -> bool:
-    demo = payload.canonical_bytes() == _DEMO_PAYLOAD.read_bytes()
-    if not demo:
-        verify_provenance(payload)
-    return demo
+def _verify_wallet_provenance(payload: RegistrationPayload) -> bool | None:
+    canonical = payload.canonical_bytes()
+    if canonical == _DEMO_PAYLOAD.read_bytes():
+        return True
+    publications, _ = load_published_payloads(_PUBLISHED_PAYLOADS)
+    published = publications.get(payload.sha256())
+    if published is None or canonical != published.canonical_bytes():
+        return None
+    verify_provenance(payload, cwd=_PUBLISHED_PAYLOADS.parent)
+    return False
 
 
 @router.post("/registry/unsigned", dependencies=[Depends(rate_limit("registry_unsigned"))])
@@ -55,12 +64,24 @@ async def unsigned_registration(request: Request) -> dict[str, object]:
         demo = await run_in_threadpool(_verify_wallet_provenance, payload)
     except OSError, ValueError:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unverified registration provenance.") from None
+    if demo is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "This route accepts only the DEMO or an exact published registration. "
+            "Use /api/registry/payload for custom registrations.",
+        )
     try:
         prepared = await run_in_threadpool(
             bootstrap.prepare_wallet_registration, payload, payer, reject_duplicates=not demo
         )
     except RegistrationAlreadyFinalizedError as error:
         raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from None
+    except OnchainReadError:
+        if demo:
+            raise
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "The finalized registry check is unavailable."
+        ) from None
     except InvalidRegistrationWindowError as error:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(error)) from None
     except ValueError:
@@ -95,6 +116,8 @@ def registration_status(request: Request, signature: str) -> dict[str, object]:
         "finalized": transaction is not None,
         "block_time": transaction.block_time if transaction is not None else None,
         "slot": transaction.slot if transaction is not None else None,
+        "fee_lamports": transaction.fee_lamports if transaction is not None else None,
+        "payer": transaction.payer if transaction is not None else None,
         "failed": transaction.failed if transaction is not None else None,
         "registration": digest is not None,
         "payload_sha256": digest,

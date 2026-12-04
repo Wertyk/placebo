@@ -21,6 +21,7 @@ from placebo.interfaces.http.rate_limit import DEFAULT_RATES, TokenBuckets
 from placebo.interfaces.http.registry_cache import RegistryCache
 from placebo.interfaces.http.routers import registry, registry_browser
 from placebo.interfaces.http.routers.lab import lab_router
+from placebo.interfaces.http.routers.search import CHECKOUT_SEARCH, search_router
 from placebo.interfaces.http.run_store import RunStore
 
 _WEB = Path(__file__).resolve().parents[4] / "web"
@@ -40,6 +41,7 @@ def create_app(
     *,
     cohort_dir: Path = Path(".cache/cohorts"),
     demo_path: Path = Path("demo/recorded-run.json"),
+    search_path: Path = CHECKOUT_SEARCH,
     clock: Callable[[], float] = time,
     limits: Limits | None = None,
 ) -> FastAPI:
@@ -86,6 +88,7 @@ def create_app(
     application.include_router(registry.router, prefix="/api")
     application.include_router(registry_browser.router, prefix="/api")
     application.include_router(lab_router(cohort_dir, demo_path, clock, limits, store), prefix="/api")
+    application.include_router(search_router(search_path), prefix="/api")
     application.mount("/", StaticFiles(directory=_WEB, html=True), name="web")
     return application
 

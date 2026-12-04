@@ -20,7 +20,7 @@ from placebo.interfaces.spec_input import parse_spec_json
 
 ROOT = Path(__file__).resolve().parents[4]
 
-NODE_TESTS = ("test_web_journal.cjs", "test_web_registry_core.cjs")
+NODE_TESTS = ("test_web_journal.cjs", "test_web_registry_core.cjs", "test_web_design.cjs")
 
 
 @pytest.fixture
@@ -68,7 +68,7 @@ def test_browser_modules_under_node(filename: str, registration_fixture: Path) -
     if node is None:
         pytest.skip("node is not installed")
     completed = subprocess.run(  # noqa: S603
-        [node, "--test", str(Path(__file__).with_name(filename))],
+        [node, "--experimental-vm-modules", "--test", str(Path(__file__).with_name(filename))],
         env={**environ, "PLACEBO_REGISTRATION_FIXTURE": str(registration_fixture)},
         capture_output=True,
         text=True,

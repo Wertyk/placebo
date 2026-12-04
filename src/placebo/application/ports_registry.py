@@ -52,6 +52,7 @@ class RegistryTransaction:
     # Unknown instructions retain their position as None.
     instructions: tuple[RegistryInstruction, ...] = ()
     failed: bool = False
+    fee_lamports: int | None = None
 
 
 class RegistryChain(Protocol):

@@ -98,7 +98,13 @@ def test_finalized_public_memo_and_transfer_from_original_rpc_response() -> None
 
 
 @pytest.mark.parametrize("use_lookup_table", [True, False], ids=["v0-lookup", "v1"])
-def test_h2_reader_preserves_the_registration_pair_in_versioned_messages(*, use_lookup_table: bool) -> None:
+@pytest.mark.parametrize(
+    ("fee", "expected_fee"),
+    [(5000, 5000), (0, 0), (None, None), ("5000", None), (-1, None), (True, None), (2**64, None)],
+)
+def test_h2_reader_preserves_the_registration_pair_in_versioned_messages(
+    *, use_lookup_table: bool, fee: object, expected_fee: int | None
+) -> None:
     payer = Keypair()
     registry = Pubkey.from_string(REGISTRY_ADDRESS)
     memo = memo_text("a" * 64)
@@ -107,7 +113,7 @@ def test_h2_reader_preserves_the_registration_pair_in_versioned_messages(*, use_
         transfer(TransferParams(from_pubkey=payer.pubkey(), to_pubkey=registry, lamports=0)),
     ]
     blockhash = Hash.new_unique()
-    meta = {"err": None}
+    meta = {"err": None, "fee": fee}
     if use_lookup_table:
         table = AddressLookupTableAccount(Pubkey.new_unique(), [registry])
         message = MessageV0.try_compile(payer.pubkey(), instructions, [table], blockhash)
@@ -123,4 +129,6 @@ def test_h2_reader_preserves_the_registration_pair_in_versioned_messages(*, use_
         "blockTime": 1796217585,
         "meta": meta,
     }
-    assert registration_record(decode_registry_transaction(result, signature=signature)).memo == memo
+    decoded = decode_registry_transaction(result, signature=signature)
+    assert registration_record(decoded).memo == memo
+    assert decoded.fee_lamports == expected_fee

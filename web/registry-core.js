@@ -352,17 +352,14 @@ export async function checkDetailBytes(detail, expected, bundle = null) {
 }
 
 function decodeBundles(raw) {
-  try {
-    const bundles = JSON.parse(raw ?? "[]");
-    return Array.isArray(bundles) ? bundles.filter(validBundle) : [];
-  } catch {
-    return [];
-  }
+  const bundles = JSON.parse(raw ?? "[]");
+  if (!Array.isArray(bundles)) throw new Error("Expected an array of registration bundles.");
+  return bundles;
 }
 
 export function readBundles(storage) {
   try {
-    return decodeBundles((storage ?? globalThis.localStorage).getItem(BUNDLE_KEY));
+    return decodeBundles((storage ?? globalThis.localStorage).getItem(BUNDLE_KEY)).filter(validBundle);
   } catch {
     return [];
   }
@@ -370,12 +367,19 @@ export function readBundles(storage) {
 
 async function updateBundles(storage, update) {
   const mutate = () => {
-    let target, existing;
+    let target, raw;
     try {
       target = storage ?? globalThis.localStorage;
-      existing = decodeBundles(target.getItem(BUNDLE_KEY));
+      raw = target.getItem(BUNDLE_KEY);
     } catch {
       throw new Error("Registration bundles could not be saved in this browser.");
+    }
+    let existing;
+    try {
+      existing = decodeBundles(raw);
+      if (!existing.every(validBundle)) throw new Error("Invalid stored entry.");
+    } catch {
+      throw new Error("Stored registration bundles need recovery before they can be changed.");
     }
     const next = update(existing);
     try {

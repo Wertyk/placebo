@@ -25,6 +25,7 @@ class RegistryRpcMock:
         self.methods: list[str] = []
         self.blockhash = Hash.new_unique()
         self.last_valid_block_height = 431355322
+        self.transaction_fee = 5000
         self.transaction_error: object = None
         self.transaction_block_time = BLOCK_TIME
         self.index_error: object = None
@@ -97,7 +98,7 @@ class RegistryRpcMock:
                 return {
                     "blockTime": self.transaction_block_time,
                     "slot": SLOT,
-                    "meta": {"err": self.transaction_error},
+                    "meta": {"err": self.transaction_error, "fee": self.transaction_fee},
                     "transaction": [b64encode(bytes(tx)).decode("ascii"), "base64"],
                 }
             case _:

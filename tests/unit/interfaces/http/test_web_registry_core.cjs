@@ -82,7 +82,7 @@ test("unknown wallet approval errors use a bounded plain-text excerpt when avail
 test("lab and spike error paragraphs have styles to wrap unbroken wallet text", () => {
   const webText = file => readFileSync(path.resolve(__dirname, "../../../../web", file), "utf8");
   for (const [page, paragraph, stylesheet, selector] of [
-    ["index.html", /<p class="error"[^>]*x-text="registrationError"/, "app.css", ".error"],
+    ["lab.html", /<p class="error"[^>]*x-text="registrationError"/, "app.css", ".error"],
     ["spike/index.html", /<p id="status"/, "spike/app.css", "#status"],
   ]) {
     assert.match(webText(page), paragraph);
@@ -264,7 +264,7 @@ test("signature encoding preserves leading zeroes and rejects unavailable or inv
 test("bundle storage refuses to evict, updates signatures, and removes only the downloaded copy", async t => {
   setGlobal(t, "navigator", {});
   const { BUNDLE_KEY, BUNDLE_LIMIT, createBundle, readBundles, removeBundle, saveBundle } = await core;
-  let value = "invalid JSON";
+  let value = null;
   const storage = {
     getItem(key) { assert.equal(key, BUNDLE_KEY); return value; },
     setItem(key, text) { assert.equal(key, BUNDLE_KEY); value = text; },
@@ -295,6 +295,38 @@ test("bundle storage refuses to evict, updates signatures, and removes only the 
   const blocked = { get getItem() { throw new Error("storage blocked"); } };
   assert.deepEqual(readBundles(blocked), []);
   await assert.rejects(saveBundle(signed, blocked), /could not be saved/i);
+});
+
+test("bundle mutations preserve all stored bytes when a sibling needs recovery", async t => {
+  setGlobal(t, "navigator", {});
+  const { createBundle, removeBundle, saveBundle } = await core;
+  const data = prepared();
+  const valid = createBundle(data, data.journal);
+  const next = { ...valid, payload: valid.payload.replace(/"batch":"[^"]+"/, '"batch":"next"') };
+  const sibling = { ...next, signature: "invalid" };
+  for (const original of [JSON.stringify([valid, sibling], null, 2), "invalid JSON"]) {
+    let value = original;
+    const storage = { getItem: () => value, setItem: (_key, text) => { value = text; } };
+    await assert.rejects(saveBundle(next, storage), /recovery/i);
+    assert.equal(value, original);
+    await assert.rejects(removeBundle(valid, storage), /recovery/i);
+    assert.equal(value, original);
+  }
+});
+
+test("a locally saved digest is only Yours when its signature matches", async () => {
+  const { registryPage } = await moduleAt("registry.js");
+  const { createBundle } = await core;
+  const data = prepared();
+  const hash = data.payload_sha256;
+  const page = registryPage();
+  const signature = "1".repeat(63) + "2";
+  page.index = { records: [{ signature, memo_hash: hash, payer: fixture.payer }] };
+  for (const [saved, badge] of [[null, "Bundle saved locally"], ["1".repeat(63) + "3", "Bundle saved locally"],
+    [signature, "Yours · saved bundle"]]) {
+    page.stored = [{ hash, bundle: { ...createBundle(data, data.journal), signature: saved } }];
+    assert.equal(page.recordRows[0].badge, badge);
+  }
 });
 
 test("cross-tab saves and removals serialize with the same Web Lock", async t => {
@@ -339,8 +371,14 @@ test("opening a saved registration is read-only and revealing takes an explicit 
   const bundle = createBundle(data, data.journal);
   const hash = data.payload_sha256;
   const record = { memo_hash: hash, published: { batch: "batch-1", verification: "verified" } };
+  const cutoff = JSON.parse(data.canonical_payload).t_end * 1000;
+  let now = cutoff - 1000;
+  t.mock.method(Date, "now", () => now);
+  const required = ["onchain_memo", "payload_hash", "spec_preimages", "journal", "semantics",
+    "canonicalizer", "before_t_end"];
+  const steps = [...required.map(id => ({ id, status: "pass" })), { id: "forward", status: "unknown" }];
   const chainDetail = { payload: null, payload_sha256: hash, spec_preimages: {}, records: [record],
-    steps: [{ id: "forward", detail: "server cutoff", status: "unknown" }] };
+    steps };
   const calls = [];
   let serverDetail = chainDetail;
   setGlobal(t, "fetch", async (url, options) => {
@@ -367,13 +405,32 @@ test("opening a saved registration is read-only and revealing takes an explicit 
     body: JSON.stringify(revealBundle(bundle)) });
   assert.equal(page.detail.batch, "unverified");
   assert.equal(page.detail.cutoff, "unverified");
-  assert.equal(page.detail.steps.find(step => step.id === "forward").detail, "unverified");
+  assert.match(page.detail.steps.find(step => step.id === "forward").detail, /^No forward result has been published/);
 
   serverDetail = { ...chainDetail, payload: data.canonical_payload, spec_preimages: data.spec_preimages };
   await page.importBundle({ target: { files: [new Blob([JSON.stringify(bundle)])] } });
   assert.equal(calls.at(-1).method, "POST");
   assert.equal(page.detail.batch, fixture.label);
-  assert.match(page.detail.steps[0].detail, /^Pending until .* UTC$/);
+  const forward = () => page.detail.steps.find(step => step.id === "forward");
+  assert.match(forward().detail, /^No forward result has been published.*cutoff.* UTC/i);
+  assert.equal(page.detail.pending, true);
+
+  for (const id of required) {
+    serverDetail = { ...serverDetail, records: id === "onchain_memo" ? [] : [record],
+      steps: steps.map(step => step.id === id ? { ...step, status: "fail" } : step) };
+    await page.verifySelected();
+    assert.equal(page.detail.pending, false, id);
+    assert.equal(forward().status, "unknown");
+    assert.equal(page.detail.forwardStart, "");
+    assert.match(forward().detail, /^No forward result has been published/);
+  }
+  serverDetail = { ...serverDetail, records: [record], steps };
+  for (now of [cutoff, cutoff + 1000]) {
+    await page.verifySelected();
+    assert.equal(page.detail.pending, false);
+    assert.equal(forward().status, "unknown");
+    assert.match(forward().detail, /^No forward result has been published.*cutoff.* UTC/i);
+  }
 });
 
 test("saved bundle removal requires download and a separate confirmation", async t => {
@@ -399,7 +456,7 @@ test("saved bundle removal requires download and a separate confirmation", async
 });
 
 test("lab checks before prompting, prepares again after expiry and refuses to prepare at capacity", async t => {
-  const { registrationFields } = await moduleAt("registration.js");
+  const { strategyLab } = await moduleAt("app.js");
   const { getWallets } = await moduleAt("vendor/wallet-standard/app/index.js");
   const { BUNDLE_LIMIT, readBundles } = await core;
   const data = structuredClone(fixture.lab_prepared);
@@ -409,7 +466,19 @@ test("lab checks before prompting, prepares again after expiry and refuses to pr
   let stored;
   let preparations = 0;
   let prompts = 0;
+  let approve = false;
+  let finalizedPayer = "1".repeat(32);
+  const signature = new Uint8Array(64);
+  signature[63] = 2;
+  const expectedSignature = "1".repeat(63) + "3";
+  setGlobal(t, "fetch", async url => {
+    assert.equal(url, `/api/registry/${expectedSignature}/status`);
+    return { ok: true, json: async () => ({ finalized: true, failed: false, registration: true,
+      payload_sha256: retry.payload_sha256, payer: finalizedPayer,
+      slot: 477308917, block_time: 1796373388, fee_lamports: 5000 }) };
+  });
   let tick = false;
+  let changeJournal = false;
   setGlobal(t, "navigator", {});
   setGlobal(t, "localStorage", { getItem: () => stored, setItem: (_key, text) => { stored = text; } });
   const chain = "solana:mainnet";
@@ -424,18 +493,19 @@ test("lab checks before prompting, prepares again after expiry and refuses to pr
           prompts += 1;
           assert.equal(tick, true);
           assert.deepEqual(options, { preflightCommitment: "confirmed" });
-          assert.deepEqual(Buffer.from(transaction), expectedTransactions[prompts - 1]);
-          assert.equal(readBundles()[0].signature, null);
+          assert.deepEqual(Buffer.from(transaction), expectedTransactions[prompts === 1 ? 0 : 1]);
+          assert.equal(readBundles()[0].signature, prompts === 4 ? expectedSignature : null);
           if (prompts === 1) throw new Error("Error: Transaction simulation failed");
-          throw Object.assign(new Error("cancel"), { code: 4001 });
+          if (!approve) throw Object.assign(new Error("cancel"), { code: 4001 });
+          return [{ signature }];
         },
       },
     },
   });
   t.after(unregister);
   let server = { ...data, transaction_base64: "AA==" };
-  const lab = Object.defineProperties({
-    journal: data.journal, limits: {}, journalLocked: false,
+  const lab = Object.assign(strategyLab(), {
+    journal: data.journal,
     async prepareRegistration(body) {
       preparations += 1;
       assert.deepEqual(body.journal, data.journal);
@@ -443,10 +513,11 @@ test("lab checks before prompting, prepares again after expiry and refuses to pr
     },
     async $nextTick() {
       tick = true;
-      assert.match(this.registrationTransactionCheck, /Transaction checked in your browser: memo .*0-lamport/);
-      assert.match(this.registrationMessage, /approve .* within about a minute/i);
+      assert.equal(this.registrationMemo, server.memo);
+      assert.equal(this.registrationChecks.length, 6);
+      if (changeJournal) this.journal = { entries: [], specs: {} };
     },
-  }, Object.getOwnPropertyDescriptors(registrationFields()));
+  });
   lab.configureRegistration({ enabled: true });
   await lab.connectRegistrationWallet();
   lab.registrationLabel = JSON.parse(data.canonical_payload).batch;
@@ -461,6 +532,9 @@ test("lab checks before prompting, prepares again after expiry and refuses to pr
   server = data;
   lab.confirmMainnet = true;
   await lab.registerStrategy();
+  assert.equal(lab.registrationMemo, data.memo);
+  assert.equal(prompts, 0);
+  await lab.approveRegistration();
   assert.equal(lab.registrationError, expiredApproval);
   assert.equal(prompts, 1);
 
@@ -468,6 +542,7 @@ test("lab checks before prompting, prepares again after expiry and refuses to pr
   tick = false;
   lab.confirmMainnet = true;
   await lab.registerStrategy();
+  await lab.approveRegistration();
   assert.equal(lab.registrationError, cancelledApproval);
   assert.equal(preparations, 3);
   assert.equal(prompts, 2);
@@ -475,17 +550,48 @@ test("lab checks before prompting, prepares again after expiry and refuses to pr
   const [saved] = readBundles();
   assert.deepEqual(saved.journal, data.journal);
   assert.equal(saved.signature, null);
+  assert.equal(lab.registrationReceipt, null);
+
+  approve = true;
+  lab.confirmMainnet = true;
+  await lab.registerStrategy();
+  await lab.approveRegistration();
+  assert.match(lab.registrationError, /fee payer.*different/i);
+  assert.equal(lab.registrationReceipt, null);
+  assert.equal(lab.finalizedRegistration, "");
+
+  finalizedPayer = fixture.payer;
+  lab.confirmMainnet = true;
+  await lab.registerStrategy();
+  await lab.approveRegistration();
+  assert.equal(lab.registrationError, "");
+  assert.equal(lab.registrationReceipt.memo, retry.memo);
+  assert.equal(lab.registrationReceipt.slot, "477,308,917");
+  assert.match(lab.registrationReceipt.time, / UTC$/);
+  assert.equal(lab.registrationReceipt.fee, "0.000005 SOL");
+  assert.equal(lab.finalizedRegistration, `/registry.html?hash=${retry.payload_sha256}`);
+  assert.equal(readBundles()[0].signature, expectedSignature);
+
+  lab.confirmMainnet = true;
+  await lab.registerStrategy();
+  changeJournal = true;
+  await lab.approveRegistration();
+  assert.match(lab.registrationError, /journal changed/i);
+  assert.equal(prompts, 4);
+  lab.journal = data.journal;
+
   stored = JSON.stringify(Array.from({ length: BUNDLE_LIMIT }, (_, i) => ({
     ...saved, payload: saved.payload.replace('"browser-test"', `"batch-${i}"`),
   })));
   lab.confirmMainnet = true;
   await lab.registerStrategy();
-  assert.equal(preparations, 3);
-  assert.equal(prompts, 2);
+  assert.equal(preparations, 6);
+  assert.equal(prompts, 4);
   assert.match(lab.registrationError, /Download and remove/);
 });
 
-test("spike shows sanitized wallet error text and logs only a fixed failure message", async t => {
+for (const mode of ["wallet error", "wrong payer", "matching payer"]) {
+test(`spike verifies the finalized receipt or reports the error (${mode})`, async t => {
   const { getWallets } = await moduleAt("vendor/wallet-standard/app/index.js");
   const elements = new Map();
   const element = id => {
@@ -502,6 +608,11 @@ test("spike shows sanitized wallet error text and logs only a fixed failure mess
   const demo = readFileSync(path.resolve(__dirname, "../../../../web/spike/demo-payload.json"), "utf8");
   setGlobal(t, "fetch", async url => {
     if (url === "./demo-payload.json") return { ok: true, text: () => demo };
+    if (url.endsWith("/status")) return { ok: true, json: () => ({
+      finalized: true, registration: true, failed: false, block_time: 1796373388,
+      payer: mode === "matching payer" ? fixture.payer : "1".repeat(32),
+      payload_sha256: fixture.spike_prepared.payload_sha256,
+    }) };
     assert.equal(url, "/api/registry/unsigned");
     return { ok: true, json: () => fixture.spike_prepared };
   });
@@ -519,19 +630,29 @@ test("spike shows sanitized wallet error text and logs only a fixed failure mess
       [sign]: {
         supportedTransactionVersions: ["legacy"],
         async signAndSendTransaction() {
-          throw new Error(`Unexpected wallet reply <https://rpc.example/?api-key=${sentinel}>`);
+          if (mode === "wallet error") throw new Error(`Unexpected wallet reply <https://rpc.example/?api-key=${sentinel}>`);
+          return [{ signature: new Uint8Array(64).fill(1) }];
         },
       },
     },
   });
   t.after(unregister);
-  await moduleAt("spike/app.js");
+  const spike = pathToFileURL(path.resolve(__dirname, "../../../../web/spike/app.js"));
+  spike.searchParams.set("mode", mode);
+  await import(spike);
   await element("connect").listeners.click();
   element("confirm").checked = true;
   element("sign").textContent = "Sign and send on mainnet";
   await element("sign").listeners.click();
 
-  assert.match(element("status").textContent, new RegExp(`Unexpected wallet reply https://rpc\\.example/\\?api-key=${sentinel}$`));
-  assert.deepEqual(logs.at(-1), ["[Placebo spike] Wallet submission failed."]);
-  assert.ok(logs.flat().every(value => !String(value).includes(sentinel)));
+  if (mode === "wrong payer") {
+    assert.match(element("status").textContent, /different fee payer/i);
+  } else if (mode === "matching payer") {
+    assert.match(element("status").textContent, /^Finalized and parsed as the DEMO registration/);
+  } else {
+    assert.match(element("status").textContent, new RegExp(`Unexpected wallet reply https://rpc\\.example/\\?api-key=${sentinel}$`));
+    assert.deepEqual(logs.at(-1), ["[Placebo spike] Wallet submission failed."]);
+    assert.ok(logs.flat().every(value => !String(value).includes(sentinel)));
+  }
 });
+}

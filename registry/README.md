@@ -7,6 +7,7 @@ the chain and checks it against these files.
 | Batch | Payload sha256 | Report at (UTC) | Transaction | Slot | Block time (UTC) |
 |---|---|---|---|---|---|
 | `batch-1` | `1bc09db8adf7fe97d96697e368d5ef8fea945bd722cf1342a04c425c7615de93` | 2026-12-13 00:00 | [63WmHRzZ…b9rvBNB](https://solscan.io/tx/63WmHRzZiis411XF8RJQWZxPcxeuzWQDdHp2By8e4AT4NMy6QYKtMn8Fb2yDuyGKPpJsYzWc1b3CNorydb9rvBNB) | 476980423 | 2026-12-03 13:02:26 |
+| `batch-2` | `6dce9c2b9ddd5f73ae478e5ae95d71b828572bc19a5ddbb971bc78bf12ac9a60` | 2026-12-13 00:00 | [2HGqY2Ro…D3CC3p](https://solscan.io/tx/2HGqY2Rozt7baxEz9eyxur47iuihPPoBEFSLgHDEWvYFfK5BN8mxpk8J9LSKsW4f9eo6EsDpVZqRCvZbn5D3CC3p) | 477349226 | 2026-12-04 11:00:16 |
 
 `batch-1` commits four strategies from `specs/examples/` (`n_trials` = 4): the volume spike, the dip buy, the launch
 momentum and the control. The control signals on every graduate at age 6 bars; with the 1-bar latency its earliest
@@ -33,4 +34,25 @@ rebuild, convert those timestamps to ISO 8601 UTC and pass them to `uv run place
 `--to`, and `--cutoff`, respectively.
 
 Replace `<SNAPSHOT_COMMIT>` in the printed dry-run command with the commit that contains the generated specs and
-journal. The orchestrator fills in the registration row after the mainnet send.
+journal.
+
+`batch-2` commits the selected variant `b2-spike-v100000-tp10000-sl4000-h72` (spec `041c9fc6…`) with `n_trials` = 54
+and the journal head `f1824ae1…` (`registry/journals/f1824ae196e7ee059f5777d96f32df6aa52a715f11e5d72a887c8577a12ca49a.json`),
+at Git commit `4ffd49fcda385557286ca9adb0409cabf230bee3`, which holds every one of the 54 spec preimages under
+`specs/search/batch-2/`. On the historical cohort the winner's realistic mean was −10.5% per attempt, raw placebo
+p = 0.24 and Šidák-adjusted p = 1.00 for 54 trials. Its forward cohort includes only pools that migrated strictly
+after 2026-12-04 11:00:16 UTC and cuts off at `t_end` = 2026-12-13 00:00 UTC.
+
+## Source of the published results
+
+Two published results were computed at development commits that are not part of this repository's history. Each
+has a source snapshot here with the same code:
+
+| Result | Recorded `git_sha` | Source snapshot | How to check |
+|---|---|---|---|
+| `demo/recorded-run.json` (run `c77d7105…`) | `7d2bc19` | `1696b89acdaf1749da9c061876eee6709f1d8750` | The demo's `provenance.source_sha256` `8ba41e49…` equals the source digest of `src/placebo` at the snapshot (the `_source_digest` in `src/placebo/__init__.py`: every `*.py` path and its bytes, length-prefixed, in sorted order). |
+| `registry/search/batch-2.json` | `6d935cc` | `a848f591e557da47693e398781612db2c52997b6` | At the development commit the Git trees were `src` `e9f54de5…`, `scripts` `3df00c2a…`, `specs` `b7523e72…` and `registry/journals` `b1a46cef…`; `git rev-parse a848f59:<path>` gives the same trees. |
+
+The cohort archive behind both results (fingerprint `68eb48d5…`) expired under the 24-hour CoinGecko cache rule and
+is not redistributed, so neither run can be repeated byte for byte; the batch-2 registration itself verifies against
+`4ffd49f` alone.

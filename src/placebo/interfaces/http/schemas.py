@@ -158,7 +158,7 @@ class CohortSummaryResponse(BaseModel):
     expires_at: int | float | None
     pools_with_candles: int
     survivors: int
-    dead: int
+    dead: int | None
     no_trade_pools: int
 
 
@@ -213,6 +213,13 @@ class Verdict(BaseModel):
     ]
     reason: str | None = None
     text: str
+
+
+def unique_report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate report field")
+    return result
 
 
 class ReportModel(BaseModel):

@@ -121,7 +121,7 @@ async function prepare(payer) {
   return prepared;
 }
 
-async function pollStatus(signature, digest) {
+async function pollStatus(signature, digest, payer) {
   const deadline = Date.now() + POLL_TIMEOUT_MS;
   while (Date.now() < deadline) {
     let status;
@@ -136,6 +136,7 @@ async function pollStatus(signature, digest) {
       if (status.failed) report(`Transaction finalized with an on-chain error. ${time}`, "warn");
       else if (!status.registration) report(`Transaction finalized. It did not pass the registry parser. ${time}`, "warn");
       else if (status.payload_sha256 !== digest) report(`Finalized registration has a different payload hash. ${time}`, "warn");
+      else if (status.payer !== payer) report(`Finalized registration has a different fee payer. ${time}`, "warn");
       else report(`Finalized and parsed as the DEMO registration. ${time}`);
       return;
     }
@@ -175,7 +176,7 @@ async function sign() {
     byId("receipt").hidden = false;
     stage = "poll";
     report("Wallet returned a signature. Waiting for finalized mainnet status…");
-    await pollStatus(signature, prepared.payload_sha256);
+    await pollStatus(signature, prepared.payload_sha256, payer);
   } catch (error) {
     if (stage === "wallet") {
       byId("status").textContent = mapWalletError(error, signButton.textContent.trim());

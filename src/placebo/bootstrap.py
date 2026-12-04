@@ -27,7 +27,7 @@ from placebo.domain.registry.payload import RegistrationPayload
 from placebo.domain.semantics.version import PLACEBO_B
 from placebo.domain.spec.model import StrategySpec
 from placebo.infrastructure import git_provenance
-from placebo.infrastructure.cache.sqlite_ttl import SQLiteTTLCache, local_cache_path
+from placebo.infrastructure.cache.sqlite_ttl import SQLiteTTLCache, local_cache_path, purge_expired_responses
 from placebo.infrastructure.coingecko.client import CoinGeckoClient
 from placebo.infrastructure.coingecko.credentials import CredentialGuard
 from placebo.infrastructure.coingecko.endpoints import CoinGecko
@@ -214,21 +214,32 @@ def solana_registration_signer() -> LocalRegistrationSigner:
     return LocalRegistrationSigner.from_file(path)
 
 
-def prepare_solana_registration(
+def prepare_solana_registration(  # noqa: PLR0913
     payload: RegistrationPayload,
     payer: str,
     chain: RegistryChain,
     *,
     reject_duplicates: bool = False,
+    checked_through: str | None = None,
     clock: Callable[[], float] | None = None,
 ) -> PreparedRegistration:
     return prepare_registration(
-        payload, payer, chain, build_unsigned_registration, clock=clock or time, reject_duplicates=reject_duplicates
+        payload,
+        payer,
+        chain,
+        build_unsigned_registration,
+        clock=clock or time,
+        reject_duplicates=reject_duplicates,
+        checked_through=checked_through,
     )
 
 
 def purge_cohort_cache(directory: Path) -> int:
     return purge_expired_coingecko_archives(directory)
+
+
+def purge_coingecko_response_cache(directory: Path) -> int:
+    return purge_expired_responses(directory / "coingecko.sqlite3")
 
 
 def wallet_registration_enabled() -> bool:
@@ -244,11 +255,19 @@ def prepare_wallet_registration(
     payer: str,
     *,
     reject_duplicates: bool = True,
+    checked_through: str | None = None,
     clock: Callable[[], float] | None = None,
 ) -> PreparedRegistration:
     registration_payer(payer)
     with solana_registry_chain() as chain:
-        return prepare_solana_registration(payload, payer, chain, reject_duplicates=reject_duplicates, clock=clock)
+        return prepare_solana_registration(
+            payload,
+            payer,
+            chain,
+            reject_duplicates=reject_duplicates,
+            checked_through=checked_through,
+            clock=clock,
+        )
 
 
 def read_solana_registration_transaction(signature: str) -> RegistryTransaction | None:

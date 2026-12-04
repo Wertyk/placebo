@@ -1,6 +1,7 @@
 import { BUNDLE_FULL, BUNDLE_LIMIT, HEX, LABEL, checkPrepared, checkUnsignedTransaction,
   downloadBundle, mapWalletError, readBundles, saveBundle } from "./registry-core.js";
 import { connectWallet, observeAccount, observeWallets, signAndSend, supportsLegacy } from "./wallet.js";
+import { count, short, utc } from "./ui.js";
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -12,12 +13,11 @@ function reportInput() {
   return new Date(Math.round((Date.now() + 7 * DAY) / HOUR) * HOUR).toISOString().slice(0, 16);
 }
 
-async function poll(lab, digest) {
+async function poll(lab, prepared, payer, signature) {
   const deadline = Date.now() + POLL_TIMEOUT;
   while (Date.now() < deadline) {
     let status;
     try {
-      const signature = lab.registrationSignature;
       const response = await fetch(`/api/registry/${signature}/status`, {
         cache: "no-store", signal: AbortSignal.timeout(10_000),
       });
@@ -28,8 +28,20 @@ async function poll(lab, digest) {
     if (status?.finalized) {
       if (status.failed) throw new Error("Transaction finalized with an on-chain error.");
       if (!status.registration) throw new Error("Finalized transaction did not pass the registry parser.");
-      if (status.payload_sha256 !== digest) throw new Error("Finalized memo has a different payload hash.");
-      lab.finalizedRegistration = `/registry.html?hash=${digest}`;
+      if (status.payload_sha256 !== prepared.payload_sha256) {
+        throw new Error("Finalized memo has a different payload hash.");
+      }
+      if (status.payer !== payer) {
+        throw new Error("Finalized fee payer is different from the account that prepared the transaction.");
+      }
+      lab.finalizedRegistration = `/registry.html?hash=${prepared.payload_sha256}`;
+      lab.registrationReceipt = {
+        memo: prepared.memo,
+        slot: count(status.slot),
+        time: utc(status.block_time),
+        fee: Number.isSafeInteger(status.fee_lamports)
+          ? `${(status.fee_lamports / 1e9).toLocaleString("en-US", { maximumFractionDigits: 9 })} SOL` : "Unavailable",
+      };
       lab.registrationMessage = "Registration finalized on Solana mainnet.";
       return;
     }
@@ -45,13 +57,14 @@ export function registrationFields() {
   let unsubscribe;
   let revision = 0;
   let stopDiscovery;
+  let pendingRegistration;
 
   function disconnect(lab) {
     unsubscribe?.();
     unsubscribe = undefined;
     connected = undefined;
     lab.walletAddress = "";
-    lab.confirmMainnet = false;
+    lab.resetRegistrationConsent();
     revision += 1;
   }
 
@@ -71,10 +84,12 @@ export function registrationFields() {
     confirmMainnet: false,
     registrationError: "",
     registrationMessage: "",
-    registrationTransactionCheck: "",
+    registrationMemo: "",
+    registrationChecks: [],
     registrationSignature: "",
     registrationBundle: null,
     finalizedRegistration: "",
+    registrationReceipt: null,
 
     configureRegistration(status) {
       this.registrationAllowed = status?.enabled === true;
@@ -93,7 +108,7 @@ export function registrationFields() {
     selectRegistrationSpec(hash) {
       this.canShowRegistration = true;
       this.registrationSelections = HEX.test(hash) ? [hash] : [];
-      this.confirmMainnet = false;
+      this.resetRegistrationConsent();
     },
 
     get registrationSpecs() {
@@ -114,10 +129,18 @@ export function registrationFields() {
       const selected = this.registrationSpecs.filter(row => row.checked && row.hash !== hash).map(row => row.hash);
       if (event.target.checked) selected.push(hash);
       this.registrationSelections = selected;
-      this.confirmMainnet = false;
+      this.resetRegistrationConsent();
     },
 
-    resetRegistrationConsent() { this.confirmMainnet = false; },
+    resetRegistrationConsent() {
+      this.confirmMainnet = false;
+      if (pendingRegistration) {
+        pendingRegistration = undefined;
+        this.registrationMemo = "";
+        this.registrationChecks = [];
+        this.registrationMessage = "";
+      }
+    },
 
     get walletPickerDisabled() { return this.registrationBusy || this.walletConnecting || !this.walletChoices.length; },
 
@@ -142,7 +165,7 @@ export function registrationFields() {
         connected = wallet;
         const apply = account => {
           revision += 1;
-          this.confirmMainnet = false;
+          this.resetRegistrationConsent();
           this.walletAddress = supportsLegacy(wallet) ? account?.address ?? "" : "";
           this.walletMessage = this.walletAddress ? "Wallet connected. Review the mainnet confirmation." :
             supportsLegacy(wallet) ? "No mainnet signing account." : "This wallet does not support legacy transactions.";
@@ -158,7 +181,8 @@ export function registrationFields() {
     },
 
     get registerDisabled() {
-      return !this.registrationAllowed || this.registrationBusy || this.journalLocked || !this.walletAddress ||
+      return !this.registrationAllowed || this.registrationBusy || Boolean(this.registrationMemo) ||
+        this.journalLocked || !this.walletAddress ||
         !this.confirmMainnet || !this.registrationSpecs.some(row => row.checked);
     },
 
@@ -167,14 +191,14 @@ export function registrationFields() {
       this.registrationBusy = true;
       this.confirmMainnet = false;
       this.registrationError = "";
-      this.registrationTransactionCheck = "";
+      this.registrationChecks = [];
       this.registrationMessage = "Preparing the mainnet registration…";
       this.registrationSignature = "";
       this.finalizedRegistration = "";
+      this.registrationReceipt = null;
       const wallet = connected;
       const payer = this.walletAddress;
       const walletRevision = revision;
-      let waitingForWallet = false;
       try {
         if (readBundles().length >= BUNDLE_LIMIT) throw new Error(BUNDLE_FULL);
         const label = this.registrationLabel;
@@ -189,16 +213,47 @@ export function registrationFields() {
         });
         const bundle = await checkPrepared(prepared, { label, report_at, specs: hashes, journal });
         const transaction = checkUnsignedTransaction(prepared, payer);
-        this.registrationBundle = bundle;
+        const payload = JSON.parse(bundle.payload);
+        if (walletRevision !== revision || wallet !== connected || payer !== this.walletAddress) {
+          throw new Error("The active account changed. Connect and confirm again.");
+        }
+        if (activeJournal !== this.journal) throw new Error("The journal changed. Review your selection and confirm again.");
+        pendingRegistration = { prepared, transaction, bundle, payer, wallet, walletRevision, activeJournal };
+        this.registrationMemo = prepared.memo;
+        this.registrationChecks = [
+          ["Canonical payload hashed", `SHA-256 ${short(prepared.payload_sha256)}`],
+          ["Memo matches the payload", "Memo v2 commits to the browser-verified hash"],
+          ["Registry address matches", short(prepared.registry)],
+          ["Strategy preimages checked", `${count(payload.specs.length)} canonical hashes match`],
+          ["Journal commitment checked", `N = ${count(payload.n_trials)} · head ${short(payload.journal_head)}`],
+          ["Transaction decoded", `Fee payer ${short(payer)} · 0-lamport transfer`],
+        ].map(([label, detail]) => ({ label, detail }));
+        this.registrationMessage = "Review the checked memo, then open your wallet and approve within about a minute.";
+      } catch (error) {
+        this.registrationError = error?.message || "Registration could not be prepared.";
+        this.registrationMessage = "";
+      } finally {
+        this.registrationBusy = false;
+      }
+    },
+
+    async approveRegistration() {
+      if (!pendingRegistration || this.registrationBusy) return;
+      const { prepared, transaction, bundle, payer, wallet, walletRevision, activeJournal } = pendingRegistration;
+      pendingRegistration = undefined;
+      this.registrationBusy = true;
+      let waitingForWallet = false;
+      try {
         await saveBundle(bundle);
-        this.registrationTransactionCheck =
-          `Transaction checked in your browser: memo ${prepared.memo}, 0-lamport transfer to REGISTRY, fee payer ${payer}.`;
+        this.registrationBundle = bundle;
         this.registrationMessage = "Review and approve the transaction in your wallet within about a minute.";
         await this.$nextTick();
         if (walletRevision !== revision || wallet !== connected || payer !== this.walletAddress) {
           throw new Error("The active account changed. Connect and confirm again.");
         }
-        if (activeJournal !== this.journal) throw new Error("The journal changed. Review your selection and confirm again.");
+        if (this.journalOperationBusy || this.journalChangedSince(activeJournal)) {
+          throw new Error("The journal changed. Review your selection and confirm again.");
+        }
         waitingForWallet = true;
         const signature = await signAndSend(wallet, payer, transaction);
         waitingForWallet = false;
@@ -206,16 +261,17 @@ export function registrationFields() {
         this.registrationSignature = signature;
         try {
           await saveBundle(this.registrationBundle);
-        } catch {
-          this.registrationError = "The signature could not be saved in this browser. Download the updated bundle.";
+        } catch (error) {
+          this.registrationError = `${error.message} Download the updated bundle with the signature.`;
         }
         this.registrationMessage = "Wallet returned a signature. Waiting for finalized mainnet status…";
-        await poll(this, prepared.payload_sha256);
+        await poll(this, prepared, payer, signature);
       } catch (error) {
         const message = waitingForWallet ? mapWalletError(error) : error?.message || "Registration could not be completed.";
         this.registrationError = this.registrationError ? `${this.registrationError} ${message}` : message;
         this.registrationMessage = "";
       } finally {
+        this.registrationMemo = "";
         this.registrationBusy = false;
       }
     },
@@ -224,9 +280,4 @@ export function registrationFields() {
       downloadBundle(this.registrationBundle);
     },
   };
-}
-
-if (typeof window !== "undefined") {
-  window.placeboRegistration = lab => Object.defineProperties(lab, Object.getOwnPropertyDescriptors(registrationFields()));
-  await import("./vendor/alpine-csp/alpine.min.js");
 }

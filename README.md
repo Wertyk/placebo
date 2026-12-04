@@ -87,16 +87,29 @@ statistics. Demo exports require a reportable run.
 
 ## Strategy lab
 
-Start with `uv run placebo serve` and open http://127.0.0.1:8000. Check a spec, run the honesty ladder and
-placebo test, and inspect evidence and filled trades. The HTTP API never calls CoinGecko. It uses unexpired
-local archives or a synthetic seed and runs 10,000 placebo replicates per evaluation.
+Start with `uv run placebo serve` and open http://127.0.0.1:8000.
+
+| Route | What you can do |
+| --- | --- |
+| `/` | See the recorded strategy's naive and realistic returns, matched placebo result and search summary. |
+| `/lab.html` | Load the recorded demo, check and run your own spec, inspect the honesty ladder, evidence and paged trades, or register a strategy. |
+| `/search.html` | Compare the 54 Batch 2 variants across strategy families, thresholds and exits. See the selection rule, the best raw p-value after adjustment and the batch's registration status. |
+| `/registry.html` | Browse finalized memos and verify registrations or saved bundles. |
+| `/spike/` | Open the original wallet registration demo. |
+
+The landing reads `GET /api/demo/recorded` and `GET /api/search/batch-2`. The search endpoint serves the checked-in
+derived report at `registry/search/batch-2.json`. The search page uses the cached registry index to confirm whether
+a finalized memo matches `registry/batch-2.json`. The HTTP API never calls CoinGecko. Lab runs use unexpired local
+archives or a synthetic seed and evaluate 10,000 placebo replicates each.
 
 The lab allows two concurrent runs with a 15-second slot wait. Per IP, it allows 10 runs/minute (burst 3),
 60 checks/minute and 120 reads/minute. The run request cap is 384 KiB, with 64 KiB for the spec and 256 KiB for
 the journal. The browser starts a local journal on the first run, counts distinct specs, and exports a
 `{entries, specs}` JSON file for `placebo run --journal`. The journal holds up to 512 entries.
 Every chart and table built from market data carries CoinGecko and GeckoTerminal attribution, and Placebo's own metrics
-are labelled as computed by Placebo. The logos in `web/assets/` are CoinGecko trademarks, not covered by the MIT license.
+are labelled as computed by Placebo. Inter, Space Grotesk and JetBrains Mono are self-hosted under the SIL Open Font
+License 1.1. The dark-background logos are unmodified CoinGecko trademarks outside this project's MIT license.
+See the [vendored fonts](web/vendor/README.md) and [brand assets](web/assets/README.md) for sources and hashes.
 
 ## Register a strategy from the browser
 
@@ -111,13 +124,15 @@ Approve the transaction in your wallet within about a minute, and press **Regist
 Download the registration bundle and keep it safe. The browser saves a copy before requesting wallet approval and
 updates it with the signature after submission. Before opening the wallet prompt, the browser decodes the transaction
 and checks its memo, fee payer and 0-lamport transfer to the registry. The bundle contains the canonical payload,
-strategy preimages and trial journal. Without it, nobody, including you, can later prove what was registered.
+strategy preimages and trial journal. Keep it to show which preimages match the memo. S15 verification also requires
+the journal and its preimages to be published in the commit named by the payload.
 If 50 bundles are saved, download and remove one from the registry page before preparing another.
 
 Set `PLACEBO_WALLET_REGISTRATION=true` to enable the lab's `POST /api/registry/payload` on a clean checkout with the
 frozen v1 manifest. The default is `false`. The legacy `POST /api/registry/unsigned` used by the spike still prepares the
-DEMO payload and official batches whose preimages are committed in Git. Use a finalized Solana mainnet RPC with
-registry history back to the activation slot.
+DEMO payload and exact canonical payloads published as `registry/*.json` with preimages committed in Git.
+Submit custom registrations through the gated `POST /api/registry/payload` route. Use a finalized Solana mainnet
+RPC with registry history back to the activation slot.
 
 ## Registry page
 
@@ -128,8 +143,7 @@ link or selecting a memo is read-only and never sends bundle contents. To send a
 explicitly verify a saved bundle or import a bundle file. The server checks chain and source provenance, and the
 browser independently recomputes payload and strategy hashes with WebCrypto. Use HTTPS or localhost for WebCrypto.
 
-The pages load local ES modules and Alpine CSP. The lab's `registration.js` exposes its registration state factory
-on `window` before loading Alpine, and the registry registers its own Alpine component before loading the same runtime.
+The pages load local ES modules and register their components before starting the shared Alpine CSP runtime.
 
 ## Development
 
@@ -152,6 +166,7 @@ The report contains derived evidence and public pool addresses.
 
 CoinGecko responses are cached locally in `.cache/coingecko.sqlite3`.
 The effective TTL is capped at 23 hours from response origin.
+Run `uv run placebo cache purge` to remove response rows beyond the 24-hour retention limit and expired cohort archives.
 `COINGECKO_CACHE_MODE=record` fetches and records fresh responses.
 `COINGECKO_CACHE_MODE=replay` serves unexpired recordings from SQLite in read-only mode.
 

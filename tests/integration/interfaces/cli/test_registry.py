@@ -21,12 +21,14 @@ from solders.system_program import ID, TransferParams, transfer
 from solders.transaction import Transaction
 from typer.testing import CliRunner
 
+from placebo import bootstrap
 from placebo.domain.journal.chain import append_entry
 from placebo.domain.registry.payload import MEMO_PROGRAM_ADDRESS, REGISTRY_ADDRESS, RegistrationPayload, memo_text
 from placebo.domain.registry.record import RegistrationRecord, verify_registration
 from placebo.domain.spec.canonical import spec_sha256
 from placebo.interfaces.cli.main import app
 from placebo.interfaces.http.app import create_app
+from placebo.interfaces.http.routers import registry as legacy_registry
 from placebo.interfaces.spec_input import parse_spec_json
 
 if TYPE_CHECKING:
@@ -70,8 +72,9 @@ def git(*args: str) -> str:
 
 
 @pytest.fixture
-def rpc(registry_rpc: RegistryRpcMock, tmp_path: Path) -> RegistryRpcMock:
+def rpc(registry_rpc: RegistryRpcMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RegistryRpcMock:
     git("init", "--quiet", "--initial-branch=test-development")
+    monkeypatch.setattr(legacy_registry, "_PUBLISHED_PAYLOADS", tmp_path / "registry")
     (tmp_path / ".gitignore").write_bytes((ROOT / ".gitignore").read_bytes())
     return registry_rpc
 
@@ -91,6 +94,12 @@ def payload(tmp_path: Path, frozen_checkout: str, exported_manifest: dict[str, s
     )
     (tmp_path / "input.json").write_bytes(registration.canonical_bytes())
     return registration
+
+
+def publish_test_payload(payload: RegistrationPayload) -> None:
+    path = Path("registry") / f"{payload.batch}.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(payload.canonical_bytes())
 
 
 def mock_keypair_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, contents: str) -> None:
@@ -127,7 +136,7 @@ def test_default_dry_run_prints_wallet_serialization(
     tx = Transaction.from_bytes(b64decode(wire.split("=", 1)[1]))
     assert tx.message.account_keys[0] == payer
     assert tx.signatures == [Signature.default()]
-    assert rpc.methods == ["getGenesisHash", "getSignaturesForAddress", "getLatestBlockhash"]
+    assert rpc.methods == ["getGenesisHash", "getFirstAvailableBlock", "getSignaturesForAddress", "getLatestBlockhash"]
     assert not (tmp_path / "registry").exists()
 
 
@@ -223,13 +232,12 @@ def test_invalid_key_contents_are_not_echoed(
     assert not rpc.methods
 
 
-FROZEN_FILES = {
-    "semantics_sha256": ("SEMANTICS_v1.md", b"# Test evaluation semantics v1\n"),
-    "reference_sha256": ("src/placebo/domain/semantics/reference_v1.py", b"# Test evaluator v1\n"),
-    "version_sha256": ("src/placebo/domain/semantics/version.py", b'SEMANTICS_VERSION = "placebo/semantics/v1"\n'),
+FROZEN_PATHS = {
+    "semantics_sha256": "SEMANTICS_v1.md",
+    "reference_sha256": "src/placebo/domain/semantics/reference_v1.py",
+    "version_sha256": "src/placebo/domain/semantics/version.py",
+    "spec_schema_sha256": "schemas/spec-v1.schema.json",
 }
-SCHEMA_PATH = "schemas/spec-v1.schema.json"
-SCHEMA = b'{"properties":{"example":{"type":"integer"}},"type":"object"}'
 CANONICALIZER = (
     "src/placebo/domain/spec/errors.py",
     "src/placebo/domain/spec/model.py",
@@ -243,8 +251,7 @@ CANONICALIZER = (
 @pytest.fixture
 def frozen_checkout(tmp_path: Path, rpc: RegistryRpcMock) -> str:
     files = (
-        *FROZEN_FILES.values(),
-        (SCHEMA_PATH, SCHEMA),
+        *((path, (ROOT / path).read_bytes()) for path in FROZEN_PATHS.values()),
         *((f"specs/examples/{path.name}", path.read_bytes()) for path in sorted(EXAMPLE.parent.glob("*.json"))),
         *((path, (ROOT / path).read_bytes()) for path in CANONICALIZER),
     )
@@ -261,8 +268,7 @@ def exported_manifest(tmp_path: Path) -> dict[str, str]:
     sources = [(ROOT / path).read_bytes() for path in CANONICALIZER]
     manifest = {
         "semantics_version": "placebo/semantics/v1",
-        **{key: sha256(contents).hexdigest() for key, (_, contents) in FROZEN_FILES.items()},
-        "spec_schema_sha256": sha256(SCHEMA).hexdigest(),
+        **{key: sha256((ROOT / path).read_bytes()).hexdigest() for key, path in FROZEN_PATHS.items()},
         "canonicalizer_sha256": sha256(b"".join(len(blob).to_bytes(8, "big") + blob for blob in sources)).hexdigest(),
     }
     (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -354,7 +360,7 @@ def test_h5_refuses_manifest_that_disagrees_with_head(
     assert not rpc.methods
 
 
-@pytest.mark.parametrize("path", [*(path for path, _ in FROZEN_FILES.values()), SCHEMA_PATH, CANONICALIZER[-1]])
+@pytest.mark.parametrize("path", [*FROZEN_PATHS.values(), CANONICALIZER[-1]])
 def test_registration_hashes_the_commit_even_when_checkout_differs(
     rpc: RegistryRpcMock, tmp_path: Path, frozen_checkout: str, exported_manifest: dict[str, str], path: str
 ) -> None:
@@ -650,7 +656,7 @@ def test_low_index_check_script_follows_the_before_cursor(
     assert rpc.cursors == [None, "newer-999"]
 
 
-@pytest.mark.parametrize("defect", ["commit", "manifest", "spec"])
+@pytest.mark.parametrize("defect", ["commit", "manifest", "spec", "pre-freeze"])
 def test_payload_provenance_is_required_before_signing_and_when_listing(
     rpc: RegistryRpcMock, payload: RegistrationPayload, defect: str
 ) -> None:
@@ -659,17 +665,28 @@ def test_payload_provenance_is_required_before_signing_and_when_listing(
         "manifest": {"semantics": {**payload.semantics, "reference_sha256": "0" * 64}},
         "spec": {"specs": ("0" * 64,)},
     }
+    if defect == "pre-freeze":
+        semantics = Path("SEMANTICS_v1.md")
+        semantics.write_bytes(semantics.read_bytes() + b"\nPrior draft.\n")
+        git("add", str(semantics))
+        git("commit", "--quiet", "--no-gpg-sign", "-m", "Earlier semantics draft")
+        commit, manifest = bootstrap.frozen_manifest("HEAD")
+        changes[defect] = {"git_commit": commit, "semantics": manifest}
     invalid = replace(payload, **changes[defect])
     Path("input.json").write_bytes(invalid.canonical_bytes())
     prepared = CliRunner().invoke(app, SEND)
     assert prepared.exit_code == 1
-    assert {"commit": "commit", "manifest": "manifest", "spec": "preimage"}[defect] in prepared.stderr
+    assert {"commit": "commit", "manifest": "manifest", "spec": "preimage", "pre-freeze": "frozen v1"}[
+        defect
+    ] in prepared.stderr
     assert not rpc.methods
     mock_finalized_registration(rpc, invalid.canonical_bytes())
     listed = CliRunner().invoke(app, ["registry", "list"])
     (record,) = json.loads(listed.stdout)["records"]
     assert record["verification"] == "provenance-unverified"
     assert record["reason"]
+    if defect == "pre-freeze":
+        assert "frozen v1" in record["reason"]
 
 
 def test_batch_rejects_an_uncommitted_spec(rpc: RegistryRpcMock, frozen_checkout: str) -> None:
@@ -821,6 +838,7 @@ def test_committed_journal_is_required_for_preparation_and_readback(
     if defect is not None:
         assert "journal" in result.stderr
         assert not rpc.methods
+    publish_test_payload(registration)
     response = TestClient(create_app()).post(
         "/api/registry/unsigned",
         json={"payer": str(Keypair().pubkey()), "payload": json.loads(registration.canonical_bytes())},
@@ -840,6 +858,7 @@ def test_wallet_prepares_real_payload_with_verified_provenance(
 ) -> None:
     if expired:
         payload = replace(payload, report_at=BLOCK_TIME, t_end=BLOCK_TIME // 300 * 300)
+    publish_test_payload(payload)
     response = TestClient(create_app()).post(
         "/api/registry/unsigned",
         json={"payer": str(Keypair().pubkey()), "payload": json.loads(payload.canonical_bytes())},
@@ -930,6 +949,7 @@ def test_preparation_refuses_an_already_finalized_payload(
         assert "signature=" not in result.stdout
         assert "unsigned_transaction_base64=" not in result.stdout
     else:
+        publish_test_payload(payload)
         response = TestClient(create_app()).post(
             "/api/registry/unsigned",
             json={"payer": str(Keypair().pubkey()), "payload": json.loads(payload.canonical_bytes())},
@@ -937,7 +957,7 @@ def test_preparation_refuses_an_already_finalized_payload(
         assert response.status_code == HTTPStatus.CONFLICT
         assert "already has a finalized registration" in response.json()["detail"]
         assert "transaction_base64" not in response.json()
-    assert rpc.methods == ["getGenesisHash", "getSignaturesForAddress", "getTransaction"]
+    assert rpc.methods == ["getGenesisHash", "getFirstAvailableBlock", "getSignaturesForAddress", "getTransaction"]
     (tx,) = rpc.transactions
     assert tx.signatures[0] != Signature.default()
 
@@ -950,6 +970,7 @@ def test_only_a_finalized_matching_registration_blocks_wallet_preparation(
     mock_finalized_registration(rpc, indexed.canonical_bytes(), "nonzero" if shape == "nonzero" else "valid")
     if shape == "failed":
         rpc.index_error = rpc.transaction_error = {"InstructionError": [0, "GenericError"]}
+    publish_test_payload(payload)
     response = TestClient(create_app()).post(
         "/api/registry/unsigned",
         json={"payer": str(Keypair().pubkey()), "payload": json.loads(payload.canonical_bytes())},
@@ -971,11 +992,12 @@ def test_wallet_preparation_refuses_contradictory_status_for_matching_memo(
     else:
         rpc.transaction_error = error
 
+    publish_test_payload(payload)
     response = TestClient(create_app()).post(
         "/api/registry/unsigned",
         json={"payer": str(Keypair().pubkey()), "payload": json.loads(payload.canonical_bytes())},
     )
 
-    assert response.status_code == HTTPStatus.BAD_GATEWAY
+    assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
     assert "transaction_base64" not in response.json()
-    assert rpc.methods == ["getGenesisHash", "getSignaturesForAddress", "getTransaction"]
+    assert rpc.methods == ["getGenesisHash", "getFirstAvailableBlock", "getSignaturesForAddress", "getTransaction"]

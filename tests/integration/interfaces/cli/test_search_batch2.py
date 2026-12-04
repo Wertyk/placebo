@@ -307,12 +307,16 @@ def test_rolls_back_new_files_on_publication_error(
     first_spec = tmp_path / SPEC_DIR / f"{grid[0].name}.json"
     if force:
         first_spec.parent.mkdir(parents=True)
-        first_spec.write_bytes(grid[0].raw)
+        first_spec.write_bytes(b"old spec bytes")
+        summary = tmp_path / SUMMARY
+        summary.parent.mkdir(parents=True)
+        summary.write_bytes(b"old summary bytes")
     args = ["--synthetic-seed", "123", "--diagnostic", "--replicates", "2", "--out-root", str(tmp_path)]
     hardlink_to = Path.hardlink_to
 
     def fail_summary(self: Path, target: Path) -> None:
         if self == tmp_path / SUMMARY:
+            assert first_spec.read_bytes() == grid[0].raw
             assert (tmp_path / SPEC_DIR / f"{grid[1].name}.json").is_file()
             assert len(list((tmp_path / JOURNAL_DIR).glob("*.json"))) == 1
             raise OSError("simulated summary publication failure")
@@ -325,7 +329,10 @@ def test_rolls_back_new_files_on_publication_error(
 
     assert exc.value.code == 1
     assert "simulated summary publication failure" in capsys.readouterr().err
-    assert [path for path in tmp_path.rglob("*") if path.is_file()] == ([first_spec] if force else [])
+    assert {path for path in tmp_path.rglob("*") if path.is_file()} == ({first_spec, summary} if force else set())
+    if force:
+        assert first_spec.read_bytes() == b"old spec bytes"
+        assert summary.read_bytes() == b"old summary bytes"
     search.main([*args, "--force"] if force else args, grid=grid)
     assert (tmp_path / SUMMARY).is_file()
 

@@ -32,6 +32,7 @@ class RegistryRead:
     records: tuple[RegistrationRecord, ...]
     issues: tuple[RegistryIssue, ...]
     first_available_block: int | None
+    newest_signature: str | None = None
 
     @property
     def has_activation_history(self) -> bool:
@@ -151,24 +152,23 @@ class RegistrationAlreadyFinalizedError(ValueError):
     """The index already contains a finalized registration for this payload."""
 
 
-def require_unregistered(chain: RegistryChain, payload_sha256: str) -> None:
-    """Look for a successful matching registration before issuing transaction bytes."""
+def require_unregistered(chain: RegistryChain, payload_sha256: str, *, checked_through: str | None = None) -> None:
+    """Check finalized history through a complete prior scan, or through activation."""
+    first_block = _first_available_block(chain, raise_rpc_errors=True)
+    if first_block is None or first_block > REGISTRY_ACTIVATION_SLOT:
+        raise OnchainReadError("registry history is unavailable back to activation")
+
     for hit in registry_signatures(chain):
-        tx = chain.get_transaction(hit.signature)
-        if tx is None or tx.signature != hit.signature:
-            raise OnchainReadError("unable to check an indexed transaction for duplicate registration")
-        if tx.slot < REGISTRY_ACTIVATION_SLOT:
-            continue
-        try:
-            memo = _registration_memo(tx)
-        except ValueError:
-            continue
-        if memo_hash(memo) != payload_sha256:
-            continue
-        if hit.failed != tx.failed:
-            raise OnchainReadError("signature index and transaction disagree on whether the transaction failed")
-        if not tx.failed:
+        if hit.signature == checked_through:
+            return
+        result = _read_hit(chain, hit, raise_rpc_errors=True)
+        if isinstance(result, RegistryIssue):
+            if result.unresolved_slot is not None and result.unresolved_hash in (None, payload_sha256):
+                raise OnchainReadError("unable to check an indexed transaction for duplicate registration")
+        elif result.memo_hash == payload_sha256:
             raise RegistrationAlreadyFinalizedError("payload already has a finalized registration")
+    if checked_through is not None:
+        raise OnchainReadError("the finalized index no longer includes the previous scan's newest signature")
 
 
 def _first_available_block(chain: RegistryChain, *, raise_rpc_errors: bool) -> int | None:
@@ -191,7 +191,10 @@ def read_registry(chain: RegistryChain, *, limit: int | None = None, raise_rpc_e
     gaps: dict[str | None, int] = {}
     slot_times: dict[int, int] = {}
     conflicting_slots: set[int] = set()
+    newest_signature = None
     for index, hit in enumerate(registry_signatures(chain)):
+        if index == 0:
+            newest_signature = hit.signature
         visible = limit is None or index < limit
         if not visible and not earliest:
             break
@@ -229,4 +232,4 @@ def read_registry(chain: RegistryChain, *, limit: int | None = None, raise_rpc_e
                 ),
             )
         )
-    return RegistryRead(tuple(indexed), tuple(issues), first_available_block)
+    return RegistryRead(tuple(indexed), tuple(issues), first_available_block, newest_signature)

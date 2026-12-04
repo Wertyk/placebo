@@ -9,16 +9,27 @@
   <script type="module" src="/registry.js"></script>
 </head>
 <body x-data="registryPage">
-  <header class="masthead">
-    <div class="shell masthead-inner">
-      <div>
-        <h1>Placebo <span>Solana registry</span></h1>
-        <p>Finalized commitments on Solana mainnet.</p>
-      </div>
-      <nav aria-label="Placebo pages"><a href="/">Strategy lab</a></nav>
+  <nav class="shell site-nav" aria-label="Main navigation">
+    <div class="site-brand"><a href="/">Placebo</a><span>edge or luck?</span></div>
+    <div class="site-links">
+      <a href="/lab.html">Lab</a>
+      <a href="/search.html">Our search</a>
+      <a href="/registry.html" aria-current="page">Registry</a>
     </div>
-  </header>
+  </nav>
   <main class="shell">
+    <header class="page-header registry-header">
+      <div>
+        <p class="eyebrow">Finalized commitments · Solana mainnet</p>
+        <h1 class="page-title">Every claim,<br>re-verifiable.</h1>
+        <p class="eyebrow identifier registry-address" x-cloak>Registry <code x-text="registryAddress"></code></p>
+      </div>
+      <dl class="tile-grid registry-tiles" x-cloak x-show="index">
+        <template x-for="tile in indexTiles" x-bind:key="tile.label">
+          <div class="tile"><dt x-text="tile.label"></dt><dd x-text="tile.total"></dd></div>
+        </template>
+      </dl>
+    </header>
     <noscript><p class="notice">Enable JavaScript to read the registry or verify a bundle.</p></noscript>
     <div x-cloak>
       <section class="panel" aria-labelledby="registry-title">
@@ -42,99 +53,128 @@
               </ul>
             </details>
             <p x-show="!recordRows.length">No finalized registrations in this scan.</p>
-            <table class="registry-table" x-show="recordRows.length" aria-label="Finalized Solana registrations">
-              <thead><tr><th scope="col">Block time (UTC)</th><th scope="col">Slot</th><th scope="col">Signature</th>
-                <th scope="col">Fee payer</th><th scope="col">Memo hash</th><th scope="col">Status</th></tr></thead>
-              <tbody>
-                <template x-for="row in recordRows" x-bind:key="row.key">
-                  <tr>
-                    <td data-label="Block time (UTC)" x-text="row.time"></td>
-                    <td data-label="Slot" x-text="row.slot"></td>
-                    <td data-label="Signature">
-                      <a x-show="row.signature" x-bind:href="'https://solscan.io/tx/' + row.signature"
-                         target="_blank" rel="noopener noreferrer" x-bind:title="row.signature" x-text="row.shortSignature"></a>
-                      <span x-show="!row.signature">—</span>
-                    </td>
-                    <td data-label="Fee payer">
-                      <a x-show="row.payer" x-bind:href="'https://solscan.io/account/' + row.payer"
-                         target="_blank" rel="noopener noreferrer" x-bind:title="row.payer" x-text="row.shortPayer"></a>
-                      <span x-show="!row.payer">—</span>
-                    </td>
-                    <td data-label="Memo hash">
-                      <button type="button" class="secondary memo-button" x-bind:title="row.hash"
-                              x-bind:disabled="!row.hash" x-on:click="chooseRecord(row.hash)" x-text="row.shortHash"></button>
-                    </td>
-                    <td data-label="Status"><span class="registry-badge" x-text="row.badge"></span></td>
-                  </tr>
-                </template>
-              </tbody>
-            </table>
+            <div class="table-scroll" tabindex="0" aria-label="Finalized Solana registrations" x-show="recordRows.length">
+              <table class="registry-table" aria-label="Finalized Solana registrations">
+                <thead><tr><th scope="col">Block time (UTC)</th><th scope="col">Slot</th><th scope="col">Signature</th>
+                  <th scope="col">Fee payer</th><th scope="col">Memo hash</th><th scope="col">Status</th></tr></thead>
+                <tbody>
+                  <template x-for="row in recordRows" x-bind:key="row.key">
+                    <tr x-bind:class="row.hash === selectedHash ? 'selected-row' : ''">
+                      <td x-text="row.time"></td>
+                      <td x-text="row.slot"></td>
+                      <td>
+                        <a x-show="row.signature" x-bind:href="'https://solscan.io/tx/' + row.signature"
+                           target="_blank" rel="noopener noreferrer" x-bind:title="row.signature" x-text="row.shortSignature"></a>
+                        <span x-show="!row.signature">—</span>
+                      </td>
+                      <td>
+                        <a x-show="row.payer" x-bind:href="'https://solscan.io/account/' + row.payer"
+                           target="_blank" rel="noopener noreferrer" x-bind:title="row.payer" x-text="row.shortPayer"></a>
+                        <span x-show="!row.payer">—</span>
+                      </td>
+                      <td>
+                        <button type="button" class="secondary memo-button" x-bind:title="row.hash"
+                                x-bind:disabled="!row.hash" x-on:click="chooseRecord(row.hash)" x-text="row.shortHash"></button>
+                      </td>
+                      <td><span class="chip" x-bind:class="row.tone" x-text="row.badge"></span></td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
           </div>
         </template>
       </section>
-
-      <section class="panel" aria-labelledby="reveal-title">
-        <h2 id="reveal-title">Verify a bundle</h2>
-        <p>Send the payload, strategy preimages and journal to this server for verification.</p>
-        <div class="control">
-          <label for="reveal-file">Import a registration bundle</label>
-          <input id="reveal-file" type="file" accept=".json,application/json" x-on:change="importBundle">
-        </div>
-        <ul class="plain saved-bundles" x-show="stored.length" aria-label="Bundles saved in this browser">
-          <template x-for="row in stored" x-bind:key="row.hash">
-            <li class="registry-index">
-              <strong class="hash" x-text="row.label"></strong>
-              <div class="controls actions" x-show="row.hash !== removalHash">
-                <button type="button" class="secondary" x-on:click="verifyStored(row.hash)">Verify saved bundle</button>
-                <button type="button" class="secondary" x-on:click="downloadSaved(row.hash)">Download bundle</button>
-                <button type="button" class="secondary" x-on:click="startRemoval(row.hash)"
-                        x-bind:disabled="removalBusy">Remove</button>
-              </div>
-              <div class="registry-index" x-show="row.hash === removalHash">
-                <p>Download this bundle before removing it from this browser.</p>
-                <div class="controls actions">
-                  <button type="button" class="secondary" x-on:click="downloadSaved(row.hash)"
-                          x-bind:disabled="removalBusy">Download bundle</button>
-                  <button type="button" class="secondary" x-on:click="confirmRemoval"
-                          x-bind:disabled="!removalDownloaded || removalBusy">Confirm removal</button>
-                  <button type="button" class="secondary" x-on:click="cancelRemoval"
-                          x-bind:disabled="removalBusy">Keep bundle</button>
-                </div>
-              </div>
-            </li>
+      <div class="split registry-detail">
+        <section id="registry-verification" class="panel" aria-labelledby="verification-title">
+          <div class="section-heading">
+            <h2 id="verification-title" x-text="detail ? detail.batch : 'Verification'">Verification</h2>
+            <template x-if="detail"><p class="eyebrow" x-text="detail.metadata"></p></template>
+          </div>
+          <p class="hash mono muted" x-show="selectedHash"><code x-text="selectedHash"></code></p>
+          <p class="support" x-show="!detailLoading && !detailError && !detail">Select a memo hash to inspect its finalized records and verification steps.</p>
+          <p role="status" x-show="detailLoading">Checking the registration…</p>
+          <p class="error" role="alert" x-show="detailError" x-text="detailError"></p>
+          <template x-if="detail">
+            <div class="registry-index">
+              <p class="muted" x-text="detail.summary"></p>
+              <p class="chip step-pass" x-show="detail.s15Verified">S15 verified</p>
+              <p class="chip step-unknown" x-show="!detail.s15Verified">S15 verification incomplete</p>
+              <p class="notice" x-show="detail.stale">Verification used a stale chain index.</p>
+              <p class="notice" x-show="detail.refreshing">Refreshing the finalized registry in the background.</p>
+              <ol class="plain verification-steps">
+                <template x-for="step in detail.steps" x-bind:key="step.id">
+                  <li>
+                    <span class="chip" x-bind:class="step.tone" x-text="step.status"></span>
+                    <div><strong x-text="step.label"></strong><p x-text="step.detail"></p></div>
+                  </li>
+                </template>
+              </ol>
+            </div>
           </template>
-        </ul>
-        <p class="error" role="alert" x-show="importError" x-text="importError"></p>
-      </section>
+        </section>
 
-      <section id="registry-verification" class="panel" aria-labelledby="verification-title" x-show="detailLoading || detailError || detail">
-        <h2 id="verification-title">Verification</h2>
-        <p class="hash" x-show="selectedHash"><code x-text="selectedHash"></code></p>
-        <p role="status" x-show="detailLoading">Checking the registration…</p>
-        <p class="error" role="alert" x-show="detailError" x-text="detailError"></p>
-        <div class="registry-index" x-show="hasSavedSelection">
-          <button type="button" class="secondary" x-on:click="verifySelected"
-                  x-bind:disabled="detailLoading">Verify with my saved bundle</button>
-          <p>This sends your strategy preimages and journal to this server.</p>
-        </div>
-        <template x-if="detail">
-          <div class="registry-index">
-            <h3 x-text="detail.batch"></h3>
-            <p>Cohort cutoff <span x-text="detail.cutoff"></span></p>
-            <p class="muted" x-text="detail.summary"></p>
-            <p class="notice" x-show="detail.stale">Verification used a stale chain index.</p>
-            <ol class="plain verification-steps">
-              <template x-for="step in detail.steps" x-bind:key="step.id">
-                <li>
-                  <span class="step-status" x-bind:class="step.tone" x-text="step.status"></span>
-                  <div><strong x-text="step.label"></strong><p x-text="step.detail"></p></div>
+        <aside class="stack">
+          <section class="panel" aria-labelledby="reveal-title">
+            <h2 id="reveal-title">Verify a bundle</h2>
+            <p class="support">You keep your wallet registration bundle yourself. Revealing it sends the preimages and
+              journal to this server to check that they match the memo. S15 verification requires those preimages and
+              the journal to be published in the Git commit named in the payload.</p>
+            <button type="button" class="secondary" x-on:click="verifySelected" x-show="hasSavedSelection"
+                    x-bind:disabled="detailLoading">Verify with my saved bundle</button>
+            <div class="control">
+              <label for="reveal-file">Import a registration bundle</label>
+              <input id="reveal-file" type="file" accept=".json,application/json" x-on:change="importBundle">
+            </div>
+            <ul class="plain saved-bundles" x-show="stored.length" aria-label="Bundles saved in this browser">
+              <template x-for="row in stored" x-bind:key="row.hash">
+                <li class="registry-index">
+                  <strong class="hash" x-text="row.label"></strong>
+                  <div class="controls actions" x-show="row.hash !== removalHash">
+                    <button type="button" class="secondary" x-on:click="verifyStored(row.hash)">Verify saved bundle</button>
+                    <button type="button" class="secondary" x-on:click="downloadSaved(row.hash)">Download bundle</button>
+                    <button type="button" class="secondary" x-on:click="startRemoval(row.hash)"
+                            x-bind:disabled="removalBusy">Remove</button>
+                  </div>
+                  <div class="registry-index" x-show="row.hash === removalHash">
+                    <p>Download this bundle before removing it from this browser.</p>
+                    <div class="controls actions">
+                      <button type="button" class="secondary" x-on:click="downloadSaved(row.hash)"
+                              x-bind:disabled="removalBusy">Download bundle</button>
+                      <button type="button" class="secondary" x-on:click="confirmRemoval"
+                              x-bind:disabled="!removalDownloaded || removalBusy">Confirm removal</button>
+                      <button type="button" class="secondary" x-on:click="cancelRemoval"
+                              x-bind:disabled="removalBusy">Keep bundle</button>
+                    </div>
+                  </div>
                 </li>
               </template>
-            </ol>
-          </div>
-        </template>
-      </section>
+            </ul>
+            <p class="error" role="alert" x-show="importError" x-text="importError"></p>
+          </section>
+          <template x-if="detail">
+            <section class="panel paper" aria-labelledby="forward-title">
+              <h2 id="forward-title">Forward result</h2>
+              <p x-text="detail.forwardDetail"></p>
+              <p x-show="detail.forwardStart">An eligible forward evaluation uses pools that migrated after
+                <span x-text="detail.forwardStart"></span>.</p>
+              <p x-show="detail.pending" class="chip step-pending">Pending cohort cutoff</p>
+            </section>
+          </template>
+        </aside>
+      </div>
     </div>
   </main>
+  <footer class="shell footer">
+    <p>Research tool. Not financial advice.</p>
+    <div class="logos">
+      <div><span>Data powered by</span>
+        <a href="https://www.coingecko.com/en/api" target="_blank" rel="noopener noreferrer"><img src="/assets/coingecko-api-logo-on-dark.svg" alt="CoinGecko API" width="154" height="28"></a>
+      </div>
+      <div><span>On-chain data provided by</span>
+        <a href="https://www.geckoterminal.com" target="_blank" rel="noopener noreferrer"><img src="/assets/geckoterminal-logo-on-dark.svg" alt="GeckoTerminal" width="147" height="28"></a>
+      </div>
+    </div>
+  </footer>
 </body>
 </html>
