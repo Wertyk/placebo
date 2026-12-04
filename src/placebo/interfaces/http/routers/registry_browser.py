@@ -30,15 +30,20 @@ from placebo.interfaces.http.registry_input import (
     spec_preimages,
     validated_journal,
 )
-from placebo.interfaces.http.registry_verification import require_published_provenance, verify_registration_steps
+from placebo.interfaces.http.registry_verification import (
+    evaluator_code,
+    require_published_provenance,
+    verify_registration_steps,
+)
 from placebo.interfaces.http.request_body import read_json
 from placebo.interfaces.http.routers.registry import registry_envelope
-from placebo.interfaces.http.schemas import compact_json
+from placebo.interfaces.http.schemas import MARKET_ATTRIBUTION, RegistryDetailResponse, compact_json
 from placebo.interfaces.published_registry import load_published_payloads, verify_record
 from placebo.interfaces.registry_provenance import journal_commitment
 
 router = APIRouter()
 _PAYLOADS = CHECKOUT / "registry"
+_FORWARD = _PAYLOADS / "forward"
 _READ_LIMIT = [Depends(rate_limit("registry_read"))]
 
 
@@ -255,7 +260,7 @@ def registry_index(request: Request) -> dict[str, object]:
     }
 
 
-@router.get("/registry/{memo_hash}", dependencies=_READ_LIMIT)
+@router.get("/registry/{memo_hash}", dependencies=_READ_LIMIT, response_model=RegistryDetailResponse)
 def registry_detail(request: Request, memo_hash: str) -> dict[str, object]:
     if not HEX_DIGEST.fullmatch(memo_hash):
         raise HTTPException(422, "Expected a 64-character lowercase hexadecimal memo hash.")
@@ -269,7 +274,10 @@ def registry_detail(request: Request, memo_hash: str) -> dict[str, object]:
         raise HTTPException(404, "No finalized registration found for this memo hash in the available index.")
     published, _ = load_published_payloads(_PAYLOADS)
     payload = published.get(memo_hash)
-    verified = verify_registration_steps(payload, matching)
+    verified = verify_registration_steps(payload, matching, forward_dir=_FORWARD, clock=request.app.state.clock)
+    envelope = registry_envelope(request)
+    if verified.forward is not None:
+        envelope["attribution"] = [item.model_dump() for item in MARKET_ATTRIBUTION]
     return {
         "payload_sha256": memo_hash,
         "payload": payload.canonical_bytes().decode("ascii") if payload is not None else None,
@@ -279,7 +287,9 @@ def registry_detail(request: Request, memo_hash: str) -> dict[str, object]:
         "s15_verified": verified.s15_verified,
         "stale": snapshot.stale,
         "refreshing": snapshot.refreshing,
-        **registry_envelope(request),
+        "forward": verified.forward,
+        "evaluator_code": evaluator_code(verified.forward),
+        **envelope,
     }
 
 

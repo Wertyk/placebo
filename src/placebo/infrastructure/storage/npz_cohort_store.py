@@ -29,7 +29,7 @@ _PRIOR_FORMAT = "placebo/cohort-npz/v4"
 _COINGECKO_MAX_AGE_SECONDS = COINGECKO_COHORT_MAX_AGE_SECONDS
 _COINGECKO_LABEL = re.compile(r"\bcoingecko\b", re.IGNORECASE)
 _MAX_POOLS = 50_000
-_MAX_ARCHIVE_UNCOMPRESSED_BYTES = 512 * 1024**2
+_MAX_ARCHIVE_UNCOMPRESSED_BYTES = 1280 * 1024**2
 _MAX_METADATA_BYTES = 32 * 1024**2
 _MAX_PURGE_METADATA_BYTES = 512 * 1024**2
 _MAX_NPY_HEADER_BYTES = 10_000
@@ -279,7 +279,25 @@ def _validate_metadata_size(size: int, *, max_bytes: int = _MAX_METADATA_BYTES) 
 
 def _validate_total_size(size: int) -> None:
     if size > _MAX_ARCHIVE_UNCOMPRESSED_BYTES:
-        raise ValueError(f"cohort archive uncompressed size exceeds {_MAX_ARCHIVE_UNCOMPRESSED_BYTES} bytes")
+        raise ValueError(
+            f"cohort archive uncompressed size exceeds {_MAX_ARCHIVE_UNCOMPRESSED_BYTES:,} bytes "
+            f"(actual or projected size: {size:,} bytes)"
+        )
+
+
+def check_projected_archive_size(n_pools: int, n_bars: int) -> None:
+    """Budget for every scanned pool having a full-width row and for all headers and metadata."""
+    _validate_dimensions(n_bars, n_pools)
+    bar_bytes = sum(1 if name in _BOOL_ARRAY_FIELDS else 8 for name in _BAR_ARRAY_FIELDS)
+    pool_bytes = sum(
+        1 if name in _BOOL_ARRAY_FIELDS else 8 for name in COHORT_ARRAY_FIELDS if name not in _BAR_ARRAY_FIELDS
+    )
+    _validate_total_size(
+        n_pools * (n_bars * bar_bytes + pool_bytes)
+        + _MAX_METADATA_BYTES
+        + len(COHORT_ARRAY_FIELDS) * (_MAX_NPY_HEADER_BYTES + 10)
+        + _EXPIRY_HEADER.size
+    )
 
 
 def _validate_save_layout(cohort: Cohort, arrays: dict[str, np.ndarray]) -> None:

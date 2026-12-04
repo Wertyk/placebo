@@ -86,8 +86,12 @@ def _required_spec_digests(payload: RegistrationPayload, cwd: Path | None) -> se
 
 
 def verify_provenance(
-    payload: RegistrationPayload, manifest: dict[str, str] | None = None, *, cwd: Path | None = None
-) -> None:
+    payload: RegistrationPayload,
+    manifest: dict[str, str] | None = None,
+    *,
+    cwd: Path | None = None,
+    original_blobs: bool = False,
+) -> dict[str, str]:
     commit, committed = frozen_manifest(payload.git_commit, cwd=cwd)
     if commit != payload.git_commit:
         raise ValueError("git_commit must identify a Git commit object")
@@ -95,20 +99,27 @@ def verify_provenance(
         raise ValueError(f"payload semantics manifest does not match Git commit {payload.git_commit}")
     # Compare against trusted installed sources before parsing; a payload can name arbitrary local Git objects.
     if installed_canonicalizer_digest() != committed["canonicalizer_sha256"]:
-        raise ValueError(f"installed canonicalizer differs from Git commit {payload.git_commit}")
+        raise ValueError(
+            f"installed canonicalizer differs from Git commit {payload.git_commit} (canonicalizer_sha256). "
+            "Check out code with the frozen v1 semantics."
+        )
     if payload.semantics != frozen_v1_manifest(cwd=_CHECKOUT):
         raise ValueError("the payload manifest is not the frozen v1 semantics")
 
     required = _required_spec_digests(payload, cwd)
-    missing = required - committed_spec_preimages(payload.git_commit, required, cwd=cwd).keys()
+    preimages = committed_spec_preimages(payload.git_commit, required, cwd=cwd, original_blobs=original_blobs)
+    missing = required - preimages.keys()
     if missing:
         kind = "spec" if payload.journal_head is None else "journal spec"
         raise ValueError(
             f"no committed {kind} preimage at Git commit {payload.git_commit} for {', '.join(sorted(missing))}"
         )
+    return {digest: preimages[digest] for digest in payload.specs}
 
 
-def committed_spec_preimages(commit: str, required: set[str], *, cwd: Path | None = None) -> dict[str, str]:
+def committed_spec_preimages(
+    commit: str, required: set[str], *, cwd: Path | None = None, original_blobs: bool = False
+) -> dict[str, str]:
     preimages: dict[str, str] = {}
     for blob in bootstrap.committed_json_blobs(commit, "specs/", recursive=True, cwd=cwd):
         try:
@@ -117,7 +128,7 @@ def committed_spec_preimages(commit: str, required: set[str], *, cwd: Path | Non
             continue
         digest = sha256(raw).hexdigest()
         if digest in required:
-            preimages[digest] = raw.decode("ascii")
+            preimages[digest] = blob.decode("utf-8") if original_blobs else raw.decode("ascii")
         if preimages.keys() == required:
             break
     return preimages

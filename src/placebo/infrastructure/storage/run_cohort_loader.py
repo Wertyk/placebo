@@ -82,6 +82,10 @@ def load_run_cohort(
         raise
     if by_fingerprint and reference != cohort.provenance.fingerprint:
         raise ValueError("requested cohort fingerprint does not match the archive")
+    return describe_run_cohort(cohort)
+
+
+def describe_run_cohort(cohort: Cohort) -> LoadedCohort:
     used, dispatched = _source_endpoints(cohort)
     return LoadedCohort(
         cohort,

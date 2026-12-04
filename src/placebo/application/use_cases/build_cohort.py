@@ -1,5 +1,6 @@
-"""Build a historical PumpSwap cohort from finalized migrations and CoinGecko."""
+"""Build a PumpSwap cohort from finalized migrations and CoinGecko."""
 
+import asyncio
 import json
 import math
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -12,7 +13,14 @@ from typing import Protocol
 from placebo.application.ports import CohortMarketData
 from placebo.application.ports_onchain import CohortMigrationSource, OnchainReadError
 from placebo.application.use_cases.scan_migrations import MigrationScan, scan_migrations
-from placebo.domain.cohort.builder import Candle, PoolBars, assemble_cohort, index_pool_candles
+from placebo.domain.cohort.builder import (
+    Candle,
+    PoolBars,
+    assemble_cohort,
+    forward_grid_start,
+    index_forward_pool_candles,
+    index_pool_candles,
+)
 from placebo.domain.cohort.model import BAR_SECONDS, Cohort, Provenance
 from placebo.domain.errors import (
     CallBudgetExceeded,
@@ -49,6 +57,23 @@ _LISTING_RETRY_DELAY = timedelta(seconds=65)
 _BAR = timedelta(seconds=BAR_SECONDS)
 _SECOND = timedelta(seconds=1)
 _HOUR = timedelta(hours=1)
+_CANDLE_PROGRESS_INTERVAL = 100
+
+type CandleProgress = Callable[[int, int, int], None]
+
+
+@dataclass(frozen=True, slots=True)
+class CohortBuilder:
+    git_sha: str
+    dirty: bool
+    source_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class ForwardCohortContext:
+    payload_sha256: str
+    signature: str
+    builder: CohortBuilder
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,9 +81,35 @@ class CohortWindow:
     start: datetime
     end: datetime
     cutoff: datetime | None = None
+    forward: bool = False
+    registration: ForwardCohortContext | None = None
+
+    @property
+    def scan_start(self) -> datetime:
+        # Finalized block times have whole-second precision. Move the inclusive bound strictly past registration.
+        return self.start + timedelta(microseconds=1) if self.forward else self.start
+
+    def forward_params(self) -> dict[str, int | str]:
+        start = int(self.start.timestamp())
+        cutoff = int(self.t_end.timestamp())
+        identity = (
+            {"payload_sha256": self.registration.payload_sha256, "signature": self.registration.signature}
+            if self.registration is not None
+            else {}
+        )
+        return {
+            **identity,
+            "forward": 1,
+            "registration_block_time": start,
+            "migration_start_unix": start,
+            "migration_end_unix": cutoff,
+            "cutoff_unix": cutoff,
+        }
 
     @property
     def t0(self) -> datetime:
+        if self.forward:
+            return datetime.fromtimestamp(forward_grid_start(int(self.start.timestamp())), UTC)
         return _floor_bar(self.start)
 
     @property
@@ -76,6 +127,8 @@ class CohortWindow:
         cutoff = self.t_end
         if cutoff.utcoffset() != timedelta(0) or cutoff != _floor_bar(cutoff) or cutoff < self.end:
             raise ValueError("--cutoff must be a five-minute UTC boundary at or after --to")
+        if self.forward and (self.start.microsecond or self.cutoff != self.end):
+            raise ValueError("forward cohorts require a whole-second registration time and cutoff at the migration end")
         if cutoff > now:
             raise ValueError("--cutoff must be closed at build time")
         if cutoff - self.start > _MAX_CHART_SPAN:
@@ -157,16 +210,18 @@ class _TimedCohortMarketData(CohortMarketData, Protocol):
 @dataclass(slots=True)
 class _MarketRead:
     port: _TimedCohortMarketData
+    attempt_counter: Callable[[], int] | None = None
     oldest: float | None = None
     endpoints: set[str] = field(default_factory=set)
     endpoint_calls: dict[str, int] = field(default_factory=dict)
 
     async def request[T](self, endpoint: str, response: Awaitable[T]) -> T:
-        attempts_before = self.port.attempts
+        counter = self.attempt_counter or (lambda: self.port.attempts)
+        attempts_before = counter()
         try:
             return await response
         finally:
-            if calls := self.port.attempts - attempts_before:
+            if calls := counter() - attempts_before:
                 self.endpoint_calls[endpoint] = self.endpoint_calls.get(endpoint, 0) + calls
 
     def observe(self, endpoint: str) -> float:
@@ -199,19 +254,29 @@ async def build_cohort(  # noqa: PLR0913
     clock: Callable[[], datetime],
     sleep: Callable[[float], Awaitable[None]],
     additional_authorities: tuple[str, ...] = (),
+    check_archive_size: Callable[[int, int], None] | None = None,
+    candle_concurrency: int = 1,
+    progress: CandleProgress | None = None,
+    attempt_counter: Callable[[], int] | None = None,
 ) -> CohortBuild:
     """Return a census even when required chain, chart or listing coverage is incomplete."""
     window.validate(clock())
+    if candle_concurrency < 1:
+        raise ValueError("candle concurrency must be positive")
+    if candle_concurrency > 1 and attempt_counter is None:
+        raise ValueError("parallel candle reads require task-local attempt counts")
     initial_attempts = market.attempts
     initial_rpc_calls = source.rpc_calls
-    scan = scan_migrations(source, window.start, window.end, additional_authorities=additional_authorities)
+    scan = scan_migrations(source, window.scan_start, window.end, additional_authorities=additional_authorities)
     migrations = sorted(scan.pools, key=lambda pool: pool.pool_address)
-    read = _MarketRead(market)
-    candles, no_trades, gaps = await _collect_candles(read, migrations, window)
+    if check_archive_size is not None:
+        check_archive_size(len(migrations), int((window.t_end - window.t0).total_seconds()) // BAR_SECONDS)
+    read = _MarketRead(market, attempt_counter)
+    candles, no_trades, gaps = await _collect_candles(read, migrations, window, candle_concurrency, progress)
     listing, chain_gaps = await _cross_check(
         source, read, window, clock, scan, is_canonical_pool=is_canonical_pool, sleep=sleep
     )
-    survivor_statuses = await _snapshot_survivors(read, tuple(candles))
+    survivor_statuses = {} if window.forward else await _snapshot_survivors(read, tuple(candles))
     built_at = clock().timestamp()
     snapshots = {}
     for pool_id, (survives, origin) in survivor_statuses.items():
@@ -225,7 +290,7 @@ async def build_cohort(  # noqa: PLR0913
         candle_pool_ids=tuple(candles),
         no_trade_pool_ids=tuple(no_trades),
         candle_gaps=tuple(gaps),
-        snapshot_missing_pool_ids=tuple(sorted(candles.keys() - snapshots.keys())),
+        snapshot_missing_pool_ids=() if window.forward else tuple(sorted(candles.keys() - snapshots.keys())),
         listing=listing,
         api_calls=market.attempts - initial_attempts,
         rpc_calls=source.rpc_calls - initial_rpc_calls,
@@ -251,6 +316,19 @@ def _encode_strings(values: Iterable[str]) -> str:
 
 
 def _provenance(window: CohortWindow, report: CohortCoverage, acquired: float, read: _MarketRead) -> Provenance:
+    forward_params: dict[str, int | str] = {}
+    if window.forward:
+        forward_params.update(window.forward_params())
+        forward_params["uncovered_authorities"] = _encode_strings(report.scan.uncovered_authorities)
+        if window.registration is not None:
+            builder = window.registration.builder
+            forward_params.update(
+                builder_git_sha=builder.git_sha,
+                builder_dirty=int(builder.dirty),
+                builder_source_sha256=builder.source_sha256,
+            )
+    else:
+        forward_params["survivor_volume_24h_usd"] = _SURVIVOR_VOLUME_24H_USD
     return Provenance(
         synthetic=False,
         source="solana-mainnet-pump-migrations+coingecko",
@@ -259,36 +337,60 @@ def _provenance(window: CohortWindow, report: CohortCoverage, acquired: float, r
             "migration_start_unix": window.start.timestamp(),
             "migration_end_unix": window.end.timestamp(),
             "cutoff_unix": int(window.t_end.timestamp()),
-            "survivor_volume_24h_usd": _SURVIVOR_VOLUME_24H_USD,
             "trade_range_checked": int(_TRADE_ENDPOINT in read.endpoints),
             "withdraw_authorities": _encode_strings(report.scan.authorities),
             "authority_history_verified": int(report.scan.authority_history_verified),
             "coingecko_endpoints": _encode_strings(read.endpoints),
             "coingecko_dispatched_endpoints": _encode_strings(read.endpoint_calls),
+            **forward_params,
         },
         candle_provider="coingecko",
         acquired_at_unix=acquired,
         no_trade_pool_ids=report.no_trade_pool_ids,
-        snapshot_missing_pool_ids=report.snapshot_missing_pool_ids,
+        snapshot_missing_pool_ids=None if window.forward else report.snapshot_missing_pool_ids,
     )
 
 
 async def _collect_candles(
-    read: _MarketRead, migrations: list[Migration], window: CohortWindow
+    read: _MarketRead,
+    migrations: list[Migration],
+    window: CohortWindow,
+    concurrency: int,
+    progress: CandleProgress | None,
 ) -> tuple[dict[str, dict[int, Candle]], list[str], list[PoolGap]]:
+    remaining = iter(migrations)
+    results: dict[str, dict[int, Candle] | PoolGap] = {}
+    initial_attempts = read.port.attempts
+
+    async def collect() -> None:
+        for pool in remaining:
+            address = pool.pool_address
+            try:
+                results[address] = await _pool_candles(read, pool, window)
+            except (PlaceboError, _CoverageError) as exc:
+                results[address] = PoolGap(address, _reason(exc))
+            done = len(results)
+            if progress is not None and (done % _CANDLE_PROGRESS_INTERVAL == 0 or done == len(migrations)):
+                progress(done, len(migrations), read.port.attempts - initial_attempts)
+
+    if concurrency == 1:
+        await collect()
+    else:
+        async with asyncio.TaskGroup() as group:
+            for _ in range(min(concurrency, len(migrations))):
+                group.create_task(collect())
+
     candles: dict[str, dict[int, Candle]] = {}
     no_trades: list[str] = []
     gaps: list[PoolGap] = []
-    for pool in migrations:
-        try:
-            indexed = await _pool_candles(read, pool, window)
-        except (PlaceboError, _CoverageError) as exc:
-            gaps.append(PoolGap(pool.pool_address, _reason(exc)))
-            continue
-        if indexed:
-            candles[pool.pool_address] = indexed
+    for address in sorted(results):
+        entry = results[address]
+        if isinstance(entry, PoolGap):
+            gaps.append(entry)
+        elif entry:
+            candles[address] = entry
         else:
-            no_trades.append(pool.pool_address)
+            no_trades.append(address)
     return candles, no_trades, gaps
 
 
@@ -305,6 +407,14 @@ async def _pool_candles(read: _MarketRead, pool: Migration, window: CohortWindow
     candles = tuple(_usd_volume_candle(candle, usd[ts]) for ts, candle in sorted(native.items()))
     if any(current.open != prior.close for prior, current in pairwise(candles)):
         raise _CoverageError("discontinuous_native_open")
+    if window.forward:
+        return index_forward_pool_candles(
+            candles,
+            registration_block_time=int(window.start.timestamp()),
+            migration_time=int(pool.block_time.timestamp()),
+            cutoff_unix=int(cutoff.timestamp()),
+            currency="token",
+        )
     return index_pool_candles(
         candles, t0_unix=int(window.t0.timestamp()), cutoff_unix=int(cutoff.timestamp()), currency="token"
     )
@@ -438,7 +548,8 @@ class _ListedPools:
 
     def add(self, pools: tuple[PoolRef, ...], window: CohortWindow, is_canonical: Callable[[PoolRef], bool]) -> None:
         for pool in pools:
-            if pool.network == NETWORK and pool.dex_id == DEX and window.start <= pool.created_at < window.end:
+            created = pool.created_at.replace(microsecond=0) if window.forward else pool.created_at
+            if pool.network == NETWORK and pool.dex_id == DEX and window.scan_start <= created < window.end:
                 accepted = is_canonical(pool)
                 (self.canonical if accepted else self.rejected).add(pool.address)
 
@@ -513,7 +624,7 @@ def _resolve_listing_discrepancies(
             created = None
         if created is None or created.utcoffset() != timedelta(0):
             gaps.append(PoolGap(pool, "creation_unverified"))
-        elif window.start <= created < window.end:
+        elif window.scan_start <= created < window.end:
             gaps.append(PoolGap(pool, "migration_missing_from_scan"))
         else:
             resolved.append(pool)

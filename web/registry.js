@@ -1,6 +1,6 @@
 import { BUNDLE_KEY, HEX, REGISTRY, checkDetailBytes, downloadBundle, readBundles, removeBundle, revealBundle, sha256Hex,
   validAccount, validSignature } from "./registry-core.js";
-import { count, short, utc } from "./ui.js";
+import { count, percent, placeboReliability, probability, short, utc } from "./ui.js";
 
 const API = "/api/registry";
 const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
@@ -26,6 +26,46 @@ function badge(record, stored) {
   if (!stored) return "Payload not published";
   return validSignature(record.signature) && stored.bundle.signature === record.signature
     ? "Yours · saved bundle" : "Bundle saved locally";
+}
+
+export function forwardResultView(result, verified, evaluatorCode) {
+  if (!verified || !result) return null;
+  const provisional = result.status === "provisional";
+  const trials = count(result.n_trials);
+  return {
+    badge: provisional ? "Provisional" : "Final",
+    provisional,
+    reportDate: utc(result.report_at),
+    evaluator: evaluatorCode === "verified"
+      ? `Evaluator code: verified at ${result.provenance.git_sha}`
+      : "Evaluator code: self-reported — commit not in this repository",
+    rows: result.specs.map(row => {
+      const warnings = [];
+      const counts = row.counts;
+      if (counts?.attempts === 0 && counts.decisions > 0) {
+        warnings.push(`All ${count(counts.decisions)} decisions are still open at the cutoff (censored)`);
+      }
+      if (row.fallback_attempts) warnings.push(`Fallback: ${count(row.fallback_attempts)} attempts`);
+      if (row.low_trades) warnings.push("Fewer than 30 uncensored attempts");
+      if (row.unreliable) warnings.push(placeboReliability("unreliable: strata too small", row.collision_rate));
+      if (row.status === "no_trades") warnings.push("No trades");
+      if (row.status === "no_signal") warnings.push("No signal");
+      if (row.status === "failed") warnings.push(row.reason ? `Failed · ${row.reason}` : "Failed");
+      return {
+        key: row.spec_sha256,
+        name: row.name || short(row.spec_sha256),
+        decisions: count(counts?.decisions),
+        attempts: count(counts?.attempts),
+        censored: count(counts?.censored),
+        mean: percent(row.realistic_mean_net_return, true),
+        p: probability(row.p_value, 5),
+        adjustedP: `${probability(row.adjusted_p_value, 5)} · ${trials}`,
+        mde: percent(row.sidak_fraction_of_notional),
+        warnings: warnings.join(" · ") || "—",
+        verdict: provisional ? "" : row.verdict?.text ?? "",
+      };
+    }),
+  };
 }
 
 export function registryPage() {
@@ -147,25 +187,31 @@ export function registryPage() {
         const { payload, steps: browserSteps } = await checkDetailBytes(detail, expected, bundle);
         const cutoff = payload ? utc(payload.t_end) : "unverified";
         const authority = detail.records.find(row => !row.duplicate_of && !row.authority_unverified);
-        const s15Verified = Boolean(payload && authority && S15_STEPS.every(id =>
-          detail.steps.some(step => step.id === id && step.status === "pass")));
+        const browserVerified = browserSteps.length > 0 && browserSteps.every(step => step.status === "pass");
+        const s15Verified = Boolean(payload && authority && detail.s15_verified === true && browserVerified &&
+          S15_STEPS.every(id => detail.steps.some(step => step.id === id && step.status === "pass")));
         const pending = s15Verified && payload.t_end > Date.now() / 1000;
         const forwardDetail = payload
           ? `No forward result has been published. Cohort cutoff: ${cutoff}.`
           : "No forward result has been published. The cohort cutoff is unavailable.";
+        const publishedStep = detail.steps.find(step => step.id === "forward");
+        const forwardVerified = s15Verified && publishedStep?.status === "pass" &&
+          detail.steps.every(step => step.status === "pass");
+        const forward = forwardResultView(detail.forward, forwardVerified, detail.evaluator_code);
         const steps = [...detail.steps, ...browserSteps].map(step =>
-          step.id === "forward" && (step.status !== "pass" || !s15Verified)
+          step.id === "forward" && (!s15Verified || (!forward && step.status !== "fail"))
             ? { ...step, status: "unknown", detail: forwardDetail } : step);
-        const forward = steps.find(step => step.id === "forward");
+        const forwardStep = steps.find(step => step.id === "forward");
         if (version !== selection) return;
         this.selectedHash = expected;
         this.detail = {
           batch: payload?.batch ?? "unverified",
           cutoff,
           forwardStart: s15Verified && authority.block_time != null ? utc(authority.block_time) : "",
-          pending,
+          pending: pending && !forward,
           s15Verified,
-          forwardDetail: forward?.detail ?? forwardDetail,
+          forward,
+          forwardDetail: forwardStep?.detail ?? forwardDetail,
           stale: detail.stale,
           refreshing: detail.refreshing,
           metadata: payload ? `${count(payload.specs.length)} strategies · N = ${count(payload.n_trials)}` : "",

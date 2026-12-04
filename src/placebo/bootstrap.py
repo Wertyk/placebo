@@ -16,7 +16,7 @@ from solders.signature import Signature
 
 from placebo.application.ports_onchain import CohortMigrationSource, OnchainReadError
 from placebo.application.ports_registry import RegistryChain, RegistryTransaction
-from placebo.application.use_cases.build_cohort import CohortBuild, CohortWindow, build_cohort
+from placebo.application.use_cases.build_cohort import CandleProgress, CohortBuild, CohortWindow, build_cohort
 from placebo.application.use_cases.prepare_registration import PreparedRegistration, prepare_registration
 from placebo.application.use_cases.probe_data import DEFAULT_PAGE_CAP, probe_data
 from placebo.application.use_cases.record_demo import record_demo as record_demo_use_case
@@ -44,7 +44,11 @@ from placebo.infrastructure.solana.tx_builder import (
     registration_payer,
 )
 from placebo.infrastructure.storage.evidence_json import write_evidence_json
-from placebo.infrastructure.storage.npz_cohort_store import purge_expired_coingecko_archives, save_cohort
+from placebo.infrastructure.storage.npz_cohort_store import (
+    check_projected_archive_size,
+    purge_expired_coingecko_archives,
+    save_cohort,
+)
 from placebo.infrastructure.storage.run_cohort_loader import (
     CohortSummary,
     load_run_cohort,
@@ -53,12 +57,18 @@ from placebo.infrastructure.storage.run_cohort_loader import (
     CohortUnavailableError as ArchiveUnavailableError,
 )
 from placebo.infrastructure.storage.run_cohort_loader import (
+    describe_run_cohort as describe_archive,
+)
+from placebo.infrastructure.storage.run_cohort_loader import (
     read_cohort_summaries as summarize_archives,
 )
 
 CohortUnavailableError = ArchiveUnavailableError
+describe_run_cohort = describe_archive
 GitCommitUnavailableError = git_provenance.GitCommitUnavailableError
 read_build_info = git_provenance.read_build_info
+read_forward_build_info = git_provenance.read_forward_build_info
+committed_source_digest = git_provenance.committed_source_digest
 canonicalizer_digest = git_provenance.canonicalizer_digest
 committed_json_blobs = git_provenance.committed_json_blobs
 frozen_manifest = git_provenance.frozen_manifest
@@ -139,9 +149,14 @@ def solana_migration_source() -> Generator[CohortMigrationSource]:
 
 
 async def run_cohort_build(
-    window: CohortWindow, *, max_calls: int, additional_authorities: tuple[str, ...] = ()
+    window: CohortWindow,
+    *,
+    max_calls: int,
+    additional_authorities: tuple[str, ...] = (),
+    candle_concurrency: int = 1,
+    progress: CandleProgress | None = None,
 ) -> CohortBuild:
-    async with coingecko(max_calls=max_calls, fresh_snapshots=True) as market:
+    async with coingecko(max_calls=max_calls, fresh_snapshots=not window.forward) as market:
         with solana_migration_source() as source:
             return await build_cohort(
                 source,
@@ -151,6 +166,10 @@ async def run_cohort_build(
                 clock=lambda: datetime.now(UTC),
                 sleep=asyncio.sleep,
                 additional_authorities=additional_authorities,
+                check_archive_size=check_projected_archive_size if window.forward else None,
+                candle_concurrency=candle_concurrency,
+                progress=progress,
+                attempt_counter=lambda: market.task_attempts,
             )
 
 

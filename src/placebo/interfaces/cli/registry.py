@@ -19,7 +19,7 @@ from placebo.domain.registry.payload import (
     report_cutoff,
 )
 from placebo.domain.spec.canonical import spec_sha256
-from placebo.interfaces.published_registry import load_published_payloads, parse_payload, verify_record
+from placebo.interfaces.published_registry import batch_filename, load_published_payloads, parse_payload, verify_record
 from placebo.interfaces.registry_provenance import (
     frozen_manifest,
     journal_commitment,
@@ -45,9 +45,7 @@ def _spec_hash(path: Path) -> str:
 
 
 def _publication_path(batch: str) -> Path:
-    if batch in {".", ".."} or "/" in batch or "\\" in batch:
-        raise ValueError("batch must be a single filename component for publication")
-    return Path("registry") / f"{batch}.json"
+    return Path("registry") / batch_filename(batch)
 
 
 def _publish_payload(path: Path, canonical: bytes) -> None:

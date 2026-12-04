@@ -132,6 +132,10 @@ class CoinGecko:
         return self._client.attempts
 
     @property
+    def task_attempts(self) -> int:
+        return self._client.task_attempts
+
+    @property
     def last_receipt_unix(self) -> float | None:
         return self._client.last_receipt_unix
 

@@ -1,16 +1,23 @@
 """Produce the same verification steps for published and self-custodied payloads."""
 
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from logging import getLogger
+from pathlib import Path
 from threading import Lock
-from typing import Literal, TypedDict
+from time import time
+from typing import TypedDict
 
 from placebo import bootstrap
 from placebo.domain.registry.payload import RegistrationPayload
 from placebo.domain.registry.record import RegistrationRecord, verify_registration_commitment
 from placebo.domain.spec.errors import SpecError
 from placebo.interfaces.http.registry_input import CHECKOUT, VerifyRequest, spec_preimages, validated_journal
+from placebo.interfaces.http.schemas import EvaluatorCode, ForwardPublication, RegistryStepStatus
+from placebo.interfaces.published_forward import matches_registration, parse_forward
+from placebo.interfaces.published_registry import batch_filename
 from placebo.interfaces.registry_provenance import (
     committed_journal,
     committed_spec_preimages,
@@ -21,14 +28,14 @@ from placebo.interfaces.registry_provenance import (
 
 _SPEC_LABEL = "Canonical spec preimages committed in Git"
 _JOURNAL_LABEL = "Trial journal committed in Git"
-
-type StepStatus = Literal["pass", "fail", "unknown"]
+_FORWARD_LABEL = "Forward evaluation"
+_logger = getLogger(__name__)
 
 
 class Step(TypedDict):
     id: str
     label: str
-    status: StepStatus
+    status: RegistryStepStatus
     detail: str
 
 
@@ -37,6 +44,7 @@ class Verification:
     steps: list[Step]
     spec_preimages: dict[str, str]
     s15_verified: bool = False
+    forward: ForwardPublication | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +61,7 @@ _published_lock = Lock()
 _published: OrderedDict[tuple[str, str], PayloadProvenance] = OrderedDict()
 
 
-def _step(id_: str, label: str, status: StepStatus, detail: str) -> Step:
+def _step(id_: str, label: str, status: RegistryStepStatus, detail: str) -> Step:
     return {"id": id_, "label": label, "status": status, "detail": detail}
 
 
@@ -215,12 +223,14 @@ def require_published_provenance(payload: RegistrationPayload) -> None:
             raise ValueError(step["detail"])
 
 
-def verify_registration_steps(
+def verify_registration_steps(  # noqa: PLR0913
     payload: RegistrationPayload | None,
     records: tuple[RegistrationRecord, ...],
     *,
     reveal: VerifyRequest | None = None,
     index_incomplete: bool = False,
+    forward_dir: Path | None = None,
+    clock: Callable[[], float] = time,
 ) -> Verification:
     authority = next(
         (record for record in records if record.duplicate_of is None and not record.authority_unverified), None
@@ -255,7 +265,7 @@ def verify_registration_steps(
                 before,
                 _step(
                     "forward",
-                    "Forward evaluation",
+                    _FORWARD_LABEL,
                     "unknown",
                     "No forward result has been published. The cohort cutoff is unavailable.",
                 ),
@@ -284,12 +294,9 @@ def verify_registration_steps(
             )
         else:
             before = _step("before_t_end", timing_label, "pass", "The block time precedes the cohort cutoff.")
-    try:
-        cutoff = datetime.fromtimestamp(payload.t_end, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    except OSError, OverflowError, ValueError:
-        cutoff = f"Unix time {payload.t_end} (UTC)"
+    cutoff = _utc(payload.t_end)
     forward = _step(
-        "forward", "Forward evaluation", "unknown", f"No forward result has been published. Cohort cutoff: {cutoff}."
+        "forward", _FORWARD_LABEL, "unknown", f"No forward result has been published. Cohort cutoff: {cutoff}."
     )
     steps = [
         onchain,
@@ -305,4 +312,53 @@ def verify_registration_steps(
     if reveal is not None:
         preimages, revealed = _revealed_preimages(payload, reveal)
         steps.extend(revealed)
-    return Verification([*steps, forward], preimages, verified)
+    publication = None
+    if verified and authority is not None and forward_dir is not None:
+        published_step, publication = _published_forward(forward_dir, payload, authority, now=clock())
+        if published_step is not None:
+            forward = published_step
+    return Verification([*steps, forward], preimages, verified, publication)
+
+
+def _utc(timestamp: int) -> str:
+    try:
+        return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except OSError, OverflowError, ValueError:
+        return f"Unix time {timestamp} (UTC)"
+
+
+def _published_forward(
+    directory: Path, payload: RegistrationPayload, authority: RegistrationRecord, *, now: float
+) -> tuple[Step | None, ForwardPublication | None]:
+    try:
+        path = directory / batch_filename(payload.batch)
+        publication = parse_forward(path.read_bytes())
+        if not matches_registration(publication, payload, authority, now=now):
+            raise ValueError("forward result does not match the registration")
+    except FileNotFoundError:
+        return None, None
+    except OSError, ValueError, OverflowError, RecursionError:
+        _logger.warning("Invalid or mismatching forward publication for registry memo %s", authority.memo_hash)
+        return (
+            _step("forward", _FORWARD_LABEL, "fail", "Published forward result does not match this registration"),
+            None,
+        )
+    if publication.status == "provisional":
+        detail = (
+            f"Provisional forward result as of {_utc(publication.as_of)}; "
+            f"the verdict is fixed at {_utc(publication.report_at)}"
+        )
+    else:
+        detail = f"Final forward result (cutoff {_utc(publication.cutoff_unix)})"
+    return _step("forward", _FORWARD_LABEL, "pass", detail), publication
+
+
+def evaluator_code(publication: ForwardPublication | None) -> EvaluatorCode | None:
+    if publication is None:
+        return None
+    provenance = publication.provenance
+    try:
+        actual = bootstrap.committed_source_digest(provenance.git_sha, cwd=CHECKOUT)
+    except OSError, ValueError:
+        return "self_reported"
+    return "verified" if actual == provenance.source_sha256 else "self_reported"

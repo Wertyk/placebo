@@ -165,6 +165,17 @@ def _validated[T](mapper: Callable[[Payload], T], payload: Payload) -> T | None:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class _Receipt:
+    origin: float | None = None
+    received: float | None = None
+    age: int | None = None
+    date: float | None = None
+
+
+_EMPTY_RECEIPT = _Receipt()
+
+
 class CoinGeckoClient:
     def __init__(  # noqa: PLR0913
         self,
@@ -201,10 +212,8 @@ class CoinGeckoClient:
         self._now = now
         self._jitter = jitter
         self._attempts = 0
-        self.last_receipt_unix: float | None = None
-        self.last_received_at_unix: float | None = None
-        self.last_response_age_seconds: int | None = None
-        self.last_response_date_unix: float | None = None
+        self._task_attempts: ContextVar[int] = ContextVar("coingecko_task_attempts", default=0)
+        self._receipt: ContextVar[_Receipt] = ContextVar("coingecko_receipt", default=_EMPTY_RECEIPT)
         self._http = httpx.AsyncClient(
             base_url=BASE_URL,
             timeout=timeout_seconds,
@@ -219,6 +228,26 @@ class CoinGeckoClient:
     @property
     def attempts(self) -> int:
         return self._attempts
+
+    @property
+    def task_attempts(self) -> int:
+        return self._task_attempts.get()
+
+    @property
+    def last_receipt_unix(self) -> float | None:
+        return self._receipt.get().origin
+
+    @property
+    def last_received_at_unix(self) -> float | None:
+        return self._receipt.get().received
+
+    @property
+    def last_response_age_seconds(self) -> int | None:
+        return self._receipt.get().age
+
+    @property
+    def last_response_date_unix(self) -> float | None:
+        return self._receipt.get().date
 
     async def __aenter__(self) -> CoinGeckoClient:
         await self._http.__aenter__()
@@ -252,6 +281,7 @@ class CoinGeckoClient:
             request = self._http.build_request("GET", path, params=params)
             sent_at = self._now()
             self._attempts += 1
+            self._task_attempts.set(self.task_attempts + 1)
             response = await self._http.send(request, stream=True)
             received_at = self._now()
             status = response.status_code
@@ -375,10 +405,7 @@ class CoinGeckoClient:
             raise UpstreamError(f"GET {path} (response origin outside 24 hours)")
         if cache is not None and (cache_min_origin_unix is None or origin >= cache_min_origin_unix):
             await asyncio.to_thread(cache.put, key, payload, origin_at=origin)
-        self.last_receipt_unix = origin
-        self.last_received_at_unix = result.received_at
-        self.last_response_age_seconds = result.age_seconds
-        self.last_response_date_unix = result.date_at
+        self._receipt.set(_Receipt(origin, result.received_at, result.age_seconds, result.date_at))
         return mapped
 
     async def _fetch(self, path: str, query: Mapping[str, QueryValue]) -> tuple[Payload, _Result]:
@@ -412,10 +439,7 @@ class CoinGeckoClient:
             return None
         mapped = _validated(mapper, hit.payload) if not self._credential.contains(hit.payload) else None
         if mapped is not None and cache.is_fresh(hit.stored_at):
-            self.last_receipt_unix = hit.stored_at
-            self.last_received_at_unix = None
-            self.last_response_age_seconds = None
-            self.last_response_date_unix = None
+            self._receipt.set(_Receipt(origin=hit.stored_at))
             return mapped
         await asyncio.to_thread(cache.discard, query_key, hit)
         return None

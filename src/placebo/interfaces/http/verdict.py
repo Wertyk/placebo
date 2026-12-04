@@ -1,11 +1,11 @@
-"""Judge-facing interpretation of the primary placebo evidence."""
+"""Serialize the shared placebo verdict for the HTTP API."""
 
-from math import isfinite
-from typing import Literal
+from dataclasses import asdict
 
+from placebo.domain.stats.verdict import ConclusiveStatus
+from placebo.domain.stats.verdict import conclusive_verdict as interpret_conclusive_verdict
+from placebo.domain.stats.verdict import verdict as interpret_verdict
 from placebo.interfaces.http.schemas import Verdict
-
-_ALPHA = 0.05
 
 
 def verdict(  # noqa: PLR0913
@@ -17,40 +17,16 @@ def verdict(  # noqa: PLR0913
     adjusted_p_value: float | None,
     t_obs: float | None,
 ) -> Verdict:
-    """Read the adjusted placebo p-value together with the sign of the realistic mean.
-
-    The placebo compares selection against matched random picks. Beating the placebo while
-    losing money after modelled costs is not a profitable edge, so it gets its own status.
-    """
-    if n_attempts == 0:
-        reason = "The strategy produced no uncensored attempts."
-    elif t_obs is None or not isfinite(t_obs):
-        reason = "The realistic mean is undefined."
-    elif degenerate_null:
-        reason = "The placebo distribution has no spread."
-    elif status not in (None, "ok"):
-        reason = f"The placebo result is {status}."
-    elif adjusted_significance_unattainable:
-        reason = "The Monte Carlo resolution cannot reach 5% significance after the Šidák adjustment."
-    elif adjusted_p_value is None or not isfinite(adjusted_p_value):
-        reason = "The adjusted p-value is undefined."
-    elif adjusted_p_value <= _ALPHA:
-        return conclusive_verdict("edge_survives_placebo" if t_obs > 0 else "beats_placebo_unprofitable")
-    else:
-        return conclusive_verdict("indistinguishable_from_luck")
-    return Verdict(status="inconclusive", reason=reason, text=f"Inconclusive. {reason}")
+    result = interpret_verdict(
+        n_attempts=n_attempts,
+        degenerate_null=degenerate_null,
+        status=status,
+        adjusted_significance_unattainable=adjusted_significance_unattainable,
+        adjusted_p_value=adjusted_p_value,
+        t_obs=t_obs,
+    )
+    return Verdict(**asdict(result))
 
 
-def conclusive_verdict(
-    status: Literal["edge_survives_placebo", "beats_placebo_unprofitable", "indistinguishable_from_luck"],
-) -> Verdict:
-    text = {
-        "edge_survives_placebo": (
-            "The edge survives this placebo test. Evidence at 5% after the Šidák adjustment, not a guarantee."
-        ),
-        "beats_placebo_unprofitable": (
-            "The strategy beats the placebo at 5% after the Šidák adjustment but still loses money."
-        ),
-        "indistinguishable_from_luck": "The result is indistinguishable from luck at 5% after the Šidák adjustment.",
-    }
-    return Verdict(status=status, text=text[status])
+def conclusive_verdict(status: ConclusiveStatus) -> Verdict:
+    return Verdict(**asdict(interpret_conclusive_verdict(status)))

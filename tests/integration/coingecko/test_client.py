@@ -529,3 +529,39 @@ def test_expired_reader_does_not_discard_identical_newer_response(
         assert hit.stored_at == clock
 
     asyncio.run(run())
+
+
+def test_parallel_requests_keep_accounting_and_receipts_task_local() -> None:
+    async def run() -> None:
+        slow_started = asyncio.Event()
+        fast_finished = asyncio.Event()
+        slow_finished = asyncio.Event()
+
+        async def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/slow"):
+                slow_started.set()
+                await fast_finished.wait()
+                return httpx.Response(200, json={}, headers={"Age": "20"})
+            await slow_started.wait()
+            return httpx.Response(200, json={}, headers={"Age": "10"})
+
+        async with CoinGeckoClient(
+            SENTINEL, transport=httpx.MockTransport(respond), now=lambda: 100, max_calls=2
+        ) as client:
+
+            async def fast() -> tuple[int, float | None]:
+                await client.get("/fast")
+                fast_finished.set()
+                await slow_finished.wait()
+                return client.task_attempts, client.last_receipt_unix
+
+            async def slow() -> tuple[int, float | None]:
+                await client.get("/slow")
+                slow_finished.set()
+                return client.task_attempts, client.last_receipt_unix
+
+            assert await asyncio.gather(fast(), slow()) == [(1, 90), (1, 80)]
+            assert client.attempts == client._max_calls
+            assert client.task_attempts == 0
+
+    asyncio.run(run())

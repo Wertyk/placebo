@@ -12,6 +12,7 @@ from placebo.application.use_cases.probe_data import DEFAULT_PAGE_CAP
 from placebo.domain.errors import PlaceboError
 from placebo.interfaces.cli.cache import app as cache_app
 from placebo.interfaces.cli.cohort import build_cohort
+from placebo.interfaces.cli.forward import forward
 from placebo.interfaces.cli.migrations import app as migrations_app
 from placebo.interfaces.cli.registry import app as registry_app
 from placebo.interfaces.cli.registry import register
@@ -25,6 +26,7 @@ app.add_typer(spec_app, name="spec")
 app.add_typer(registry_app, name="registry")
 app.command("register")(register)
 app.command("build-cohort")(build_cohort)
+app.command("forward")(forward)
 app.command("run")(run)
 app.add_typer(migrations_app, name="migrations")
 dev = typer.Typer(help="Development tools.")

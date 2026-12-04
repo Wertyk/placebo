@@ -378,7 +378,7 @@ test("opening a saved registration is read-only and revealing takes an explicit 
     "canonicalizer", "before_t_end"];
   const steps = [...required.map(id => ({ id, status: "pass" })), { id: "forward", status: "unknown" }];
   const chainDetail = { payload: null, payload_sha256: hash, spec_preimages: {}, records: [record],
-    steps };
+    steps, s15_verified: true };
   const calls = [];
   let serverDetail = chainDetail;
   setGlobal(t, "fetch", async (url, options) => {

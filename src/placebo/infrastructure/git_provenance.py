@@ -4,6 +4,7 @@ import ast
 import subprocess
 from collections.abc import Iterator
 from dataclasses import replace
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 from shutil import which
@@ -86,7 +87,7 @@ class GitCommitUnavailableError(ValueError):
     """The requested revision cannot be resolved as a commit in this checkout."""
 
 
-def frozen_manifest(revision: str = "HEAD", *, cwd: Path | None = None) -> tuple[str, dict[str, str]]:
+def _resolve_commit(revision: str, cwd: Path | None) -> str:
     revision_info = _git(
         "rev-parse",
         "--verify",
@@ -96,7 +97,11 @@ def frozen_manifest(revision: str = "HEAD", *, cwd: Path | None = None) -> tuple
     )
     if revision_info.returncode:
         raise GitCommitUnavailableError("unable to resolve the requested Git commit")
-    commit = revision_info.stdout.decode("ascii").strip()
+    return revision_info.stdout.decode("ascii").strip()
+
+
+def frozen_manifest(revision: str = "HEAD", *, cwd: Path | None = None) -> tuple[str, dict[str, str]]:
+    commit = _resolve_commit(revision, cwd)
     artifacts = {key: _blob(commit, path, cwd) for key, path in _ARTIFACTS.items()}
     canonicalizer = canonicalizer_digest(_blob(commit, path, cwd) for path in _CANONICALIZER)
     return commit, {
@@ -129,6 +134,36 @@ def committed_json_blobs(
             )
 
 
+@lru_cache(maxsize=128)
+def committed_source_digest(revision: str, *, cwd: Path) -> str:
+    """Hash package source blobs in the same path order as the imported package."""
+    commit = _resolve_commit(revision, cwd)
+    if revision != commit:
+        raise ValueError("The evaluator revision must identify a Git commit object")
+    package = Path("src/placebo")
+    tree = _git_output(
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        commit,
+        "--",
+        package.as_posix(),
+        error=f"unable to enumerate package sources at Git commit {commit}",
+        cwd=cwd,
+    )
+    paths = []
+    for entry in tree.split(b"\0"):
+        header, _, raw_path = entry.partition(b"\t")
+        if raw_path.endswith(b".py") and header.startswith((b"100644 blob ", b"100755 blob ")):
+            paths.append(Path(raw_path.decode("utf-8")))
+    if not paths:
+        raise ValueError(f"No Placebo package sources at Git commit {commit}")
+    return _source_digest(
+        (path.relative_to(package).as_posix(), _blob(commit, path.as_posix(), cwd)) for path in sorted(paths)
+    )
+
+
 def registered_payload_blobs() -> Iterator[bytes]:
     """Read published registry payloads from the installed checkout's committed tree."""
     return committed_json_blobs("HEAD", "registry/", cwd=_PACKAGE)
@@ -152,3 +187,37 @@ def read_build_info(*, refresh_status: bool = False) -> BuildInfo:
             dirty = bool(_git_output("status", "--porcelain", error="unable to read Git worktree status", cwd=_PACKAGE))
             return replace(_build_info, dirty=dirty)
         return _build_info
+
+
+def forward_worktree_dirty(*, cwd: Path) -> bool:
+    return bool(
+        _git_output(
+            "status",
+            "--porcelain",
+            "--",
+            ".",
+            ":(exclude)registry/forward/",
+            error="unable to read Git worktree status",
+            cwd=cwd,
+        )
+    )
+
+
+def read_forward_build_info() -> BuildInfo:
+    """Hash the working files that define semantics, including uncommitted changes."""
+    if _source_digest(_PACKAGE) != _IMPORTED_SOURCE_SHA256:
+        raise ValueError("Placebo sources changed since package import. Please restart the process.")
+    checkout = _PACKAGE.parents[1]
+    commit = _resolve_commit("HEAD", checkout)
+    dirty = forward_worktree_dirty(cwd=checkout)
+    artifacts = {key: (checkout / path).read_bytes() for key, path in _ARTIFACTS.items()}
+    canonicalizer = canonicalizer_digest((checkout / path).read_bytes() for path in _CANONICALIZER)
+    manifest = SemanticsManifest(
+        semantics_version=_version(artifacts["version_sha256"]),
+        semantics_sha256=sha256(artifacts["semantics_sha256"]).hexdigest(),
+        reference_sha256=sha256(artifacts["reference_sha256"]).hexdigest(),
+        version_sha256=sha256(artifacts["version_sha256"]).hexdigest(),
+        spec_schema_sha256=sha256(artifacts["spec_schema_sha256"]).hexdigest(),
+        canonicalizer_sha256=canonicalizer,
+    )
+    return BuildInfo(manifest, commit, dirty, _IMPORTED_SOURCE_SHA256)

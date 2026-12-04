@@ -19,6 +19,7 @@ from pydantic import (
     model_validator,
 )
 
+from placebo.application.use_cases.forward_evaluate import MAX_FORWARD_FALLBACK_STRATA, ForwardRowStatus
 from placebo.application.use_cases.record_demo import ladder_step_details, normalized_spec_document
 from placebo.application.use_cases.run_strategy import (
     CalendarGrid,
@@ -27,7 +28,7 @@ from placebo.application.use_cases.run_strategy import (
     RunResult,
     SemanticsManifest,
 )
-from placebo.domain.cohort.model import BAR_SECONDS, COINGECKO_COHORT_MAX_AGE_SECONDS
+from placebo.domain.cohort.model import BAR_SECONDS, COINGECKO_COHORT_MAX_AGE_SECONDS, CandleProvider
 from placebo.domain.engine.ladder import BreakEvenStatus, StepLabel
 from placebo.domain.journal.chain import JournalHead, TrialEntry
 from placebo.domain.semantics.reference_v1 import Trade
@@ -35,6 +36,7 @@ from placebo.domain.semantics.version import PLACEBO_B
 from placebo.domain.stats.pbo import PBOStatus
 from placebo.domain.stats.placebo import StratumDisclosure
 from placebo.domain.stats.sharpe import SharpeStatus
+from placebo.domain.stats.verdict import ConclusiveStatus
 from placebo.interfaces.run_output import _modeled_trade
 from placebo.interfaces.schemas.spec import ExecutionSchema, NonnegativeInt, PositiveInt, StrategySpecSchema
 
@@ -224,6 +226,170 @@ def unique_report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 class ReportModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+type ForwardDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+type ForwardTime = Annotated[int, Field(ge=0, le=253402300799)]
+type ForwardProbability = Annotated[float, Field(ge=0, le=1)]
+
+
+class ForwardManifest(ReportModel):
+    semantics_version: str
+    semantics_sha256: ForwardDigest
+    reference_sha256: ForwardDigest
+    version_sha256: ForwardDigest
+    spec_schema_sha256: ForwardDigest
+    canonicalizer_sha256: ForwardDigest
+
+
+class ForwardBuilderResponse(ReportModel):
+    git_sha: Annotated[str, Field(pattern=r"^[a-f0-9]{40}$")]
+    dirty: bool
+    source_sha256: ForwardDigest
+
+
+class ForwardBuild(ForwardBuilderResponse):
+    semantics: ForwardManifest
+
+
+class ForwardRegistrationResponse(ReportModel):
+    signature: Annotated[str, Field(min_length=1)]
+    slot: NonnegativeInt
+    block_time: ForwardTime
+
+
+class ForwardCohortResponse(ReportModel):
+    fingerprint: ForwardDigest
+    evaluation_fingerprint: ForwardDigest
+    t0_unix: ForwardTime
+    migration_start_unix: ForwardTime
+    migration_end_unix: ForwardTime
+    pools_with_candles: NonnegativeInt
+    no_trade_pools: NonnegativeInt
+    coingecko_endpoints: list[str]
+    candle_provider: CandleProvider
+    withdraw_authorities: Annotated[list[Annotated[str, Field(min_length=1)]], Field(min_length=1)]
+    uncovered_authorities: list[str]
+    builder: ForwardBuilderResponse
+
+
+class ForwardCountsResponse(ReportModel):
+    decisions: NonnegativeInt
+    attempts: NonnegativeInt
+    filled: NonnegativeInt
+    unfilled: NonnegativeInt
+    slippage_rejected: NonnegativeInt
+    written_off: NonnegativeInt
+    censored: NonnegativeInt
+
+
+class ForwardVerdictResponse(ReportModel):
+    status: Literal["inconclusive"] | ConclusiveStatus
+    reason: str | None
+    text: str
+
+
+class ForwardFallbackStratumResponse(ReportModel):
+    launch_bucket: NonnegativeInt
+    age: NonnegativeInt
+    population_size: PositiveInt
+    tercile_sizes: Annotated[list[NonnegativeInt], Field(min_length=3, max_length=3)]
+    attempts: PositiveInt
+
+
+class ForwardSpecResponse(ReportModel):
+    spec_sha256: ForwardDigest
+    name: str | None
+    status: ForwardRowStatus
+    reason: str | None
+    counts: ForwardCountsResponse | None
+    t_obs: float | None
+    realistic_mean_net_return: float | None
+    p_value: ForwardProbability | None
+    adjusted_p_value: ForwardProbability | None
+    sidak_fraction_of_notional: Annotated[float, Field(ge=0)] | None
+    collisions: NonnegativeInt | None
+    collision_rate: ForwardProbability | None
+    unreliable: bool
+    low_trades: bool
+    verdict: ForwardVerdictResponse | None
+    fallback_attempts: NonnegativeInt
+    fallback_strata: Annotated[list[ForwardFallbackStratumResponse], Field(max_length=MAX_FORWARD_FALLBACK_STRATA)]
+
+
+class ForwardPublication(ReportModel):
+    kind: Literal["placebo/forward"]
+    version: Annotated[int, Field(ge=1, le=1)]
+    batch: Annotated[str, Field(min_length=1)]
+    payload_sha256: ForwardDigest
+    registration: ForwardRegistrationResponse
+    as_of: ForwardTime
+    report_at: ForwardTime
+    t_end: ForwardTime
+    cutoff_unix: ForwardTime
+    status: Literal["provisional", "final"]
+    n_trials: PositiveInt
+    replicates: Annotated[int, Field(ge=PLACEBO_B, le=PLACEBO_B)]
+    cohort: ForwardCohortResponse
+    provenance: ForwardBuild
+    specs: Annotated[list[ForwardSpecResponse], Field(min_length=1)]
+
+
+class RegistryReadProvenance(Provenance):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    chain: Literal["solana:mainnet"]
+    commitment: Literal["finalized"]
+
+
+class RegistryAttribution(Attribution):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class RegistryRecordPublication(ReportModel):
+    batch: str
+    verification: Literal[
+        "authority-unverified", "duplicate", "payload-missing", "invalid-window", "provenance-unverified", "verified"
+    ]
+    reason: str | None
+
+
+class RegistryDetailRecord(ReportModel):
+    signature: str
+    slot: NonnegativeInt
+    block_time: ForwardTime | None
+    payer: str
+    memo_hash: ForwardDigest
+    duplicate_of: str | None
+    authority_unverified: bool
+    published: RegistryRecordPublication | None
+
+
+type RegistryStepStatus = Literal["pass", "fail", "unknown"]
+
+
+class RegistryDetailStep(ReportModel):
+    id: str
+    label: str
+    status: RegistryStepStatus
+    detail: str
+
+
+type EvaluatorCode = Literal["verified", "self_reported"]
+
+
+class RegistryDetailResponse(ReportModel):
+    provenance: RegistryReadProvenance
+    attribution: list[RegistryAttribution]
+    payload_sha256: ForwardDigest
+    payload: str | None
+    spec_preimages: dict[ForwardDigest, str]
+    records: list[RegistryDetailRecord]
+    steps: list[RegistryDetailStep]
+    s15_verified: bool
+    stale: bool
+    refreshing: bool
+    forward: ForwardPublication | None
+    evaluator_code: EvaluatorCode | None
 
 
 class Assumption(ReportModel):

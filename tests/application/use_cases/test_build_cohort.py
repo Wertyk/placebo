@@ -1,7 +1,8 @@
 import asyncio
 import json
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -11,7 +12,14 @@ import pytest
 from placebo.application.ports import CohortMarketData
 from placebo.application.ports_onchain import FinalizedHead, SignatureHit, TransactionMigrations
 from placebo.application.use_cases import build_cohort as cohort_use_case
-from placebo.application.use_cases.build_cohort import DEFAULT_HORIZON, CohortBuild, CohortWindow, build_cohort
+from placebo.application.use_cases.build_cohort import (
+    DEFAULT_HORIZON,
+    CohortBuild,
+    CohortBuilder,
+    CohortWindow,
+    ForwardCohortContext,
+    build_cohort,
+)
 from placebo.domain.errors import (
     CallBudgetExceeded,
     FreshResponseUnavailableError,
@@ -245,8 +253,16 @@ class Market(CohortMarketData):
         self.now += timedelta(seconds=seconds)
 
 
-def run(
-    source: Source, market: Market, window: CohortWindow = WINDOW, *, additional_authorities: tuple[str, ...] = ()
+def run(  # noqa: PLR0913
+    source: Source,
+    market: Market,
+    window: CohortWindow = WINDOW,
+    *,
+    additional_authorities: tuple[str, ...] = (),
+    check_archive_size: Callable[[int, int], None] | None = None,
+    candle_concurrency: int = 1,
+    progress: Callable[[int, int, int], None] | None = None,
+    attempt_counter: Callable[[], int] | None = None,
 ) -> CohortBuild:
     return asyncio.run(
         build_cohort(
@@ -264,6 +280,10 @@ def run(
             clock=lambda: market.now,
             sleep=market.sleep,
             additional_authorities=additional_authorities,
+            check_archive_size=check_archive_size,
+            candle_concurrency=candle_concurrency,
+            progress=progress,
+            attempt_counter=attempt_counter,
         )
     )
 
@@ -982,3 +1002,154 @@ def test_rejected_pool_is_counted_once_across_overlapping_slices() -> None:
 def test_cutoff_default_is_window_relative_and_aligned() -> None:
     end = END + timedelta(seconds=1)
     assert CohortWindow(START, end).t_end == END + DEFAULT_HORIZON + timedelta(minutes=5)
+
+
+def test_forward_excludes_same_second_and_keeps_launch_interval() -> None:
+    class ForwardSource(Source):
+        def signature_page(
+            self, authority: str, before: str | None, *, end: datetime, head: FinalizedHead
+        ) -> tuple[SignatureHit, ...]:
+            if before is not None:
+                return ()
+            return tuple(
+                SignatureHit(pool.pool_address, pool.slot, pool.block_time) for pool in reversed(self.pools.values())
+            )
+
+        def block_time(self, slot: int) -> datetime:
+            return next(pool.block_time for pool in self.pools.values() if pool.slot == slot)
+
+        def transaction(self, hit: SignatureHit) -> Transaction:
+            tx = super().transaction(hit)
+            tx.block_time = tx.opening.block_time
+            return tx
+
+    source = ForwardSource(("before", "same", "after", "cutoff"))
+    times = (START - timedelta(seconds=1), START, START + timedelta(seconds=1), CUTOFF)
+    source.pools = {
+        pool.pool_address: replace(pool, block_time=block_time)
+        for pool, block_time in zip(source.pools.values(), times, strict=True)
+    }
+    # The independent listing includes the same boundary candidates.
+    market = Market()
+    market.listed = tuple(
+        replace(ref(pool.pool_address), created_at=pool.block_time) for pool in reversed(source.pools.values())
+    )
+    fractional = replace(ref("fractional"), created_at=START + timedelta(microseconds=500_000))
+    market.listed = tuple(sorted((*market.listed, fractional), key=lambda pool: pool.created_at, reverse=True))
+    market.candles["after"] = (candle(0), candle(25))
+    context = ForwardCohortContext("a" * 64, "registration", CohortBuilder("c" * 40, True, "d" * 64))
+    window = CohortWindow(START, CUTOFF, CUTOFF, forward=True, registration=context)
+    result = run(source, market, window, additional_authorities=("former",))
+    assert result.cohort is not None
+    assert result.cohort.pool_ids == ("after",)
+    assert result.cohort.t0_unix == int(GRID.timestamp())
+    assert result.cohort.tradeable[0, 0]
+    assert result.cohort.t_end_unix == int(CUTOFF.timestamp())
+    assert {pool for pool, _ in market.used_currencies} == {"after"}
+    params = result.cohort.provenance.params
+    assert params["payload_sha256"] == context.payload_sha256
+    assert params["signature"] == context.signature
+    assert params["builder_git_sha"] == context.builder.git_sha
+    assert params["builder_source_sha256"] == context.builder.source_sha256
+    assert params["builder_dirty"] == int(context.builder.dirty)
+    assert params["withdraw_authorities"] == '["a","former"]'
+    assert market.snapshot_addresses == ()
+    assert "survivor_volume_24h_usd" not in params
+    assert result.report.listing.canonical_count == len(result.cohort.pool_ids)
+    assert {
+        k: result.cohort.provenance.params[k]
+        for k in ("forward", "registration_block_time", "migration_start_unix", "migration_end_unix", "cutoff_unix")
+    } == {
+        "forward": 1,
+        "registration_block_time": int(START.timestamp()),
+        "migration_start_unix": int(START.timestamp()),
+        "migration_end_unix": int(CUTOFF.timestamp()),
+        "cutoff_unix": int(CUTOFF.timestamp()),
+    }
+
+
+def test_forward_checks_projected_archive_before_funding_market() -> None:
+    source = Source(())
+    market = Market()
+
+    def reject_size(pools: int, bars: int) -> None:
+        assert (pools, bars) == (0, 5)
+        assert not market.attempts
+        assert source.rpc_calls > 0
+        raise ValueError("projected archive is too large")
+
+    with pytest.raises(ValueError, match="projected archive"):
+        run(source, market, CohortWindow(START, CUTOFF, CUTOFF, forward=True), check_archive_size=reject_size)
+
+
+def test_concurrent_candles_keep_fingerprint_and_report_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = ("p0", "p1", "p2")
+    progress: list[tuple[int, int, int]] = []
+    task_attempts: ContextVar[int] = ContextVar("test_market_attempts", default=0)
+    concurrency = 2
+    monkeypatch.setattr(cohort_use_case, "_CANDLE_PROGRESS_INTERVAL", 2)
+
+    class DelayedMarket(Market):
+        def __init__(self) -> None:
+            super().__init__()
+            self.origin = NOW
+            self.active = self.peak = 0
+
+        async def pool_ohlcv(  # noqa: PLR0913
+            self,
+            network: str,
+            pool: str,
+            timeframe: str,
+            *,
+            aggregate: int = 1,
+            before_timestamp: datetime | None = None,
+            limit: int = 100,
+            include_empty_intervals: bool = False,
+            currency: CandleCurrency = "usd",
+            expected_pair: tuple[str, str] | None = None,
+            required_close: datetime | None = None,
+        ) -> tuple[Candle, ...]:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            try:
+                for _ in range(3 - int(pool[-1])):
+                    await asyncio.sleep(0)
+                return await super().pool_ohlcv(
+                    network,
+                    pool,
+                    timeframe,
+                    aggregate=aggregate,
+                    before_timestamp=before_timestamp,
+                    limit=limit,
+                    include_empty_intervals=include_empty_intervals,
+                    currency=currency,
+                    expected_pair=expected_pair,
+                    required_close=required_close,
+                )
+            finally:
+                self.active -= 1
+
+        def _receipt(self) -> None:
+            super()._receipt()
+            task_attempts.set(task_attempts.get() + self.attempt_cost)
+
+    def market() -> DelayedMarket:
+        instance = DelayedMarket()
+        instance.candles = {name: (candle(0), candle(25)) for name in names}
+        return instance
+
+    serial = run(Source(names), market())
+    concurrent_market = market()
+    parallel = run(
+        Source(names),
+        concurrent_market,
+        candle_concurrency=concurrency,
+        progress=lambda done, total, calls: progress.append((done, total, calls)),
+        attempt_counter=task_attempts.get,
+    )
+    assert concurrent_market.peak == concurrency
+    assert serial.cohort is not None
+    assert parallel.cohort is not None
+    assert serial.report.coingecko_endpoint_calls == parallel.report.coingecko_endpoint_calls
+    assert serial.cohort.provenance.fingerprint == parallel.cohort.provenance.fingerprint
+    assert [(done, total) for done, total, _ in progress] == [(2, 3), (3, 3)]

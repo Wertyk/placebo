@@ -1,15 +1,20 @@
 """Placebo package metadata and the identity of the imported sources."""
 
+from collections.abc import Iterable
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
 
 
-def _source_digest(package: Path) -> str:
+def _source_digest(package: Path | Iterable[tuple[str, bytes]]) -> str:
     digest = sha256()
-    for path in sorted(package.rglob("*.py")):
-        name = path.relative_to(package).as_posix().encode("utf-8")
-        data = path.read_bytes()
+    sources = (
+        ((path.relative_to(package).as_posix(), path.read_bytes()) for path in sorted(package.rglob("*.py")))
+        if isinstance(package, Path)
+        else package
+    )
+    for relative_path, data in sources:
+        name = relative_path.encode("utf-8")
         digest.update(len(name).to_bytes(8, "big"))
         digest.update(name)
         digest.update(len(data).to_bytes(8, "big"))

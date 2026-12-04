@@ -11,6 +11,12 @@ from placebo.domain.registry.record import RegistrationRecord, verify_registrati
 from placebo.interfaces.registry_provenance import verify_provenance
 
 
+def batch_filename(batch: str) -> str:
+    if not batch or batch in {".", ".."} or any(char in batch for char in ("/", "\\", "\x00")):
+        raise ValueError("batch must be a single filename component for publication")
+    return f"{batch}.json"
+
+
 def parse_payload(raw: bytes) -> RegistrationPayload:
     try:
         return RegistrationPayload.from_json(raw)

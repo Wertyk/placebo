@@ -9,9 +9,11 @@ from datetime import timedelta
 from lzma import LZMAError
 from os import utime
 from pathlib import Path
+from resource import RUSAGE_SELF, getrusage
 from selectors import EVENT_READ, DefaultSelector
 from struct import pack
 from threading import Event
+from time import perf_counter
 from tokenize import TokenError
 from typing import IO, Literal
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, BadZipFile, ZipExtFile, ZipFile, ZipInfo
@@ -20,12 +22,16 @@ import numpy as np
 import pytest
 from typer.testing import CliRunner
 
+from placebo import bootstrap
+from placebo.application.use_cases.run_strategy import LoadedCohort, run_strategy
 from placebo.domain.cohort.model import COHORT_ARRAY_FIELDS, Provenance
+from placebo.domain.semantics.version import PLACEBO_B
 from placebo.infrastructure.storage import npz_cohort_store
 from placebo.infrastructure.storage.npz_cohort_store import load_cohort, save_cohort
 from placebo.infrastructure.storage.run_cohort_loader import load_run_cohort
 from placebo.infrastructure.synthetic.generator import SyntheticParams, generate_cohort
 from placebo.interfaces.cli.main import app
+from placebo.interfaces.spec_input import parse_spec_json
 
 _EXPIRY_MEMBER = "placebo-expiry-v1.bin"
 
@@ -920,6 +926,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
+from resource import RUSAGE_SELF, getrusage
 
 from placebo.domain.cohort.model import Provenance
 from placebo.infrastructure.storage import npz_cohort_store as store
@@ -1037,3 +1044,46 @@ def test_caller_max_age_is_rechecked_after_decompression(
     monkeypatch.setattr(npz_cohort_store, "time", lambda: next(ticks, 161.0))
     with pytest.raises(ValueError, match="max_age"):
         load_cohort(path, max_age=timedelta(seconds=60))
+
+
+@pytest.mark.slow
+def test_final_window_archive_and_full_placebo_benchmark(tmp_path: Path) -> None:
+    started = perf_counter()
+    pools, bars = 8_000, 2_800
+    params = SyntheticParams(n_pools=pools, n_global=bars, min_pool_bars=300, max_pool_bars=bars)
+    cohort, _ = generate_cohort(params, seed=19)
+    path = tmp_path / "final-window.npz"
+    assert cohort.open.shape == (pools, bars)
+    generated = perf_counter()
+    save_cohort(path, cohort)
+    fingerprint = cohort.provenance.fingerprint
+    del cohort
+    saved = perf_counter()
+    loaded = load_cohort(path)
+    assert loaded.provenance.fingerprint == fingerprint
+    read = perf_counter()
+    checkout = Path(__file__).resolve().parents[4]
+    spec = parse_spec_json((checkout / "specs/examples/control.json").read_bytes())
+    result = run_strategy(
+        spec,
+        fingerprint,
+        load_cohort=lambda _: LoadedCohort(loaded),
+        build_info=bootstrap.read_build_info,
+        verified_n_trials=54,
+    )
+    elapsed = perf_counter() - started
+    peak = getrusage(RUSAGE_SELF).ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024)
+    print(
+        f"8000 x 2800: build={generated - started:.2f}s save={saved - generated:.2f}s load={read - saved:.2f}s "
+        f"evaluate={started + elapsed - read:.2f}s wall={elapsed:.2f}s peak RSS={peak:.1f} MiB "
+        f"archive={path.stat().st_size / 1024**2:.1f} MiB attempts={result.counts.attempts}"
+    )
+    assert len(result.placebo.replicate_means) == PLACEBO_B
+
+
+def test_forward_archive_projection_covers_final_window_and_names_oversize() -> None:
+    npz_cohort_store.check_projected_archive_size(8_000, 2_800)
+    with pytest.raises(
+        ValueError, match=r"uncompressed size exceeds 1,342,177,280 bytes.*projected size: [\d,]+ bytes"
+    ):
+        npz_cohort_store.check_projected_archive_size(20_000, 2_800)

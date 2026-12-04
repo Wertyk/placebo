@@ -152,17 +152,64 @@
             </ul>
             <p class="error" role="alert" x-show="importError" x-text="importError"></p>
           </section>
-          <template x-if="detail">
-            <section class="panel paper" aria-labelledby="forward-title">
-              <h2 id="forward-title">Forward result</h2>
-              <p x-text="detail.forwardDetail"></p>
-              <p x-show="detail.forwardStart">An eligible forward evaluation uses pools that migrated after
-                <span x-text="detail.forwardStart"></span>.</p>
-              <p x-show="detail.pending" class="chip step-pending">Pending cohort cutoff</p>
-            </section>
-          </template>
         </aside>
       </div>
+      <template x-if="detail">
+        <section class="panel registry-forward" aria-labelledby="forward-title">
+          <h2 id="forward-title">Forward result</h2>
+          <p x-text="detail.forwardDetail"></p>
+          <p x-show="detail.forwardStart">An eligible forward evaluation uses pools that migrated after
+            <span x-text="detail.forwardStart"></span>.</p>
+          <p x-show="detail.pending" class="chip step-pending">Pending cohort cutoff</p>
+          <template x-if="detail.forward">
+            <figure>
+              <p><span class="chip" x-text="detail.forward.badge"></span>
+                Report time <span x-text="detail.forward.reportDate"></span></p>
+              <p x-text="detail.forward.evaluator"></p>
+              <div class="table-scroll" tabindex="0" aria-label="Forward strategy results">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Strategy</th>
+                      <th scope="col">Decisions</th>
+                      <th scope="col">Attempts</th>
+                      <th scope="col">Censored</th>
+                      <th scope="col">Mean net return</th>
+                      <th scope="col">p</th>
+                      <th scope="col">Adjusted p · N</th>
+                      <th scope="col">Smallest detectable edge adjusted for N</th>
+                      <th scope="col">Warnings</th>
+                      <th scope="col" x-show="!detail.forward.provisional">Verdict</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <template x-for="row in detail.forward.rows" x-bind:key="row.key">
+                      <tr>
+                        <th scope="row" x-text="row.name"></th>
+                        <td x-text="row.decisions"></td>
+                        <td x-text="row.attempts"></td>
+                        <td x-text="row.censored"></td>
+                        <td x-text="row.mean"></td>
+                        <td x-text="row.p"></td>
+                        <td x-text="row.adjustedP"></td>
+                        <td x-text="row.mde"></td>
+                        <td x-text="row.warnings"></td>
+                        <td x-show="!detail.forward.provisional" x-text="row.verdict"></td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption class="credit">
+                <span>Data powered by
+                  <a href="https://www.coingecko.com/en/api" target="_blank" rel="noopener noreferrer"><img src="/assets/coingecko-api-logo-on-dark.svg" alt="CoinGecko API" width="121" height="22"></a> · On-chain data provided by
+                  <a href="https://www.geckoterminal.com" target="_blank" rel="noopener noreferrer"><img src="/assets/geckoterminal-logo-on-dark.svg" alt="GeckoTerminal" width="116" height="22"></a> ·
+                  Metrics computed by Placebo</span>
+              </figcaption>
+            </figure>
+          </template>
+        </section>
+      </template>
     </div>
   </main>
   <footer class="shell footer">

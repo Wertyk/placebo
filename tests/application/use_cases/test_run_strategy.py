@@ -620,3 +620,36 @@ def test_record_run_starts_chain_and_counts_distinct_specs(
     assert next_run.provenance.journal_anchor == "self_reported"
     assert next_run.journal is not None
     assert next_run.journal.entries[1].entry.prev_hash == entry.entry_hash
+
+
+def test_registered_trial_count_adjusts_forward_p_and_mde() -> None:
+    cohort = _single_winner_cohort(12, winning_pool=3)
+    spec = _audit_spec(Condition("vol", "gte", 10, n=1), age=1)
+    n_trials = 54
+    ordinary_run = _run_vector(spec, cohort)
+    registered_run = run_strategy(
+        spec,
+        "fixture",
+        load_cohort=lambda _: LoadedCohort(cohort),
+        build_info=lambda: BUILD,
+        verified_n_trials=n_trials,
+    )
+    ordinary = ordinary_run.placebo
+    registered = registered_run.placebo
+    registered_one = run_strategy(
+        spec,
+        "fixture",
+        load_cohort=lambda _: LoadedCohort(cohort),
+        build_info=lambda: BUILD,
+        verified_n_trials=1,
+    )
+    assert registered_run.provenance.run_id != registered_one.provenance.run_id
+    assert registered_one.provenance.run_id != ordinary_run.provenance.run_id
+    assert registered.replicates == PLACEBO_B
+    assert registered.n_trials == n_trials
+    assert registered.p_value == ordinary.p_value == 776 / 10001
+    assert ordinary.adjusted_p_value == ordinary.p_value
+    assert registered.adjusted_p_value == pytest.approx(1 - (1 - 776 / 10001) ** n_trials)
+    assert ordinary.mde is not None
+    assert registered.mde is not None
+    assert registered.mde.sidak_fraction_of_notional > ordinary.mde.sidak_fraction_of_notional

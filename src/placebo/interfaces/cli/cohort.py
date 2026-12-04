@@ -64,13 +64,14 @@ def build_cohort(
 def _print_coverage(window: CohortWindow, report: CohortCoverage, max_calls: int) -> None:
     scan = report.scan
     mayhem = sum(pool.mode == "mayhem" for pool in scan.pools)
+    snapshots = "" if window.forward else f", unknown snapshots={len(report.snapshot_missing_pool_ids)}"
     typer.echo(
         f"Migration window [{window.start.isoformat()}, {window.end.isoformat()}); cutoff={window.t_end.isoformat()}"
     )
     typer.echo(
         f"Census: migrations={len(scan.pools)} (standard={len(scan.pools) - mayhem}, mayhem={mayhem}), "
         f"with candles={len(report.candle_pool_ids)}, no trade={len(report.no_trade_pool_ids)}, "
-        f"candle gaps={len(report.candle_gaps)}, unknown snapshots={len(report.snapshot_missing_pool_ids)}"
+        f"candle gaps={len(report.candle_gaps)}{snapshots}"
     )
     typer.echo(
         f"Chain coverage: reached start={scan.reached_start_boundary}, "
@@ -106,6 +107,10 @@ def _print_coverage(window: CohortWindow, report: CohortCoverage, max_calls: int
     ):
         if details:
             typer.echo(f"{label}: {', '.join(details)}")
+    _print_attempts(report, max_calls)
+
+
+def _print_attempts(report: CohortCoverage, max_calls: int) -> None:
     typer.echo(
         f"CoinGecko HTTP attempts={report.api_calls}/{max_calls}, Solana RPC attempts={report.rpc_calls}, "
         f"earliest CoinGecko origin={report.acquired_at_unix}"

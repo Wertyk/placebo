@@ -56,3 +56,27 @@ has a source snapshot here with the same code:
 The cohort archive behind both results (fingerprint `68eb48d5…`) expired under the 24-hour CoinGecko cache rule and
 is not redistributed, so neither run can be repeated byte for byte; the batch-2 registration itself verifies against
 `4ffd49f` alone.
+
+## Forward evaluations
+
+Run `uv run placebo forward batch-1` or `uv run placebo forward batch-2` from the checkout. By default the
+observation time is the current time minus 15 minutes, floored to a five-minute boundary. Use `--as-of` with a
+whole-second ISO 8601 UTC timestamp to choose another observation time. An observation before the registered
+report time is provisional. The verdict becomes available on or after the report time, using the registered cutoff.
+
+A fresh build saves its cohort under `.cache/cohorts/` and prints CoinGecko HTTP attempts by endpoint. Pool candle
+reads run with up to eight in flight by default. Use `--candle-concurrency` to change that limit and `--max-calls` to
+set the CoinGecko budget, which defaults to 40,000 attempts. Use repeatable `--authority PUBKEY` options to include
+known historical withdraw authorities. The result lists the authorities scanned and requires complete coverage.
+Reuse an unexpired archive with `--cohort <fingerprint>` when its payload digest, registration signature, window,
+grid and cutoff match. CoinGecko archives expire 24 hours after acquisition.
+
+Published forward results are computed from a clean checkout of the public repository so the evaluator commit
+resolves on the server. `--publish` writes `registry/forward/<batch>.json` after the full 10,000 placebo replicates.
+The cohort must use real CoinGecko candles and come from a clean builder whose package-source digest matches the
+evaluator's. Forward publication files are excluded from the checkout's dirty check.
+
+Version 1 uses kind `placebo/forward` and UTF-8 JSON with sorted object keys, two-space indentation, ASCII escapes and
+one trailing LF. It contains aggregate counts and statistics, cohort fingerprints, registration and code provenance,
+and any fallback attempts with up to 50 strata. Decisions awaiting settlement count as censored. Publication refuses
+to replace a newer snapshot or replace a final result with a provisional result.

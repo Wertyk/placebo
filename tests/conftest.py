@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from placebo.interfaces.http.routers import registry_browser
+
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Skip live tests when the CoinGecko key is absent or empty."""
@@ -47,3 +49,9 @@ def checkout_cache_unchanged() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def isolated_working_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def isolated_forward_publications(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Keep the checkout's published forward results out of tests that mock registrations."""
+    monkeypatch.setattr(registry_browser, "_FORWARD", tmp_path_factory.mktemp("forward"))

@@ -515,7 +515,7 @@ tbody tr:nth-child(odd), tbody tr.selected-row { background: var(--raised); }
 
 .registry-address { margin-top: 1rem; overflow-wrap: anywhere; }
 .registry-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.registry-detail { margin-top: var(--gap); }
+.registry-detail, .registry-forward { margin-top: var(--gap); }
 .verification-steps li { padding-block: .875rem; border-top: 1px solid var(--hairline); }
 .verification-steps .chip { min-width: 5rem; text-align: center; }
 .verification-steps p { color: var(--muted); font-size: .8125rem; }

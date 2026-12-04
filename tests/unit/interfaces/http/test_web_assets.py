@@ -172,7 +172,9 @@ def test_every_page_has_disclaimer_and_attribution_logos(filename: str) -> None:
         assert re.search(rf'<a href="{re.escape(link)}"[^>]*><img src="/assets/{re.escape(logo)}"', html)
 
 
-@pytest.mark.parametrize(("filename", "n_figures"), [("index.html", 1), ("lab.html", 3), ("search.html", 1)])
+@pytest.mark.parametrize(
+    ("filename", "n_figures"), [("index.html", 1), ("lab.html", 3), ("search.html", 1), ("registry.html", 1)]
+)
 def test_market_figures_credit_both_sources(filename: str, n_figures: int) -> None:
     html = (WEB / filename).read_text()
     figures = re.findall(r"<figcaption.*?</figcaption>", html, re.S)

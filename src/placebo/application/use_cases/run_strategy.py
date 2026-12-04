@@ -194,18 +194,24 @@ def run_strategy(  # noqa: PLR0913
     diagnostic: bool = False,
     resolve_journal_anchor: JournalAnchorResolver | None = None,
     record_run: bool = False,
+    verified_n_trials: int | None = None,
 ) -> RunResult:
     """Evaluate one spec using the shared unit-cost outcome table.
 
     Verify the submitted chain and use the run spec as its own preimage.
     Append the current evaluation unless the verified tail describes it.
     With record_run, start a chain or add a new spec to an existing chain.
+    A verified registration supplies its own trial count for forward evidence.
     Reportable v1 evidence always uses PLACEBO_B.
     """
     if type(replicates) is not int or not 1 <= replicates <= PLACEBO_B:
         raise ValueError(f"replicates must be an integer between 1 and {PLACEBO_B}")
     if replicates < PLACEBO_B and not diagnostic:
         raise ValueError(f"replicates below {PLACEBO_B} require explicit diagnostic mode")
+    if verified_n_trials is not None and (
+        type(verified_n_trials) is not int or verified_n_trials < 1 or journal is not None or record_run
+    ):
+        raise RunInputError("provide a positive verified trial count only for an evaluation without a local journal")
     build_version = build_info()
     semantics_hash = build_version.semantics.semantics_sha256
     spec_hash = spec_sha256(spec)
@@ -249,7 +255,7 @@ def run_strategy(  # noqa: PLR0913
                 semantics_hash=semantics_hash,
             )
             entries = (*entries, entry)
-    n_trials = count_trials(entries) if entries else 1
+    n_trials = verified_n_trials if verified_n_trials is not None else (count_trials(entries) if entries else 1)
     head = entries[-1].head if entries else None
     series = calendar_series(strategy, data.n_global)
     report = (
@@ -259,7 +265,7 @@ def run_strategy(  # noqa: PLR0913
     )
     trial_series = tuple(trial.series for trial in report.series) if report is not None else (series,)
     evidence = summarize_evidence(
-        series, trial_series, n_trials=n_trials, missing_digests=report.missing_digests if report else 0
+        series, trial_series, n_trials=n_trials, missing_digests=report.missing_digests if report else n_trials - 1
     )
     ladder = honesty_ladder(spec, data, outcomes=outcomes)
     placebo = placebo_test(spec, data, outcomes, strategy, n_trials=n_trials, replicates=replicates)
@@ -273,6 +279,7 @@ def run_strategy(  # noqa: PLR0913
         diagnostic=diagnostic,
         submitted_head=submitted_head,
         journal_anchor=anchor,
+        verified_n_trials=verified_n_trials,
     )
     return RunResult(
         provenance,
@@ -392,6 +399,7 @@ def _provenance(  # noqa: PLR0913
     diagnostic: bool,
     submitted_head: JournalHead | None,
     journal_anchor: JournalAnchor,
+    verified_n_trials: int | None,
 ) -> RunProvenance:
     metadata = loaded.cohort.provenance
     identity = {
@@ -409,6 +417,8 @@ def _provenance(  # noqa: PLR0913
         "git_sha": build_version.git_sha,
         "source_sha256": build_version.source_sha256,
     }
+    if verified_n_trials is not None:
+        identity["verified_n_trials"] = verified_n_trials
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     fetched_at = metadata.acquired_at_unix
     return RunProvenance(
