@@ -10,16 +10,7 @@ from typing import Literal
 
 from fastapi import HTTPException, Request
 
-type RouteGroup = Literal[
-    "run",
-    "normalize",
-    "read",
-    "registry_unsigned",
-    "registry_status",
-    "registry_payload",
-    "registry_read",
-    "registry_verify",
-]
+type RouteGroup = Literal["run", "normalize", "read", "registry_unsigned", "registry_status"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,9 +29,6 @@ DEFAULT_RATES: dict[RouteGroup, Rate] = {
     "read": Rate(120, 120),
     "registry_unsigned": Rate(10, 10),
     "registry_status": Rate(60, 60),
-    "registry_payload": Rate(10, 3),
-    "registry_read": Rate(30, 30),
-    "registry_verify": Rate(30, 30),
 }
 MAX_CLIENT_KEYS = 10_000
 

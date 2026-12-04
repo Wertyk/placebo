@@ -25,7 +25,6 @@ class RegistryRpcMock:
         self.methods: list[str] = []
         self.blockhash = Hash.new_unique()
         self.last_valid_block_height = 431355322
-        self.transaction_fee = 5000
         self.transaction_error: object = None
         self.transaction_block_time = BLOCK_TIME
         self.index_error: object = None
@@ -35,15 +34,11 @@ class RegistryRpcMock:
         self.cursors: list[str | None] = []
         self.send_receipt: str | None = None
         self.lose_send_response = False
-        self.send_error: dict[str, object] | None = None
-        self.rejected_transaction: Transaction | None = None
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         self.methods.append(body["method"])
         result = self.result(body["method"], body["params"])
-        if body["method"] == "sendTransaction" and self.send_error is not None:
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "error": self.send_error})
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
 
     def result(self, method: str, params: list) -> object:  # noqa: PLR0911
@@ -54,19 +49,16 @@ class RegistryRpcMock:
                 assert params == []
                 return self.first_available_block
             case "getLatestBlockhash":
-                assert params == [{"commitment": "confirmed"}]
+                assert params == [{"commitment": "finalized"}]
                 return {
                     "value": {"blockhash": str(self.blockhash), "lastValidBlockHeight": self.last_valid_block_height}
                 }
             case "sendTransaction":
                 encoded, options = params
-                assert options == {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed"}
+                assert options == {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "finalized"}
                 tx = Transaction.from_bytes(b64decode(encoded))
                 tx.verify()
                 assert tx.message.recent_blockhash == self.blockhash
-                if self.send_error is not None:
-                    self.rejected_transaction = tx
-                    return None
                 self.transactions.append(tx)
                 if self.lose_send_response:
                     raise httpx.ReadError("connection closed after submission")
@@ -98,7 +90,7 @@ class RegistryRpcMock:
                 return {
                     "blockTime": self.transaction_block_time,
                     "slot": SLOT,
-                    "meta": {"err": self.transaction_error, "fee": self.transaction_fee},
+                    "meta": {"err": self.transaction_error},
                     "transaction": [b64encode(bytes(tx)).decode("ascii"), "base64"],
                 }
             case _:

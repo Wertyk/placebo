@@ -19,7 +19,6 @@ from placebo.domain.spec.errors import SpecError
 from placebo.interfaces.http.envelope import api_provenance, build_provenance
 from placebo.interfaces.http.limits import MAX_DEMO_BYTES, MAX_RUN_BYTES, MAX_TRADES_PAGE_SIZE, Limits, evaluate_in_slot
 from placebo.interfaces.http.rate_limit import rate_limit
-from placebo.interfaces.http.registry_input import registration_status_cache
 from placebo.interfaces.http.request_body import read_body, read_json
 from placebo.interfaces.http.run_store import RunStore
 from placebo.interfaces.http.schemas import (
@@ -45,7 +44,6 @@ from placebo.interfaces.http.schemas import (
     run_journal,
     run_metadata,
     run_report,
-    unique_report_fields,
 )
 from placebo.interfaces.http.verdict import verdict
 from placebo.interfaces.journal_input import MAX_JOURNAL_BYTES, parse_journal_json
@@ -128,6 +126,13 @@ def _evaluate(data: RunRequest, cohort_dir: Path, clock: Callable[[], float], st
     return response
 
 
+def _unique_recording_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate recording field")
+    return result
+
+
 def _read_recording(path: Path) -> RecordedResponse:
     try:
         with path.open("rb") as stream:
@@ -137,7 +142,7 @@ def _read_recording(path: Path) -> RecordedResponse:
     if len(raw) > MAX_DEMO_BYTES:
         raise HTTPException(422, "Invalid recorded demo.")
     try:
-        saved = RecordedPayload.model_validate(json.loads(raw, object_pairs_hook=unique_report_fields))
+        saved = RecordedPayload.model_validate(json.loads(raw, object_pairs_hook=_unique_recording_fields))
     except ValueError, OverflowError, RecursionError:
         raise HTTPException(422, "Invalid recorded demo.") from None
 
@@ -167,23 +172,18 @@ def lab_router(
     cohort_dir: Path, demo_path: Path, clock: Callable[[], float], limits: Limits, store: RunStore
 ) -> APIRouter:
     router = APIRouter()
-    registration_availability = registration_status_cache(clock)
 
     @router.get("/status", dependencies=_READ_LIMIT)
     def status(request: Request) -> StatusResponse:
-        try:
-            build = request.app.state.build_info()
-        except OSError, ValueError:
-            build = None
+        build = request.app.state.build_info()
         cohorts = bootstrap.read_cohort_summaries(cohort_dir, clock=clock)
         return StatusResponse(
-            provenance=build_provenance(build) if build is not None else api_provenance(request),
+            provenance=build_provenance(build),
             attribution=attribution("real" if any(item.label == "real" for item in cohorts) else "synthetic"),
-            source_sha256=build.source_sha256 if build is not None else None,
-            semantics=build.semantics if build is not None else None,
+            source_sha256=build.source_sha256,
+            semantics=build.semantics,
             PLACEBO_B=PLACEBO_B,
             limits=limits.describe(),
-            wallet_registration=registration_availability(),
             cohorts=[CohortSummaryResponse.model_validate(item) for item in cohorts],
         )
 

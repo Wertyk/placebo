@@ -32,11 +32,3 @@ condition = "AND"
 paths = ['^web/app\.js$']
 regexTarget = "secret"
 regexes = ['^placebo\.journal\.v1$']
-
-[[allowlists]]
-description = "Public SHA-256 of the CoinGecko API Brand Kit logo in the asset hash test"
-targetRules = ["generic-api-key"]
-condition = "AND"
-paths = ['(?:^|/)tests/unit/interfaces/http/test_web_assets\.py$']
-regexTarget = "secret"
-regexes = ['^be12825ed7491411768ef01b8c1d64d67ec5cb49a8e23e4ec6bfcb3f05038bbe$']

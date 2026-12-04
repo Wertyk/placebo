@@ -1,7 +1,6 @@
 """Verify registration provenance against committed Git artifacts and finalized memos."""
 
-from collections.abc import Iterator, Mapping
-from hashlib import sha256
+from collections.abc import Iterator
 from pathlib import Path
 
 from placebo import bootstrap
@@ -16,19 +15,11 @@ from placebo.domain.spec.errors import SpecError
 from placebo.interfaces import spec_input, strict_json
 from placebo.interfaces.journal_input import InvalidTrialEntryError, decode_trial_entries
 
-_FROZEN_BATCH_SHA256 = "1bc09db8adf7fe97d96697e368d5ef8fea945bd722cf1342a04c425c7615de93"
 _CHECKOUT = Path(__file__).resolve().parents[3]
 _CANONICALIZER = (errors, model, normalize, canonical, strict_json, spec_input)
 _verified_registrations: dict[str, RegistrationRecord] = {}
 frozen_manifest = bootstrap.frozen_manifest
 require_publishable_path = bootstrap.require_publishable_path
-
-
-def frozen_v1_manifest(revision: str = "HEAD", *, cwd: Path | None = None) -> Mapping[str, str]:
-    batch = next(bootstrap.committed_json_blobs(revision, "registry/batch-1.json", cwd=cwd), b"")
-    if sha256(batch).hexdigest() != _FROZEN_BATCH_SHA256:
-        raise ValueError("the committed batch-1 payload differs from the frozen v1 commitment")
-    return RegistrationPayload.from_json(batch).semantics
 
 
 def _installed_canonicalizer() -> Iterator[bytes]:
@@ -59,24 +50,14 @@ def journal_commitment(entries: tuple[TrialEntry, ...], specs: tuple[str, ...]) 
     return count_trials(entries), entries[-1].entry_hash if entries else GENESIS_HASH
 
 
-def installed_canonicalizer_digest() -> str:
-    return bootstrap.canonicalizer_digest(_installed_canonicalizer())
-
-
-def committed_journal(payload: RegistrationPayload, *, cwd: Path | None = None) -> tuple[TrialEntry, ...]:
+def _required_spec_digests(payload: RegistrationPayload, cwd: Path | None) -> set[str]:
     if payload.journal_head is None:
-        return ()
+        return set(payload.specs)
     path = f"registry/journals/{payload.journal_head}.json"
     blob = next(bootstrap.committed_json_blobs(payload.git_commit, path, cwd=cwd), None)
     if blob is None:
         raise ValueError(f"journal {path} is absent at Git commit {payload.git_commit}")
-    return read_trial_journal(blob)
-
-
-def _required_spec_digests(payload: RegistrationPayload, cwd: Path | None) -> set[str]:
-    if payload.journal_head is None:
-        return set(payload.specs)
-    entries = committed_journal(payload, cwd=cwd)
+    entries = read_trial_journal(blob)
     count, head = journal_commitment(entries, payload.specs)
     if head != payload.journal_head:
         raise ValueError("committed journal head does not match the payload")
@@ -95,31 +76,22 @@ def verify_provenance(
     if manifest != payload.semantics:
         raise ValueError(f"payload semantics manifest does not match Git commit {payload.git_commit}")
     # Compare against trusted installed sources before parsing; a payload can name arbitrary local Git objects.
-    if installed_canonicalizer_digest() != manifest["canonicalizer_sha256"]:
+    if bootstrap.canonicalizer_digest(_installed_canonicalizer()) != manifest["canonicalizer_sha256"]:
         raise ValueError(f"installed canonicalizer differs from Git commit {payload.git_commit}")
 
-    required = _required_spec_digests(payload, cwd)
-    missing = required - committed_spec_preimages(payload.git_commit, required, cwd=cwd).keys()
-    if missing:
-        kind = "spec" if payload.journal_head is None else "journal spec"
-        raise ValueError(
-            f"no committed {kind} preimage at Git commit {payload.git_commit} for {', '.join(sorted(missing))}"
-        )
-
-
-def committed_spec_preimages(commit: str, required: set[str], *, cwd: Path | None = None) -> dict[str, str]:
-    preimages: dict[str, str] = {}
-    for blob in bootstrap.committed_json_blobs(commit, "specs/", recursive=True, cwd=cwd):
+    missing = _required_spec_digests(payload, cwd)
+    for blob in bootstrap.committed_json_blobs(payload.git_commit, "specs/", recursive=True, cwd=cwd):
         try:
-            raw = canonical.canonical_bytes(spec_input.parse_spec_json(blob))
+            digest = canonical.spec_sha256(spec_input.parse_spec_json(blob))
         except SpecError:
             continue
-        digest = sha256(raw).hexdigest()
-        if digest in required:
-            preimages[digest] = raw.decode("ascii")
-        if preimages.keys() == required:
-            break
-    return preimages
+        missing.discard(digest)
+        if not missing:
+            return
+    kind = "spec" if payload.journal_head is None else "journal spec"
+    raise ValueError(
+        f"no committed {kind} preimage at Git commit {payload.git_commit} for {', '.join(sorted(missing))}"
+    )
 
 
 def journal_anchor(entry_hash: str) -> JournalAnchor:

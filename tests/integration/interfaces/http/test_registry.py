@@ -59,8 +59,6 @@ def test_prepare_demo_registration(
     assert response.status_code == HTTPStatus.OK
     result = response.json()
     assert result["demo"] is True
-    assert result["provenance"]["blockhash_commitment"] == "confirmed"
-    assert "commitment" not in result["provenance"]
     assert result["last_valid_block_height"] == LAST_VALID_HEIGHT
     assert result["canonical_payload"] == payload.canonical_bytes().decode("ascii")
     assert result["payload_sha256"] == payload.sha256()
@@ -150,10 +148,6 @@ def test_status_waits_for_finality(client: TestClient, registry_rpc: RegistryRpc
     assert response.json()["finalized"] is False
     assert response.json()["registration"] is False
     assert response.json()["block_time"] is None
-    assert response.json()["fee_lamports"] is None
-    assert response.json()["payer"] is None
-    assert response.json()["provenance"]["commitment"] == "finalized"
-    assert "blockhash_commitment" not in response.json()["provenance"]
     assert registry_rpc.methods == ["getGenesisHash", "getTransaction"]
 
 
@@ -204,8 +198,6 @@ def test_status_parses_finalized_transaction(
     assert result["finalized"] is True
     assert result["block_time"] == BLOCK_TIME
     assert result["slot"] == SLOT
-    assert result["fee_lamports"] == registry_rpc.transaction_fee
-    assert result["payer"] == str(payer)
     valid = kind in {"valid", "phantom"}
     assert result["registration"] is valid
     assert result["failed"] is (kind == "failed")

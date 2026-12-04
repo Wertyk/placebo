@@ -1,6 +1,9 @@
-import { REGISTRY, checkUnsignedTransaction, mapWalletError, sha256Hex } from "../registry-core.js";
-import { connectWallet, mainnetAccount, observeWallets, signAndSend, supportsLegacy } from "../wallet.js";
+import { getWallets } from "../vendor/wallet-standard/app/index.js";
 
+const CHAIN = "solana:mainnet";
+const CONNECT = "standard:connect";
+const SIGN = "solana:signAndSendTransaction";
+const REGISTRY = "D1RrJyUDXTFwdd933qSifhQSvbDmEXutq1TUC7zMSVau";
 const API = "/api/registry";
 const POLL_INTERVAL_MS = 3000;
 const POLL_TIMEOUT_MS = 120_000;
@@ -11,6 +14,7 @@ const connectButton = byId("connect");
 const confirmBox = byId("confirm");
 const signButton = byId("sign");
 const walletStatus = byId("wallet-status");
+const wallets = getWallets();
 let choices = [];
 let connectedWallet;
 let account;
@@ -24,6 +28,14 @@ function report(message, level = "info") {
 
 function selectedWallet() {
   return choices[picker.selectedIndex];
+}
+
+function supportsLegacy(wallet) {
+  return wallet?.features[SIGN]?.supportedTransactionVersions?.includes("legacy") ?? false;
+}
+
+function mainnetAccount(accounts) {
+  return accounts.find((entry) => entry.chains.includes(CHAIN) && entry.features.includes(SIGN));
 }
 
 function updateControls() {
@@ -43,9 +55,12 @@ function clearConnection() {
   unsubscribe = undefined;
 }
 
-function refreshWallets(next) {
+function refreshWallets() {
   const previous = selectedWallet();
-  choices = next;
+  choices = wallets.get().filter((wallet) =>
+    wallet.chains.includes(CHAIN) && typeof wallet.features[CONNECT]?.connect === "function"
+    && typeof wallet.features[SIGN]?.signAndSendTransaction === "function"
+  );
   picker.replaceChildren(...choices.map((wallet) => new Option(wallet.name)));
   if (choices.length) {
     picker.selectedIndex = Math.max(choices.indexOf(previous), 0);
@@ -67,13 +82,13 @@ async function connect() {
   updateControls();
   report("Waiting for wallet connection…");
   try {
-    const current = await connectWallet(wallet);
+    const { accounts } = await wallet.features[CONNECT].connect();
     if (wallet !== selectedWallet()) {
       report("The wallet selection changed. Connect again.", "warn");
       return;
     }
     connectedWallet = wallet;
-    account = current;
+    account = mainnetAccount(accounts);
     unsubscribe = wallet.features["standard:events"]?.on("change", ({ accounts: changedAccounts }) => {
       if (connectedWallet !== wallet) return;
       if (changedAccounts) account = mainnetAccount(changedAccounts);
@@ -112,13 +127,30 @@ async function prepare(payer) {
   });
   const prepared = await response.json();
   if (prepared.canonical_payload !== demo) throw new Error("Canonical payload does not match the DEMO");
-  const hex = await sha256Hex(prepared.canonical_payload);
+  const canonicalBytes = new TextEncoder().encode(prepared.canonical_payload);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", canonicalBytes));
+  const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
   if (prepared.payload_sha256 !== hex || prepared.memo !== `placebo/v1 ${hex}` || prepared.registry !== REGISTRY
       || !Number.isSafeInteger(prepared.last_valid_block_height) || prepared.last_valid_block_height < 0) {
     console.warn("[Placebo spike] The unsigned response did not match the DEMO commitment.");
     throw new Error("Invalid commitment");
   }
   return prepared;
+}
+
+function signatureToBase58(signature) {
+  if (!(signature instanceof Uint8Array) || signature.length !== 64 || !signature.some(Boolean)) {
+    throw new Error("Invalid Wallet Standard signature");
+  }
+  const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  let value = 0n;
+  for (const byte of signature) value = value * 256n + BigInt(byte);
+  let result = "";
+  while (value > 0n) {
+    result = alphabet[Number(value % 58n)] + result;
+    value /= 58n;
+  }
+  return "1".repeat(signature.findIndex(Boolean)) + result;
 }
 
 async function pollStatus(signature, digest) {
@@ -162,14 +194,16 @@ async function sign() {
       report("The active account changed. Connect and confirm again.", "warn");
       return;
     }
-    const transaction = checkUnsignedTransaction(prepared, payer);
+    const transaction = Uint8Array.from(atob(prepared.transaction_base64), (char) => char.charCodeAt(0));
+    if (!transaction.length) throw new Error("Unsigned transaction is empty");
     byId("memo").textContent = prepared.memo;
     byId("registry").textContent = prepared.registry;
     byId("height").textContent = prepared.last_valid_block_height;
     byId("prepared").hidden = false;
     stage = "wallet";
-    report("Review and approve the transaction in your wallet within about a minute.");
-    const signature = await signAndSend(wallet, payer, transaction);
+    report("Review and approve the transaction in your wallet before the blockhash expires.");
+    const [result] = await wallet.features[SIGN].signAndSendTransaction({ account: liveAccount, transaction, chain: CHAIN });
+    const signature = signatureToBase58(result?.signature);
     byId("signature").textContent = signature;
     byId("solscan").href = `https://solscan.io/tx/${signature}`;
     byId("receipt").hidden = false;
@@ -177,13 +211,10 @@ async function sign() {
     report("Wallet returned a signature. Waiting for finalized mainnet status…");
     await pollStatus(signature, prepared.payload_sha256);
   } catch (error) {
-    if (stage === "wallet") {
-      byId("status").textContent = mapWalletError(error, signButton.textContent.trim());
-      console.warn("[Placebo spike] Wallet submission failed.");
-      return;
-    }
     const messages = {
       prepare: "Could not prepare or verify the DEMO transaction. Check the server and mainnet RPC settings.",
+      wallet: error?.code === 4001 ? "Wallet approval cancelled." :
+        "The wallet did not return a usable signature. Check its recent activity before retrying.",
       poll: "Could not verify the transaction status. Check the existing signature on Solscan.",
     };
     report(messages[stage], "warn");
@@ -201,4 +232,6 @@ picker.addEventListener("change", () => {
 connectButton.addEventListener("click", connect);
 confirmBox.addEventListener("change", updateControls);
 signButton.addEventListener("click", sign);
-observeWallets(refreshWallets);
+wallets.on("register", refreshWallets);
+wallets.on("unregister", refreshWallets);
+refreshWallets();

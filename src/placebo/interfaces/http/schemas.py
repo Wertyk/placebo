@@ -158,7 +158,7 @@ class CohortSummaryResponse(BaseModel):
     expires_at: int | float | None
     pools_with_candles: int
     survivors: int
-    dead: int | None
+    dead: int
     no_trade_pools: int
 
 
@@ -180,26 +180,14 @@ class LimitsResponse(BaseModel):
     max_calendar_bars: int
     max_demo_bytes: int
     max_registry_bytes: int
-    max_registry_payload_bytes: int
-    max_registry_verify_bytes: int
-    max_registration_specs: int
-    registry_ttl_seconds: int
-    registry_stale_seconds: int
     max_trades_page_size: int
     run_store_capacity: int
     run_store_ttl_seconds: float
 
 
-class WalletRegistrationStatus(BaseModel):
-    enabled: bool = False
-    git_commit: str | None = None
-    reason: str | None = None
-
-
 class StatusResponse(Envelope):
-    source_sha256: str | None
-    semantics: SemanticsManifest | None
-    wallet_registration: WalletRegistrationStatus
+    source_sha256: str
+    semantics: SemanticsManifest
     PLACEBO_B: int
     limits: LimitsResponse
     cohorts: list[CohortSummaryResponse]
@@ -213,13 +201,6 @@ class Verdict(BaseModel):
     ]
     reason: str | None = None
     text: str
-
-
-def unique_report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate report field")
-    return result
 
 
 class ReportModel(BaseModel):

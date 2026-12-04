@@ -8,7 +8,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
 
 from placebo import bootstrap
-from placebo.application.ports_registry import REGISTRATION_BLOCKHASH_COMMITMENT
 from placebo.application.use_cases.read_registry import RegistrationAlreadyFinalizedError, registration_record
 from placebo.domain.registry.payload import InvalidRegistrationWindowError, RegistrationPayload
 from placebo.interfaces.http.envelope import api_provenance
@@ -19,16 +18,7 @@ from placebo.interfaces.registry_provenance import verify_provenance
 
 router = APIRouter()
 _DEMO_PAYLOAD = Path(__file__).resolve().parents[5] / "web" / "spike" / "demo-payload.json"
-
-
-def registry_envelope(request: Request, *, preparing: bool = False) -> dict[str, object]:
-    commitment = (
-        {"blockhash_commitment": REGISTRATION_BLOCKHASH_COMMITMENT} if preparing else {"commitment": "finalized"}
-    )
-    return {
-        "provenance": {**api_provenance(request).model_dump(), "chain": "solana:mainnet", **commitment},
-        "attribution": [],
-    }
+_CHAIN_METADATA = {"chain": "solana:mainnet", "commitment": "finalized"}
 
 
 async def _registration_request(request: Request) -> tuple[str, RegistrationPayload]:
@@ -73,7 +63,8 @@ async def unsigned_registration(request: Request) -> dict[str, object]:
         "registry": prepared.registry_address,
         "transaction_base64": b64encode(prepared.unsigned_transaction).decode("ascii"),
         "last_valid_block_height": prepared.last_valid_block_height,
-        **registry_envelope(request, preparing=True),
+        "provenance": {**api_provenance(request).model_dump(), **_CHAIN_METADATA},
+        "attribution": [],
     }
 
 
@@ -89,16 +80,13 @@ def registration_status(request: Request, signature: str) -> dict[str, object]:
     except ValueError:
         digest = None  # The finalized body is available, but does not meet the registry rules.
 
-    if digest is not None:
-        request.app.state.registry_cache.note_finalized(digest)
     return {
         "finalized": transaction is not None,
         "block_time": transaction.block_time if transaction is not None else None,
         "slot": transaction.slot if transaction is not None else None,
-        "fee_lamports": transaction.fee_lamports if transaction is not None else None,
-        "payer": transaction.payer if transaction is not None else None,
         "failed": transaction.failed if transaction is not None else None,
         "registration": digest is not None,
         "payload_sha256": digest,
-        **registry_envelope(request),
+        "provenance": {**api_provenance(request).model_dump(), **_CHAIN_METADATA},
+        "attribution": [],
     }

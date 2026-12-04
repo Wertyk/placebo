@@ -32,7 +32,7 @@ from placebo.infrastructure.coingecko.client import CoinGeckoClient
 from placebo.infrastructure.coingecko.credentials import CredentialGuard
 from placebo.infrastructure.coingecko.endpoints import CoinGecko
 from placebo.infrastructure.coingecko.scrub import scrub_file, write_fixture
-from placebo.infrastructure.settings import Settings, WalletRegistrationSettings
+from placebo.infrastructure.settings import Settings
 from placebo.infrastructure.solana.decode import is_canonical_pumpswap_ref
 from placebo.infrastructure.solana.migrations import SolanaMigrationSource
 from placebo.infrastructure.solana.registry_adapter import SolanaRegistryChain
@@ -57,7 +57,6 @@ from placebo.infrastructure.storage.run_cohort_loader import (
 )
 
 CohortUnavailableError = ArchiveUnavailableError
-GitCommitUnavailableError = git_provenance.GitCommitUnavailableError
 read_build_info = git_provenance.read_build_info
 canonicalizer_digest = git_provenance.canonicalizer_digest
 committed_json_blobs = git_provenance.committed_json_blobs
@@ -215,15 +214,10 @@ def solana_registration_signer() -> LocalRegistrationSigner:
 
 
 def prepare_solana_registration(
-    payload: RegistrationPayload,
-    payer: str,
-    chain: RegistryChain,
-    *,
-    reject_duplicates: bool = False,
-    clock: Callable[[], float] | None = None,
+    payload: RegistrationPayload, payer: str, chain: RegistryChain, *, reject_duplicates: bool = False
 ) -> PreparedRegistration:
     return prepare_registration(
-        payload, payer, chain, build_unsigned_registration, clock=clock or time, reject_duplicates=reject_duplicates
+        payload, payer, chain, build_unsigned_registration, clock=time, reject_duplicates=reject_duplicates
     )
 
 
@@ -231,24 +225,12 @@ def purge_cohort_cache(directory: Path) -> int:
     return purge_expired_coingecko_archives(directory)
 
 
-def wallet_registration_enabled() -> bool:
-    return WalletRegistrationSettings().placebo_wallet_registration
-
-
-def validate_registration_payer(payer: str) -> None:
-    registration_payer(payer)
-
-
 def prepare_wallet_registration(
-    payload: RegistrationPayload,
-    payer: str,
-    *,
-    reject_duplicates: bool = True,
-    clock: Callable[[], float] | None = None,
+    payload: RegistrationPayload, payer: str, *, reject_duplicates: bool = True
 ) -> PreparedRegistration:
     registration_payer(payer)
     with solana_registry_chain() as chain:
-        return prepare_solana_registration(payload, payer, chain, reject_duplicates=reject_duplicates, clock=clock)
+        return prepare_solana_registration(payload, payer, chain, reject_duplicates=reject_duplicates)
 
 
 def read_solana_registration_transaction(signature: str) -> RegistryTransaction | None:

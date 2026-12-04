@@ -18,10 +18,8 @@ from placebo.domain.spec.errors import SpecError
 from placebo.interfaces.http.envelope import error_response
 from placebo.interfaces.http.limits import Limits
 from placebo.interfaces.http.rate_limit import DEFAULT_RATES, TokenBuckets
-from placebo.interfaces.http.registry_cache import RegistryCache
-from placebo.interfaces.http.routers import registry, registry_browser
+from placebo.interfaces.http.routers import registry
 from placebo.interfaces.http.routers.lab import lab_router
-from placebo.interfaces.http.routers.search import CHECKOUT_SEARCH, search_router
 from placebo.interfaces.http.run_store import RunStore
 
 _WEB = Path(__file__).resolve().parents[4] / "web"
@@ -41,7 +39,6 @@ def create_app(
     *,
     cohort_dir: Path = Path(".cache/cohorts"),
     demo_path: Path = Path("demo/recorded-run.json"),
-    search_path: Path = CHECKOUT_SEARCH,
     clock: Callable[[], float] = time,
     limits: Limits | None = None,
 ) -> FastAPI:
@@ -49,8 +46,6 @@ def create_app(
     application = FastAPI(title="Placebo", docs_url=None, redoc_url=None, openapi_url=None)
     application.state.build_info = lru_cache(maxsize=1)(bootstrap.read_build_info)
     application.state.rate_limiter = TokenBuckets(DEFAULT_RATES | limits.rates, clock)
-    application.state.clock = clock
-    application.state.registry_cache = RegistryCache(clock)
     store = RunStore(clock, capacity=limits.run_store_capacity, ttl=limits.run_store_ttl_seconds)
 
     @application.exception_handler(HTTPException)
@@ -86,9 +81,7 @@ def create_app(
         return response
 
     application.include_router(registry.router, prefix="/api")
-    application.include_router(registry_browser.router, prefix="/api")
     application.include_router(lab_router(cohort_dir, demo_path, clock, limits, store), prefix="/api")
-    application.include_router(search_router(search_path), prefix="/api")
     application.mount("/", StaticFiles(directory=_WEB, html=True), name="web")
     return application
 

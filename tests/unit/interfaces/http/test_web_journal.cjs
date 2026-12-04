@@ -4,7 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const web = path.resolve(__dirname, "../../../../web");
+const source = fs.readFileSync(path.join(__dirname, "../../../../web/app.js"), "utf8");
 const journalStorageName = "placebo.journal.v1";
 const unsaved = "Not saved in this browser — export the journal";
 const conflict = "The journal changed in another tab. Reload it, then run again.";
@@ -22,16 +22,21 @@ function append(journal, name) {
   return { entries: [...journal.entries, entry], specs: { ...journal.specs, [name]: {} } };
 }
 
-async function browser(storage, { locks, evaluate = append } = {}) {
+function browser(storage, { locks, evaluate = append } = {}) {
   const submitted = [];
   const listeners = {};
   let exported;
-  const context = vm.createContext({
+  let lab;
+  vm.runInNewContext(source, {
+    document: {
+      addEventListener(_name, listener) { listener(); },
+      createElement() { return { click() {} }; },
+    },
     window: { addEventListener(name, listener) { listeners[name] = listener; } },
     navigator: { locks },
     localStorage: storage,
-    AbortSignal,
-    Event,
+    ResizeObserver: class {},
+    Alpine: { data(_name, factory) { lab = factory(); } },
     Blob,
     URL: {
       createObjectURL(blob) { exported = blob.text().then(JSON.parse); return "blob:test"; },
@@ -40,7 +45,6 @@ async function browser(storage, { locks, evaluate = append } = {}) {
     setTimeout() {},
     async fetch(url, options) {
       const responses = {
-        "/api/demo/recorded": {},
         "/api/status": { cohorts: [], limits: { max_journal_entries: 512, max_journal_bytes: 262144 } },
         "/api/spec/examples": { examples: [] },
         "/api/spec/schema": { schema: {} },
@@ -54,17 +58,6 @@ async function browser(storage, { locks, evaluate = append } = {}) {
       return { ok: true, json: async () => responses[url] };
     },
   });
-  const modules = new Map();
-  function load(filename) {
-    if (!modules.has(filename)) modules.set(filename, new vm.SourceTextModule(fs.readFileSync(filename, "utf8"),
-      { context, identifier: filename }));
-    return modules.get(filename);
-  }
-  const main = load(path.join(web, "app.js"));
-  await main.link((specifier, from) => load(path.resolve(path.dirname(from.identifier), specifier)));
-  await main.evaluate();
-  context.document = { createElement: () => ({ click() {} }) };
-  const lab = main.namespace.strategyLab();
   lab.display = () => {};
   lab.loadTrades = () => {};
   return {
@@ -90,7 +83,7 @@ test("failed writes preserve the trial count and export until storage recovers",
   const storage = memoryStorage();
   const write = storage.setItem;
   storage.setItem = () => { throw new Error("quota exceeded"); };
-  const tab = await browser(storage);
+  const tab = browser(storage);
   await tab.lab.init();
   await tab.run("A");
   assert.match(tab.lab.journalSummary, /N = 1$/);
@@ -106,7 +99,7 @@ test("failed writes preserve the trial count and export until storage recovers",
 });
 
 test("denied reads keep the in-memory journal usable for runs and exports", async () => {
-  const tab = await browser({
+  const tab = browser({
     getItem() { throw new Error("storage denied"); },
     setItem() { assert.fail("writing without reading the stored head"); },
   });
@@ -131,14 +124,14 @@ for (const withLocks of [false, true]) {
         try { return await action(); } finally { acquired = false; }
       },
     } : undefined;
-    const tabB = await browser(storage, {
+    const tabB = browser(storage, {
       locks,
       async evaluate(journal, name) {
         await pending;
         return append(journal, name);
       },
     });
-    const tabA = await browser(storage);
+    const tabA = browser(storage);
     await Promise.all([tabA.lab.init(), tabB.lab.init()]);
     const runB = tabB.run("B");
     await tabA.run("A");
@@ -160,7 +153,7 @@ for (const withLocks of [false, true]) {
 
 test("reading malformed stored rows leaves rendering, import and clear usable", async () => {
   const storage = memoryStorage('{"entries":[{}],"specs":{}}');
-  const tab = await browser(storage);
+  const tab = browser(storage);
   await tab.lab.init();
   assert.doesNotThrow(() => tab.lab.journalRows);
   assert.match(tab.lab.journalError, /stored journal is invalid/i);
@@ -180,8 +173,8 @@ test("reading malformed stored rows leaves rendering, import and clear usable", 
   assert.equal(tab.lab.journalError, "");
 });
 
-test("the validated seed is displayed as decimal text", async () => {
-  const tab = await browser(memoryStorage());
+test("the validated seed is displayed as decimal text", () => {
+  const tab = browser(memoryStorage());
   tab.lab.result = { placebo: { seed: "5427326730394985615", replicates: 10000, t_obs: 0 } };
   assert.match(tab.lab.histogramSummary, /Seed 5427326730394985615/);
 });

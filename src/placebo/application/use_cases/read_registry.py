@@ -95,9 +95,7 @@ def verify_registry_index(hit: RegistrySignature, tx: RegistryTransaction) -> No
         raise ValueError("signature index and transaction block times disagree")
 
 
-def _read_hit(
-    chain: RegistryChain, hit: RegistrySignature, *, raise_rpc_errors: bool
-) -> RegistrationRecord | RegistryIssue:
+def _read_hit(chain: RegistryChain, hit: RegistrySignature) -> RegistrationRecord | RegistryIssue:
     try:
         tx = chain.get_transaction(hit.signature)
         if tx is None:
@@ -105,8 +103,6 @@ def _read_hit(
         if tx.signature != hit.signature:
             raise ValueError("transaction signature does not match the finalized signature index")
     except (OnchainReadError, ValueError) as error:
-        if raise_rpc_errors and isinstance(error, OnchainReadError):
-            raise
         return RegistryIssue(hit.signature, str(error), unresolved_slot=hit.slot)
     try:
         memo = _registration_memo(tx)
@@ -171,19 +167,13 @@ def require_unregistered(chain: RegistryChain, payload_sha256: str) -> None:
             raise RegistrationAlreadyFinalizedError("payload already has a finalized registration")
 
 
-def _first_available_block(chain: RegistryChain, *, raise_rpc_errors: bool) -> int | None:
-    try:
-        return chain.first_available_block()
-    except OnchainReadError:
-        if raise_rpc_errors:
-            raise
-        return None
-
-
-def read_registry(chain: RegistryChain, *, limit: int | None = None, raise_rpc_errors: bool = False) -> RegistryRead:
+def read_registry(chain: RegistryChain, *, limit: int | None = None) -> RegistryRead:
     if limit is not None and limit < 1:
         raise ValueError("registry scan limit must be positive")
-    first_available_block = _first_available_block(chain, raise_rpc_errors=raise_rpc_errors)
+    try:
+        first_available_block = chain.first_available_block()
+    except OnchainReadError:
+        first_available_block = None
     has_history = first_available_block is not None and first_available_block <= REGISTRY_ACTIVATION_SLOT
     records: list[RegistrationRecord] = []
     issues: list[RegistryIssue] = []
@@ -195,7 +185,7 @@ def read_registry(chain: RegistryChain, *, limit: int | None = None, raise_rpc_e
         visible = limit is None or index < limit
         if not visible and not earliest:
             break
-        result = _read_hit(chain, hit, raise_rpc_errors=raise_rpc_errors)
+        result = _read_hit(chain, hit)
         if isinstance(result, RegistryIssue):
             if visible:
                 issues.append(result)

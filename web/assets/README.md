@@ -9,5 +9,5 @@ https://brand.coingecko.com/resources/brand-kit.
 
 | File | Archive member | SHA-256 |
 | --- | --- | --- |
-| `coingecko-api-logo-on-dark.svg` | `CG-GT Logos/CG API/CGAPI-Lockup-1.svg` | `be12825ed7491411768ef01b8c1d64d67ec5cb49a8e23e4ec6bfcb3f05038bbe` |
-| `geckoterminal-logo-on-dark.svg` | `CG-GT Logos/GT/GT-Lockup-1.svg` | `42a58eba3fe903e58a16a5ffba15bc3fdda8d1e0aa686a8d5f55628975f26dc8` |
+| `coingecko-api-logo.svg` | `CG-GT Logos/CG API/CGAPI-Lockup.svg` | `73dc208d54f1b99cd5410fde396dfc24211a0b69c4f66c24759d8534a3a531a2` |
+| `geckoterminal-logo.svg` | `CG-GT Logos/GT/GT-Lockup.svg` | `2ac8c641a1debb0c17a62aef4293ec5f83aeca63ffde3b1cdb0e1f0c3afff9f6` |

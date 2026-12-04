@@ -11,16 +11,12 @@ from fastapi.concurrency import run_in_threadpool
 
 from placebo.application.use_cases.run_strategy import MAX_CALENDAR_BARS, MAX_JOURNAL_ENTRIES, MAX_RECOMPUTED_TRIALS
 from placebo.interfaces.http.rate_limit import DEFAULT_RATES, Rate, RouteGroup
-from placebo.interfaces.http.registry_cache import REGISTRY_STALE_SECONDS, REGISTRY_TTL_SECONDS
 from placebo.interfaces.http.run_store import RUN_STORE_CAPACITY, RUN_STORE_TTL_SECONDS
 from placebo.interfaces.http.schemas import LimitsResponse, RateResponse
 from placebo.interfaces.journal_input import MAX_JOURNAL_BYTES
 from placebo.interfaces.spec_input import MAX_SPEC_BYTES
 
 MAX_REGISTRY_BYTES = 16 * 1024
-MAX_REGISTRATION_SPECS = 16
-# Leave room for the largest journal, individually bounded specs, and request metadata.
-MAX_REGISTRY_PAYLOAD_BYTES = MAX_JOURNAL_BYTES + MAX_REGISTRATION_SPECS * MAX_SPEC_BYTES + MAX_REGISTRY_BYTES
 MAX_RUN_BYTES = 384 * 1024
 MAX_DEMO_BYTES = 1024**2
 MAX_TRADES_PAGE_SIZE = 200
@@ -49,11 +45,6 @@ class Limits:
             max_calendar_bars=MAX_CALENDAR_BARS,
             max_demo_bytes=MAX_DEMO_BYTES,
             max_registry_bytes=MAX_REGISTRY_BYTES,
-            max_registry_payload_bytes=MAX_REGISTRY_PAYLOAD_BYTES,
-            max_registry_verify_bytes=MAX_REGISTRY_PAYLOAD_BYTES,
-            max_registration_specs=MAX_REGISTRATION_SPECS,
-            registry_ttl_seconds=REGISTRY_TTL_SECONDS,
-            registry_stale_seconds=REGISTRY_STALE_SECONDS,
             max_trades_page_size=MAX_TRADES_PAGE_SIZE,
             run_store_capacity=self.run_store_capacity,
             run_store_ttl_seconds=self.run_store_ttl_seconds,

@@ -564,45 +564,6 @@ def test_medium_submission_requires_a_matching_receipt_and_reports_the_local_sig
     assert (tmp_path / "registry" / "batch-1.json").read_bytes() == payload.canonical_bytes()
 
 
-@pytest.mark.usefixtures("payload")
-@pytest.mark.parametrize(
-    ("data", "blockhash_missing"),
-    [
-        ({"err": "BlockhashNotFound"}, True),
-        ({"err": "BlockhashNotFound MOCK_PROVIDER_DETAIL"}, False),
-        ({"err": {"InstructionError": [0, "BlockhashNotFound"]}}, False),
-        ("BlockhashNotFound", False),
-        (None, False),
-    ],
-)
-def test_send_reports_structured_blockhash_rejection(
-    rpc: RegistryRpcMock,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    data: object,
-    *,
-    blockhash_missing: bool,
-) -> None:
-    configure_signer(monkeypatch, tmp_path)
-    rpc.send_error = {"code": -32002, "message": "BlockhashNotFound MOCK_PROVIDER_DETAIL", "data": data}
-
-    result = CliRunner().invoke(app, SEND)
-
-    assert result.exit_code == 1
-    assert "signature=" not in result.stdout
-    assert rpc.methods.count("sendTransaction") == 1
-    assert rpc.rejected_transaction is not None
-    signature = str(rpc.rejected_transaction.signatures[0])
-    assert signature in result.stderr
-    assert "MOCK_PROVIDER_DETAIL" not in result.output
-    if blockhash_missing:
-        assert "BlockhashNotFound" in result.stderr
-        assert "prepare and sign again" in result.stderr.lower()
-    else:
-        assert f"submission uncertain for local signature {signature}" in result.stderr
-        assert "prepare and sign again" not in result.stderr.lower()
-
-
 @pytest.mark.parametrize("batch", ["id", "wallet.keypair"])
 def test_low_rejects_git_ignored_publication_paths(rpc: RegistryRpcMock, frozen_checkout: str, batch: str) -> None:
     result = CliRunner().invoke(app, build_args(batch))
