@@ -345,9 +345,17 @@ Powered by [CoinGecko](https://www.coingecko.com/en/api) · On-chain data provid
 ## Limitations
 
 - The model uses five-minute candles and the candle open as a price proxy. It omits MEV. The
-  `placebo execution check` command compares modeled prices against the first in-bar buy found on the CoinGecko tape and verified on Solana. The lab shows
-  the published check under the Real execution assumptions, and `GET /api/execution-check` serves the derived report.
+  `placebo execution check` command compares modeled prices against the first in-bar buy found on the CoinGecko tape
+  and verified on Solana. The published check ran on the live cohort `f760e83d…` (run `d6f8827d…`, snapshot `3999550`).
+  It verified 22 of 50 sampled model-accepted entries on-chain:
+  - **gross basis:** median |error| 100 bp, P90 125 bp, median signed error −40 bp;
+  - **curve basis:** median |error| 89 bp, P90 125 bp, median signed error −61 bp.
+
+  A negative error means the model priced the entry below the actual first buy, so modeled entry prices are
+  optimistic by about 0.4% at the median. The lab shows the published check under the Real execution assumptions,
+  and `GET /api/execution-check` serves the derived report.
   [Command reference](#bar-open-prediction-error-against-the-first-in-bar-buy-amounts-verified-on-chain),
+  [report](registry/checks/execution.json),
   [lab](web/lab.html),
   [S1](SEMANTICS_v1.md#s1-grid-candles-and-decision-times) and [S9](SEMANTICS_v1.md#s9-reserve-reconstruction-at-a-candle-price-proxy)
 - The placebo assumes exchangeability within matched groups. Calendar effects within a launch bucket can
