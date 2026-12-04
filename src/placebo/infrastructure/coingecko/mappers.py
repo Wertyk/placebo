@@ -84,7 +84,7 @@ def _is_volume_field(parent: str, name: str) -> bool:
 
 
 def normalize_json_numbers(value: object, field: str = "", *, volume: bool = False) -> object:
-    """Keep exact volume values in the JSON cache and validate integer fields before rounding."""
+    """Keep exact volume and trade amounts in the JSON cache."""
     if isinstance(value, dict):
         return {
             name: normalize_json_numbers(item, name, volume=_is_volume_field(field, name))
@@ -93,7 +93,7 @@ def normalize_json_numbers(value: object, field: str = "", *, volume: bool = Fal
     if isinstance(value, list):
         return [normalize_json_numbers(item) for item in value]
     if isinstance(value, Decimal):
-        if volume:
+        if volume or field in {"from_token_amount", "to_token_amount"}:
             return str(value)
         if field in {"buys", "sells", "error_code"}:
             return nonnegative_integer(value)
@@ -289,6 +289,17 @@ def candles(
     return tuple(result)
 
 
+def _trade_amount(value: str | int | float | Decimal | None) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        # Legacy cache blobs may contain JSON floats. New wire values keep every digit.
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return amount if amount.is_finite() else None
+
+
 def _trade_fields(row: WireObject, network: str) -> WireObject:
     fields = row["attributes"]
     kind = fields["kind"]
@@ -311,8 +322,8 @@ def _trade_fields(row: WireObject, network: str) -> WireObject:
         "price_to_quote": _float(fields.get("price_to_in_currency_token")),
         "from_token_address": fields.get("from_token_address"),
         "to_token_address": fields.get("to_token_address"),
-        "from_token_amount": _float(fields.get("from_token_amount")),
-        "to_token_amount": _float(fields.get("to_token_amount")),
+        "from_token_amount": _trade_amount(fields.get("from_token_amount")),
+        "to_token_amount": _trade_amount(fields.get("to_token_amount")),
         "is_anomalous": _bool(fields.get("is_anomalous")),
     }
 
@@ -332,9 +343,8 @@ def _trade_page[T: Trade](
     cursor = meta.get("next_cursor")
     if cursor is not None and (not isinstance(cursor, str) or not cursor):
         raise ValueError("Invalid next cursor")
-    # For an empty explicit time range, require the documented terminal cursor
-    # before the caller can use the response as evidence of no trades.
-    short_page = len(items) < page_size and (window is None or bool(items))
+    # A range needs explicit pagination metadata regardless of the number of rows.
+    short_page = window is None and len(items) < page_size
     return CursorPage(items, cursor, cursor_known="next_cursor" in meta or short_page)
 
 

@@ -8,7 +8,7 @@ launches. Placebo is for traders and researchers who build these rules and judge
 
 ## Live demo
 
-Live URL `https://<app>.fly.dev` (placeholder to replace at deployment).
+[Open the live lab](https://placebo-edge-or-luck.fly.dev) for the recorded demo, a daily real PumpSwap cohort rebuilt from CoinGecko, synthetic seeds, the Solana registry and browser registration. The daily cohort appears after its first successful build.
 
 ## Screenshots
 
@@ -140,6 +140,7 @@ attempted refresh fails. The current refresh state is available in `/api/status`
 | `PLACEBO_COHORT_RETRY_SECONDS` | `1800` | Time to wait after a failed or skipped build. |
 | `PLACEBO_COHORT_RESERVE_CALLS` | `60000` | Monthly calls reserved for the final forward evaluation. |
 | `PLACEBO_COHORT_MAX_CALLS` | `12000` | CoinGecko HTTP attempt cap per refresh, including the usage probe. |
+| `PLACEBO_WALLET_AUDIT_DAILY_CALLS` | `1000` | Daily CoinGecko HTTP attempt cap for hosted wallet audits. |
 | `PLACEBO_SOLANA_CACHE_MAX_AGE_SECONDS` | `604800` | Maximum age for cached Solana RPC entries. |
 | `PLACEBO_SOLANA_CACHE_MAX_BYTES` | `300000000` | Total size cap for cached Solana RPC entries after housekeeping. |
 | `PLACEBO_TRUST_FLY_PROXY` | `false` locally, `true` on Fly | Use Fly's client IP header for rate limits when serving through Fly Proxy. |
@@ -162,23 +163,23 @@ Maintainers deploy using the private `ops/deploy-fly.sh <name> <expected-public-
 verified clone of this repository, requires at most one Machine and exactly one `placebo_cache` volume, and deploys
 with `fly deploy --app <name> --config fly.toml --remote-only --ha=false` and the verified SHA as a build argument.
 
-Confirm `/healthz` returns 200, then check `/api/status` for a real cohort and enabled wallet registration before
-replacing the live URL placeholder. A dirty checkout reports `wallet_registration: false` and a reason.
+Confirm `/healthz` returns 200, then check `/api/status` for a real cohort and enabled wallet registration.
+A dirty checkout reports `wallet_registration: false` and a reason.
 [Fly volume configuration](https://docs.fly.io/reference/configuration#scheduled_snapshots)
 
 ## How the CoinGecko API is used
 
-The [CoinGecko adapter](src/placebo/infrastructure/coingecko/endpoints.py) serves the cohort builder and the
-CLI data probe. Endpoint paths are relative to the paid API base.
+The CoinGecko adapter serves the cohort builder, CLI data probe, execution check and wallet audit.
+Endpoint paths are relative to the paid API base. [CoinGecko adapter](src/placebo/infrastructure/coingecko/endpoints.py)
 
 | Endpoint | What Placebo uses it for | Code |
 | --- | --- | --- |
 | `/onchain/networks/solana/pools/{pool}/ohlcv/minute` | Read five-minute candles. Join SOL prices from `currency=token` with USD volume from `currency=usd` at each candle start. Page backward by oldest candle with an inclusive overlap until launch or exhaustion. The probe checks candle coverage and timestamps. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py), [probe](src/placebo/application/use_cases/probe_data.py) |
-| `/onchain/networks/solana/pools/{pool}/trades/range` | Check whether trades are absent before the first candle or through the cutoff for a no-trade pool. The probe checks candle timestamp conventions and trade depth, following cursors within its budget. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py), [probe](src/placebo/application/use_cases/probe_data.py) |
+| `/onchain/networks/solana/pools/{pool}/trades/range` | Check whether trades are absent before the first candle or through the cutoff for a no-trade pool. The probe checks candle timestamp conventions and trade depth. The execution check reads the first buy in each sampled entry bar. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py), [probe](src/placebo/application/use_cases/probe_data.py), [execution check](#check-execution-against-the-trade-tape) |
 | `/onchain/pools/megafilter` | Cross-check the finalized migration census. Page overlapping pool-age queries tied to absolute creation times. The probe also samples pools by age and reserve. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py), [probe](src/placebo/application/use_cases/probe_data.py) |
-| `/onchain/networks/solana/pools/multi/{addresses}` | Read build-time survivor volume for historical cohorts in batches of up to 50 pools. This feeds the naive-survivors rung only. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py) |
+| `/onchain/networks/solana/pools/multi/{addresses}` | Read build-time survivor volume for historical cohorts in batches of up to 50 pools. This feeds the naive-survivors rung. Wallet audits also read base mints for older cohorts that lack them. | [Cohort builder](src/placebo/application/use_cases/build_cohort.py) |
 | `/onchain/categories`, `/onchain/categories/{id}/pools` | Page through categories and sample PumpSwap pools for the data probe. | [Probe](src/placebo/application/use_cases/probe_data.py) |
-| `/onchain/networks/solana/pools/{pool}/trades`, `/onchain/networks/solana/wallets/{address}/trades` | Probe recent trades for a public sample wallet and test historical wallet-trade depth. These calls are outside the evaluation path. | [Probe](src/placebo/application/use_cases/probe_data.py) |
+| `/onchain/networks/solana/pools/{pool}/trades`, `/onchain/networks/solana/wallets/{address}/trades` | Probe recent trades and historical wallet-trade depth. The wallet audit pages public wallet trades over up to 30 days. | [Probe](src/placebo/application/use_cases/probe_data.py) |
 | `/key` | Read account and key monthly usage before and after the probe and before a scheduled build. | [Probe](src/placebo/application/use_cases/probe_data.py) |
 
 `COINGECKO_RPM` defaults to 450 requests per minute in the client. A command’s `--max-calls` counts HTTP attempts,
@@ -194,9 +195,57 @@ If CoinGecko API access terminates, stop processes writing to the cache and prom
 of any age, preserving synthetic archives and unrelated files. Pass a cache directory as a positional argument
 to clean a different location. Permanently delete any additional stored copies, including backups.
 
-The repository contains no raw CoinGecko responses. The HTTP API never calls CoinGecko. It serves published
-derived results and runs the lab on local unexpired archives or synthetic candles. Market-data charts and tables
-carry CoinGecko and GeckoTerminal attribution. Placebo labels its own computed metrics.
+The repository contains no raw CoinGecko responses. The HTTP API calls CoinGecko only for wallet audits.
+Strategy runs use local unexpired archives or synthetic candles. Other published results are served locally.
+Market-data charts and tables carry CoinGecko and GeckoTerminal attribution. Placebo labels its computed metrics.
+
+## Audit a wallet
+
+Open the Wallet audit section of the lab or run the command below. Supply a public Solana wallet address and
+the number `K` of wallets you screened before picking it. The default `K` is 1. The audit uses the newest
+unexpired real CoinGecko cohort. The CLI can select a specific unexpired real cohort with `--cohort <fingerprint>`.
+
+```sh
+uv run placebo wallet audit <address> --k 10 --max-calls 20 --json wallet-audit.json
+```
+
+- **Trade coverage.** CoinGecko returns up to 300 public swaps per page over the last 30 days. Placebo follows the
+  cursor and deduplicates swaps. Coverage is cohort WSOL volume divided by known wallet WSOL volume in the requested
+  window. A swap with a missing counter mint still contributes its known WSOL amount. Unclassified swaps,
+  incomplete pagination, unresolved pool mints, and missing usable amounts flag the audit as incomplete.
+- **FIFO and pricing.** Match token quantities FIFO per pool in integer base units at the mint’s decimals.
+  Count and exclude buy lots whose matches depend on unverified within-slot order. Report unmatched sells and count
+  open lots at cutoff. Price each hold at 1 SOL with the S9–S13 opening-product curve, a 125 bp pool fee, 5,000 base
+  plus 1,000,000 priority lamports per leg, and a 1,500 bp entry-slippage cap. Swap legs use the next bar’s open.
+  A lot needs observed and tradeable bars through all of its modeled exits. Rejected or unfilled holds return zero.
+- **Matched placebo.** Draw one eligible pool per buy lot from its launch bucket `floor(g0 / 72)` in each of 10,000
+  replicates, with replacement. Hold the entry bar and every exit bar fixed. Within each lot, weight exits by the
+  share of matched entry SOL allocated pro rata by token units. Combine fills in the same model bar before
+  weighting. Take the `fsum` mean across equally weighted buy lots. The wallet’s own pool is eligible.
+  PCG64 uses the first eight SHA-256 bytes of `placebo/wallet-audit/v2`, a NUL byte, the ASCII cohort fingerprint,
+  and the SHA-256 bytes of the ASCII wallet address, interpreted big-endian. Raw words select pools by multiply-high
+  in replicate-major order with lots in buy order and pools in cohort row order.
+- **Evidence.** Report the upper-tail p-value `(1 + count(T_b >= T_obs)) / (B + 1)`, the share of placebo means
+  below the wallet’s, and Šidák `p_K = 1 - (1 - p)^K`. Šidák assumes independent tests. Fewer than 10 used buy
+  lots, coverage below 20%, incomplete trade data, or any eligible group under 10 pools makes the verdict
+  inconclusive. The report includes results for closed portions and for the same entries with open units settled
+  at the final cohort bar’s open. A significant closed-lot result supports the wallet-wide verdict only when the
+  settled variant also rejects at `p_K ≤ 0.05` with the same sign and the open exposure can be priced.
+- **Execution quality.** The wallet tape’s fee basis is unverified. The report shows
+  `unverified (fee basis unknown)` for execution quality. The placebo uses the same model on each side.
+
+The hosted API accepts `POST /api/wallet-audit` with `{address, k}` and returns HTTP 202 with a job ID.
+Poll `GET /api/wallet-audit/{id}` for queued, running, done, failed, or refused status. Job IDs expire after an
+hour or at cohort expiry. The lab retries transient polling failures with the same job ID. A repeat audit on the
+same cohort can reuse a cached report with zero CoinGecko calls and recomputes both adjustments for the requested K.
+
+Expect `max(1, ceil(swaps / 300))` wallet page calls when pages are full and no retry is needed. Older cohorts
+can add one pool metadata call per 50 distinct eligible pool addresses. Retries count against the 20-attempt
+cap. The web service allows three submissions per rolling hour per IP, one running job and five waiting,
+100 submissions per UTC day and 1,000 CoinGecko attempts per UTC day by default. Daily counters persist on the
+volume. The service pauses audits if the refresher’s persisted monthly balance, net of wallet attempts that
+could be absent from the snapshot, is unavailable or falls below its reserve plus 20,000 calls. The CLI has its
+own per-audit attempt cap. [CoinGecko wallet-trades reference](https://docs.coingecko.com/reference/wallet-trades)
 
 ## How Solana is used
 
@@ -295,9 +344,12 @@ Powered by [CoinGecko](https://www.coingecko.com/en/api) · On-chain data provid
 
 ## Limitations
 
-- We have yet to measure execution-model error against real trades. The model uses five-minute candles and
-  the candle open as a price proxy. It omits MEV. [S1](SEMANTICS_v1.md#s1-grid-candles-and-decision-times) and
-  [S9](SEMANTICS_v1.md#s9-reserve-reconstruction-at-a-candle-price-proxy)
+- The model uses five-minute candles and the candle open as a price proxy. It omits MEV. The
+  `placebo execution check` command compares modeled entries against the CoinGecko trade tape. The lab shows
+  the published check under the Real execution assumptions, and `GET /api/execution-check` serves the derived report.
+  [Command reference](#check-execution-against-the-trade-tape),
+  [lab](web/lab.html),
+  [S1](SEMANTICS_v1.md#s1-grid-candles-and-decision-times) and [S9](SEMANTICS_v1.md#s9-reserve-reconstruction-at-a-candle-price-proxy)
 - The placebo assumes exchangeability within matched groups. Calendar effects within a launch bucket can
   violate that assumption. [S18](SEMANTICS_v1.md#s18-past-only-draws-collision-diagnostics-and-p-value)
 - Small forward samples can miss a real edge. The minimum detectable effect estimates the uplift the test
@@ -405,6 +457,45 @@ endpoint families used during acquisition. This includes the optional trade-rang
 Run JSON includes the calendar series and the trade ledger with execution prices computed by Placebo.
 Use `--demo PATH` for an allowlisted snapshot with provenance, aggregates, the placebo histogram and evidence
 statistics. Demo exports require a reportable run.
+
+### Bar-open prediction error against the first in-bar buy
+
+```sh
+uv run placebo execution check --cohort COHORT_FINGERPRINT \
+  --spec specs/examples/control.json --sample 50 --seed 0 --max-calls 200 --calibrate 5
+```
+
+Pass a cached fingerprint or an NPZ path for an unexpired CoinGecko cohort. All flags except `--cohort` are optional.
+The default spec is the age-six control. Publication requires a clean checkout, CoinGecko Analyst or higher access
+to trade range reads, and finalized Solana RPC history for the calibration trades (`SOLANA_RPC_URL`). A full
+50-pool sample uses one pool-metadata request and one first-page trade request per pool. Additional pages and
+retries count against `--max-calls`. If an upstream request fails or the budget runs out, the command leaves the prior
+report in place.
+
+The report gives **verified of sampled model-accepted entries** and the count of entries rejected by the slippage
+limit and excluded from sampling. The check sorts model-accepted fills, including entries later written off, by
+pool and fill bar and samples without replacement using the seed. It finds the earliest buy by timestamp and block
+that spends WSOL for the pool token in the sampled five-minute bar. The denominator includes bars without a buy,
+ambiguous first buys with tied timestamps and blocks, and incomplete reads. Each trade page must originate at
+or after bar close, and the final page must explicitly end pagination.
+
+Calibration reconciles trader spend, vault movements, pool fees and tokens received for up to five finalized
+PumpSwap buys. It uses a relative tolerance of 1e-6 to identify gross wallet spend or curve input and compares both
+prices on that basis. Network and priority fees and account rent are excluded. If the calibration reads disagree
+or cannot be reconciled, the report says `not verified: tape fee convention could not be reconciled` and omits the
+error statistics. It records only the convention and the number matched of the number read.
+
+The model uses the fill candle's open and the opening reserve product, applying the spec's pool fee. Trades between
+the bar open and the first buy, including sells, contribute to the error. The main quote uses the tape trade's size,
+and the secondary quote uses a gross 1 SOL input. Positive error means the model predicts a higher price. P90 is
+the absolute error at rank `ceil(0.90 × n_verified)`.
+
+The command defaults to `registry/checks/execution.json` in the checkout root. An explicit `--out` path resolves
+relative to the caller. The JSON contains derived errors, trade sizes rounded to three significant digits, coverage,
+calibration and run provenance. The execution check keeps tape and transaction data in memory and computes strategy
+fills without running the placebo. The run ID identifies the corresponding reportable run without a journal.
+The lab matches the report on the current run's spec hash, cohort fingerprint and evaluator source hash. The
+[local API](http://127.0.0.1:8000/api/execution-check) serves the published report with CoinGecko attribution.
 
 ## Strategy lab
 

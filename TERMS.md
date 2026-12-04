@@ -4,7 +4,7 @@
 
 By using Placebo, you enter a binding agreement with the Placebo operator under these terms. Placebo is a
 research tool and does not execute trades. Data and results are for general informational purposes only.
-They are not investment or financial advice. Backtests use modelled fills and costs. The software, data
+They are not investment or financial advice. Backtests and wallet audits use modelled fills and costs. The software, data
 and results are provided as is, without warranty. Use them at your own risk.
 
 ## Market data

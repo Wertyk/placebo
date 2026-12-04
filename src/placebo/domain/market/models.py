@@ -3,6 +3,7 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Literal
 
 type TradeKind = Literal["buy", "sell"]
@@ -57,8 +58,8 @@ class Trade:
     price_to_quote: float | None = None
     from_token_address: str | None = None
     to_token_address: str | None = None
-    from_token_amount: float | None = None
-    to_token_amount: float | None = None
+    from_token_amount: Decimal | None = None
+    to_token_amount: Decimal | None = None
     is_anomalous: bool | None = None
     upstream_id: str | None = None
 

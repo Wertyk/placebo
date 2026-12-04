@@ -26,6 +26,9 @@ time, selected specs and journal to build the unsigned transaction. The signing 
 key and demo payload instead. Connecting a wallet alone keeps the address in the browser. After submission, the
 site sends the transaction signature to check finality.
 
+When you run a wallet audit, the service receives the entered public Solana wallet address and how many
+wallets you screened. The lab polls for results using a random job ID.
+
 ## Storage and logs
 
 The HTTP service processes submitted specs, journals, bundles and fee payer addresses in memory for the
@@ -34,6 +37,11 @@ ledger and run provenance in process memory for paging. Anyone with the run ID c
 it is available. The default expiry for reads is one hour, shortened to the source cohort's expiry for CoinGecko
 runs. The cache holds up to 64 runs and can evict
 entries sooner. An expired entry is removed when looked up. A cache write removes all expired entries.
+
+The wallet audit uses the submitted address in memory and does not log it or store its trade tape on disk.
+Derived wallet audit results stay in memory up to 24 hours, ending when the source cohort expires. Anyone
+with the job ID can read its result for up to an hour. The volume holds daily audit counters and CoinGecko
+attempt timestamps without wallet addresses or IPs.
 
 The service uses the client IP address to enforce rate limits with a bounded in-memory cache. Older entries
 are evicted as the cache fills. There is no time-based expiry for those entries.
@@ -55,8 +63,8 @@ caches. Placebo is hosted on Fly.io in Ashburn, Virginia (`iad`). Fly.io collect
 Uvicorn access logs are disabled. The app can log error types and warnings about public registry memos for
 diagnostics. The cohort refresher logs counts, timing and outcome summaries.
 
-The operator keeps the market-data cache on a Fly volume and purges expired data hourly. The cache contains
-public market data and cohort archives. Scheduled volume snapshots are disabled.
+Fly reports that the volume storing the market-data cache is encrypted at rest. The operator purges expired
+data hourly. The cache contains public market data and cohort archives. Scheduled volume snapshots are disabled.
 
 ## Browser storage
 
@@ -68,8 +76,9 @@ contents only when you use the actions described above. Downloading a copy saves
 
 ## External services and public transactions
 
-The HTTP service never calls CoinGecko. The CLI and cohort refresher request market data from CoinGecko using
-public market identifiers. The HTTP service uses the configured Solana RPC for public registry reads and recent
+The HTTP service calls CoinGecko only for wallet audits. It sends the entered wallet address to CoinGecko’s
+API to fetch its public trades. The CLI and cohort refresher also request data from CoinGecko using public
+identifiers. The HTTP service uses the configured Solana RPC for public registry reads and recent
 blockhashes. It sends the public transaction signature to that RPC when checking finality. These requests
 do not forward submitted specs, journals, bundles or the fee payer address.
 

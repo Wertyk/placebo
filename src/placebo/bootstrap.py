@@ -19,7 +19,9 @@ from solders.signature import Signature
 
 from placebo.application.ports_onchain import CohortMigrationSource, OnchainReadError
 from placebo.application.ports_registry import RegistryChain, RegistryTransaction
+from placebo.application.use_cases.audit_wallet import MAX_AUDIT_CALLS, NO_DAILY_COHORT, WalletAudit, audit_wallet
 from placebo.application.use_cases.build_cohort import CandleProgress, CohortBuild, CohortWindow, build_cohort
+from placebo.application.use_cases.check_execution import ExecutionCheck, check_execution
 from placebo.application.use_cases.prepare_registration import PreparedRegistration, prepare_registration
 from placebo.application.use_cases.probe_data import DEFAULT_PAGE_CAP, probe_data
 from placebo.application.use_cases.record_demo import record_demo as record_demo_use_case
@@ -30,7 +32,14 @@ from placebo.application.use_cases.refresh_cohort import (
     purge_hourly,
     refresh_cohort,
 )
-from placebo.application.use_cases.run_strategy import JournalAnchorResolver, JournalInput, RunResult, run_strategy
+from placebo.application.use_cases.run_strategy import (
+    JournalAnchorResolver,
+    JournalInput,
+    RunProvenance,
+    RunResult,
+    run_strategy,
+    unjournaled_run_provenance,
+)
 from placebo.domain.cohort.model import Cohort
 from placebo.domain.errors import UpstreamError
 from placebo.domain.market.models import ApiUsageSnapshot
@@ -48,8 +57,10 @@ from placebo.infrastructure.settings import (
     CohortRefreshSettings,
     Settings,
     SolanaCacheSettings,
+    WalletAuditSettings,
     WalletRegistrationSettings,
 )
+from placebo.infrastructure.solana.buy_calibration import SolanaBuyCalibration
 from placebo.infrastructure.solana.cache import prune_solana_cache
 from placebo.infrastructure.solana.decode import is_canonical_pumpswap_ref
 from placebo.infrastructure.solana.migrations import SolanaMigrationSource
@@ -81,8 +92,11 @@ from placebo.infrastructure.storage.run_cohort_loader import (
 from placebo.infrastructure.storage.run_cohort_loader import (
     read_cohort_summaries as summarize_archives,
 )
+from placebo.infrastructure.storage.wallet_audit_quota import WalletAuditQuota
+from placebo.infrastructure.storage.wallet_audit_quota import WalletQuotaError as AuditQuotaExceeded
 
 CohortUnavailableError = ArchiveUnavailableError
+WalletQuotaError = AuditQuotaExceeded
 describe_run_cohort = describe_archive
 GitCommitUnavailableError = git_provenance.GitCommitUnavailableError
 read_build_info = git_provenance.read_build_info
@@ -98,21 +112,30 @@ _LOG = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def coingecko(
+async def coingecko(  # noqa: PLR0913
     settings: Settings | None = None,
     *,
     fresh: bool = False,
     max_calls: int | None = None,
     reserve_usage: bool = False,
     fresh_snapshots: bool = False,
+    cache_responses: bool = True,
+    before_attempt: Callable[[], Callable[[], None] | None] | None = None,
 ) -> AsyncGenerator[CoinGecko]:
     config = Settings() if settings is None else settings
     mode = config.coingecko_cache_mode
     secret = config.coingecko_api_key
     if mode != "replay" and secret is None:
         raise UpstreamError("COINGECKO_API_KEY is required")
-    cache_path = cache_directory() / "coingecko.sqlite3"
-    cache = SQLiteTTLCache(cache_path, ttl_seconds=config.coingecko_cache_ttl_seconds, read_only=mode == "replay")
+    cache = (
+        SQLiteTTLCache(
+            cache_directory() / "coingecko.sqlite3",
+            ttl_seconds=config.coingecko_cache_ttl_seconds,
+            read_only=mode == "replay",
+        )
+        if cache_responses
+        else None
+    )
     async with CoinGeckoClient(
         secret,
         rpm=config.coingecko_rpm,
@@ -123,6 +146,7 @@ async def coingecko(
         fresh=fresh,
         max_calls=max_calls,
         reserve_usage=reserve_usage,
+        before_attempt=before_attempt,
     ) as client:
         yield CoinGecko(client, fresh_snapshots=fresh_snapshots)
 
@@ -197,6 +221,7 @@ async def run_cohort_build(  # noqa: PLR0913
                     progress=progress,
                     attempt_counter=lambda: market.task_attempts,
                     endpoint_attempts=attempts,
+                    include_wallet_mints=daily_refresh,
                 )
                 return result
             finally:
@@ -370,6 +395,83 @@ def run_evidence(  # noqa: PLR0913
 
 def read_cohort_summaries(cohort_dir: Path, *, clock: Callable[[], float] = time) -> tuple[CohortSummary, ...]:
     return summarize_archives(cohort_dir, clock=clock)
+
+
+def select_wallet_cohort(directory: Path, clock: Callable[[], float], reference: str | None = None) -> CohortSummary:
+    for row in read_cohort_summaries(directory, clock=clock):
+        if row.label == "real" and (reference is None or row.fingerprint == reference):
+            return row
+    raise ValueError(NO_DAILY_COHORT)
+
+
+def _wallet_coingecko_settings() -> Settings:
+    try:
+        config = Settings()
+    except ValidationError:
+        raise ValueError("Invalid CoinGecko settings.") from None
+    if config.coingecko_api_key is None or config.coingecko_cache_mode == "replay":
+        raise ValueError("Wallet audits require live CoinGecko API access.")
+    return config
+
+
+def wallet_audit_quota(directory: Path, clock: Callable[[], float]) -> WalletAuditQuota:
+    _wallet_coingecko_settings()
+    try:
+        return WalletAuditQuota(
+            directory,
+            clock,
+            daily_calls=WalletAuditSettings().daily_calls,
+            reserve=CohortRefreshSettings().reserve_calls,
+        )
+    except ValidationError:
+        raise ValueError("Invalid wallet audit quota settings.") from None
+
+
+async def run_wallet_audit(  # noqa: PLR0913
+    address: str,
+    k: int,
+    reference: str,
+    directory: Path,
+    clock: Callable[[], float],
+    *,
+    max_calls: int = MAX_AUDIT_CALLS,
+    before_attempt: Callable[[], Callable[[], None] | None] | None = None,
+) -> WalletAudit:
+    config = _wallet_coingecko_settings()
+    cohort = (await asyncio.to_thread(load_run_cohort, reference, cohort_dir=directory, clock=clock)).cohort
+    async with coingecko(config, fresh=True, cache_responses=False, before_attempt=before_attempt) as market:
+        return await audit_wallet(address, k, cohort, market, max_calls, clock)
+
+
+async def run_execution_check(  # noqa: PLR0913
+    spec: StrategySpec, reference: str, *, sample: int, seed: int, max_calls: int, calibrate: int
+) -> tuple[RunProvenance, ExecutionCheck]:
+    build = read_build_info(refresh_status=True)
+    if build.dirty:
+        raise ValueError("execution check publication requires a clean Git checkout")
+    cohort = load_run_cohort(reference).cohort
+    identity = unjournaled_run_provenance(cohort, build, spec)
+    if identity.label != "real":
+        raise ValueError("execution check publication requires a real CoinGecko cohort")
+    try:
+        config = Settings()
+    except ValidationError:
+        raise ValueError("invalid CoinGecko settings") from None
+    if config.coingecko_cache_mode == "replay":
+        raise ValueError("execution check requires live or record CoinGecko access")
+    try:
+        solana = SolanaSettings()
+    except ValidationError:
+        raise ValueError("invalid Solana RPC settings") from None
+    with httpx.Client(timeout=30) as client:
+        rpc = SolanaRpc(client, solana.rpc_url.get_secret_value(), min_interval=solana.rpc_min_interval_seconds)
+        async with coingecko(config, fresh=True, max_calls=max_calls, cache_responses=False) as tape:
+            result = await check_execution(
+                spec, cohort, tape, sample, seed, rpc=SolanaBuyCalibration(rpc), calibrate=calibrate
+            )
+    if read_build_info(refresh_status=True) != build:
+        raise ValueError("checkout changed during the execution check")
+    return identity, result
 
 
 def record_demo(result: RunResult, path: Path, *, clock: Callable[[], float] = time) -> None:

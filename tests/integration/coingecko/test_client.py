@@ -565,3 +565,58 @@ def test_parallel_requests_keep_accounting_and_receipts_task_local() -> None:
             assert client.task_attempts == 0
 
     asyncio.run(run())
+
+
+def test_wallet_retry_attempts_are_charged_and_address_is_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    address = "1" * 32
+    charged = []
+    sent = []
+    cap = 2
+
+    def before_attempt() -> None:
+        charged.append("attempt")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert address in request.url.path
+        logging.getLogger("httpcore.http11").debug("sent %s", request.url)
+        sent.append(request.url)
+        return httpx.Response(503, json={"address": address})
+
+    async def no_wait(_seconds: float) -> None:
+        pass
+
+    async def run() -> None:
+        async with CoinGeckoClient(
+            SENTINEL,
+            transport=httpx.MockTransport(respond),
+            max_calls=cap,
+            before_attempt=before_attempt,
+            sleep=no_wait,
+        ) as client:
+            with pytest.raises(UpstreamError) as error:
+                await CoinGecko(client).wallet_trades(address)
+            assert address not in str(error.value)
+            assert client.attempts == len(charged) == len(sent) == cap
+
+    asyncio.run(run())
+    assert address not in caplog.text
+
+
+def test_wallet_use_case_budget_prevents_retry_dispatch() -> None:
+    from placebo.application.use_cases.audit_wallet import audit_wallet  # noqa: PLC0415
+    from tests.application.use_cases.test_audit_wallet import ADDRESS, real_cohort  # noqa: PLC0415
+
+    sent = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(500)
+
+    async def run() -> None:
+        async with CoinGeckoClient(SENTINEL, transport=httpx.MockTransport(respond), max_attempts=3) as client:
+            with pytest.raises(UpstreamError):
+                await audit_wallet(ADDRESS, 1, real_cohort(), CoinGecko(client), 1, lambda: 3100)
+
+    asyncio.run(run())
+    assert len(sent) == 1

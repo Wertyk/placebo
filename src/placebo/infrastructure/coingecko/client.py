@@ -3,7 +3,8 @@
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -37,6 +38,12 @@ type CacheMode = Literal["live", "record", "replay"]
 
 logger = logging.getLogger(__name__)
 _in_request: ContextVar[bool] = ContextVar("coingecko_request", default=False)
+
+
+def _safe_path(path: str) -> str:
+    if path.startswith("/onchain/networks/solana/wallets/"):
+        return "/onchain/networks/solana/wallets/{address}/trades"
+    return path
 
 
 class RedactWireLogs(logging.Filter):
@@ -190,6 +197,7 @@ class CoinGeckoClient:
         max_calls: int | None = None,
         reserve_usage: bool = False,
         transport: httpx.AsyncBaseTransport | None = None,
+        before_attempt: Callable[[], Callable[[], None] | None] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         now: Callable[[], float] = time.time,
         jitter: Callable[[], float] = random,
@@ -208,11 +216,13 @@ class CoinGeckoClient:
         self._fresh = fresh
         self._max_calls = max_calls
         self._reserve_usage = reserve_usage
+        self._before_attempt = before_attempt
         self._sleep = sleep
         self._now = now
         self._jitter = jitter
         self._attempts = 0
         self._task_attempts: ContextVar[int] = ContextVar("coingecko_task_attempts", default=0)
+        self._task_limit: ContextVar[int | None] = ContextVar("coingecko_task_limit", default=None)
         self._receipt: ContextVar[_Receipt] = ContextVar("coingecko_receipt", default=_EMPTY_RECEIPT)
         self._http = httpx.AsyncClient(
             base_url=BASE_URL,
@@ -256,7 +266,20 @@ class CoinGeckoClient:
     async def __aexit__(self, *exc: object) -> None:
         await self._http.aclose()
 
+    @contextmanager
+    def limit_attempts(self, budget: int) -> Generator[None]:
+        limit = self.task_attempts + budget
+        outer = self._task_limit.get()
+        token = self._task_limit.set(limit if outer is None else min(limit, outer))
+        try:
+            yield
+        finally:
+            self._task_limit.reset(token)
+
     def _has_budget(self, path: str) -> bool:
+        limit = self._task_limit.get()
+        if limit is not None and self.task_attempts >= limit:
+            return False
         if self._max_calls is None:
             return True
         reserve = int(self._reserve_usage and path != "/key")
@@ -279,6 +302,7 @@ class CoinGeckoClient:
         token = _in_request.set(True)
         try:
             request = self._http.build_request("GET", path, params=params)
+            settle = self._before_attempt() if self._before_attempt is not None else None
             sent_at = self._now()
             self._attempts += 1
             self._task_attempts.set(self.task_attempts + 1)
@@ -290,6 +314,8 @@ class CoinGeckoClient:
             if status == THROTTLED or (status == SERVICE_UNAVAILABLE and retry_after is not None):
                 _rate_limit.defer(retry_wait)
             try:
+                if settle is not None:
+                    settle()
                 await response.aread()
                 return self._inspect_response(response, retry_wait, sent_at, self._now())
             except httpx.HTTPError:
@@ -388,21 +414,21 @@ class CoinGeckoClient:
         cache = self._cache if mapper is not None and path != "/key" else None
         key = request_key("GET", path, query)
         if fresh and self._mode == "replay":
-            raise FreshResponseUnavailableError(f"GET {path} (fresh response unavailable in replay)")
+            raise FreshResponseUnavailableError(f"GET {_safe_path(path)} (fresh response unavailable in replay)")
         if cache is not None and mapper is not None and not fresh:
             cached = await self._get_cached(key, cache, mapper, cache_min_origin_unix)
             if cached is not None:
                 return cached
         if self._mode == "replay":
-            raise UpstreamError(f"GET {path} (replay miss)")
+            raise UpstreamError(f"GET {_safe_path(path)} (replay miss)")
 
         payload, result = await self._fetch(path, query)
         mapped = payload if mapper is None else _validated(mapper, payload)
         if mapped is None:
-            raise UpstreamError(f"GET {path} (invalid response, {result.status})")
+            raise UpstreamError(f"GET {_safe_path(path)} (invalid response, {result.status})")
         origin = result.origin_at
         if origin < 0 or not 0 <= self._now() - origin <= MAX_AGE_SECONDS:
-            raise UpstreamError(f"GET {path} (response origin outside 24 hours)")
+            raise UpstreamError(f"GET {_safe_path(path)} (response origin outside 24 hours)")
         if cache is not None and (cache_min_origin_unix is None or origin >= cache_min_origin_unix):
             await asyncio.to_thread(cache.put, key, payload, origin_at=origin)
         self._receipt.set(_Receipt(origin, result.received_at, result.age_seconds, result.date_at))
@@ -412,20 +438,20 @@ class CoinGeckoClient:
         attempts = 1 if path == "/key" and self._reserve_usage else self._max_attempts
         for attempt in range(attempts):
             if not self._has_budget(path):
-                raise CallBudgetExceeded(f"GET {path} (call budget exhausted)")
+                raise CallBudgetExceeded(f"GET {_safe_path(path)} (call budget exhausted)")
             result = await self._send(path, query, 2**attempt + self._jitter())
             if result is None:
                 status = "transport error" if self._has_budget(path) else "transport error or call budget exhausted"
-                raise UpstreamError(f"GET {path} ({status})")
-            logger.debug("GET %s (%d)", path, result.status)
+                raise UpstreamError(f"GET {_safe_path(path)} ({status})")
+            logger.debug("GET %s (%d)", _safe_path(path), result.status)
             if result.plan_unavailable:
-                raise PlanUnavailable(f"GET {path} ({result.status})")
+                raise PlanUnavailable(f"GET {_safe_path(path)} ({result.status})")
             if result.payload is not None:
                 return result.payload, result
             retryable = result.status == THROTTLED or result.status >= SERVER_ERROR
             if not retryable or attempt + 1 == attempts or not self._has_budget(path):
                 error = RateLimited if result.status == THROTTLED else UpstreamError
-                raise error(f"GET {path} ({result.status})")
+                raise error(f"GET {_safe_path(path)} ({result.status})")
             await self._sleep(result.retry_wait)
         raise AssertionError("CoinGecko request loop exhausted")
 

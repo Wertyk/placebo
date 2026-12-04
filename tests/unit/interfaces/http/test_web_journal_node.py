@@ -20,7 +20,13 @@ from placebo.interfaces.spec_input import parse_spec_json
 
 ROOT = Path(__file__).resolve().parents[4]
 
-NODE_TESTS = ("test_web_journal.cjs", "test_web_registry_core.cjs", "test_web_design.cjs", "test_web_forward.cjs")
+NODE_TESTS = (
+    "test_web_journal.cjs",
+    "test_web_registry_core.cjs",
+    "test_web_design.cjs",
+    "test_web_forward.cjs",
+    "test_web_wallet_audit.cjs",
+)
 
 
 @pytest.fixture

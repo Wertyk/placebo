@@ -1,6 +1,8 @@
 """External capabilities required by market-data use cases."""
 
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, override
 
@@ -66,7 +68,76 @@ class PoolMarketData(Protocol):
     ) -> CursorPage[Trade]: ...
 
 
-class MarketData(PoolMarketData, Protocol):
+@dataclass(frozen=True, slots=True)
+class BuyRequest:
+    pool_id: str
+    base_mint: str
+    base_decimals: int
+    trade: Trade
+
+
+@dataclass(frozen=True, slots=True)
+class BuyAmounts:
+    gross_lamports: int
+    curve_lamports: int
+    tokens_raw: int
+
+
+class BuyCalibrationSource(Protocol):
+    def read_buy(self, request: BuyRequest) -> BuyAmounts | None:
+        """Read a finalized swap and reconcile its transfers in memory."""
+
+
+class ExecutionTradeTape(Protocol):
+    async def pools_multi(self, network: str, addresses: Sequence[str], /) -> tuple[PoolSnapshot, ...]: ...
+
+    @property
+    def last_receipt_unix(self) -> float | None:
+        """Origin of the last successful response."""
+
+    async def pool_trades_range(  # noqa: PLR0913
+        self,
+        network: str,
+        pool: str,
+        *,
+        start: datetime,
+        end: datetime,
+        cursor: str | None = None,
+        per_page: int | None = None,
+        include_anomalous: bool = False,
+        required_close: datetime | None = None,
+    ) -> CursorPage[Trade]: ...
+
+    @property
+    def attempts(self) -> int:
+        """Number of upstream HTTP attempts, including retries."""
+
+
+class WalletTrades(Protocol):
+    async def wallet_trades(  # noqa: PLR0913
+        self,
+        address: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        cursor: str | None = None,
+        per_page: int | None = None,
+        include_anomalous: bool = False,
+    ) -> CursorPage[WalletTrade]: ...
+
+
+class WalletAuditTape(WalletTrades, Protocol):
+    async def pools_multi(self, network: str, addresses: Sequence[str], /) -> tuple[PoolSnapshot, ...]: ...
+
+    def limit_attempts(self, budget: int) -> AbstractContextManager[None]:
+        """Apply a pre-dispatch limit to all attempts in the current audit, including retries."""
+
+    @property
+    def task_attempts(self) -> int:
+        """Upstream HTTP attempts in the current task, including retries."""
+
+
+class MarketData(PoolMarketData, WalletTrades, Protocol):
     async def pool(self, network: str, address: str) -> PoolSnapshot: ...
 
     async def pool_trades(  # noqa: PLR0913
@@ -79,17 +150,6 @@ class MarketData(PoolMarketData, Protocol):
         trading_period: str | None = None,
         include_anomalous: bool = False,
     ) -> CursorPage[Trade]: ...
-
-    async def wallet_trades(  # noqa: PLR0913
-        self,
-        address: str,
-        *,
-        start: datetime | None = None,
-        end: datetime | None = None,
-        cursor: str | None = None,
-        per_page: int | None = None,
-        include_anomalous: bool = False,
-    ) -> CursorPage[WalletTrade]: ...
 
     async def token_info(self, network: str, address: str) -> TokenInfo: ...
 

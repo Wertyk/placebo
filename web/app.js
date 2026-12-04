@@ -1,5 +1,6 @@
 import { drawLabCharts } from "./lab-charts.js";
 import { registrationFields } from "./registration.js";
+import { walletAudit } from "./wallet-audit.js";
 import { validAccount } from "./registry-core.js";
 import { api, count, deadPools, finite, number, percent, probability, short, signed, tone, utc, verdictStats } from "./ui.js";
 
@@ -14,8 +15,34 @@ const DEFAULT_LIMITS = { max_journal_entries: 512, max_journal_bytes: 256 * 1024
 const LABELS = {
   naive_survivors: "Naive survivors",
   with_dead_pools: "Add dead pools",
-  realistic_execution: "Realistic execution",
+  realistic_execution: "Real execution",
 };
+
+function executionCheckAssumption(report, run) {
+  const metric = "Bar-open prediction error against the first in-bar buy";
+  if (!report?.available) {
+    return `${metric} was not verified for this window`;
+  }
+  const { provenance, summary } = report;
+  const stats = summary.bar_open_vs_first_in_bar_buy_error_bp;
+  const runId = short(provenance.run_id);
+  const matchingRun = run?.cohort_fingerprint === provenance.cohort_fingerprint &&
+    run?.spec_sha256 === provenance.spec_sha256 && run?.source_sha256 === provenance.source_sha256;
+  const source = matchingRun
+    ? `Run ${runId}`
+    : `Measured on run ${runId} (cohort ${short(provenance.cohort_fingerprint)}). Metric not verified for this window`;
+  const result = stats
+    ? `${metric} — median |error| ${number(stats.median_abs_bp)} bp, P90 ${number(stats.p90_abs_bp)} bp, bias ${signed(stats.bias_bp)} bp`
+    : summary.message ?? `${metric} was not verified for this window`;
+  return [
+    source,
+    result,
+    summary.denominator,
+    `${count(summary.n_ambiguous)} ambiguous and ${count(summary.n_incomplete)} incomplete`,
+    "Model-accepted fills, including entries later written off, are sorted by pool and fill bar and sampled without replacement using the seed",
+    "Trades between the bar open and the first buy, including sells, contribute to the error",
+  ].join(". ");
+}
 
 function words(value) {
   return typeof value === "string" ? value.replaceAll("_", " ") : "—";
@@ -150,6 +177,7 @@ export function strategyLab() {
     demoError: "",
     runError: "",
     result: null,
+    executionCheck: null,
     ledger: null,
     tradeSequence: 0,
     tradeLoading: false,
@@ -167,6 +195,7 @@ export function strategyLab() {
 
     async init() {
       void this.loadDemo(false);
+      void this.loadExecutionCheck();
       this.refreshJournal();
       window.addEventListener("storage", event => {
         if (event.key === JOURNAL_KEY || event.key === null) this.refreshJournal();
@@ -201,6 +230,10 @@ export function strategyLab() {
       if (calls.some(call => call.status === "rejected")) {
         this.startupError = "Some lab data could not be loaded. Reload to try again.";
       }
+    },
+
+    async loadExecutionCheck() {
+      this.executionCheck = await api("/api/execution-check", { signal: AbortSignal.timeout(10_000) }).catch(() => null);
     },
 
     get usingSeed() { return this.cohortChoice === "seed"; },
@@ -379,6 +412,7 @@ export function strategyLab() {
       return journal_anchor_reason ? `${journal_anchor} (${words(journal_anchor_reason)})` : journal_anchor;
     },
     get anchorNote() { return "Journal anchor: " + this.anchor; },
+    get showExecutionAttribution() { return this.isReal || Boolean(this.executionCheck?.summary?.n_verified); },
     get ladderSteps() {
       return this.result.ladder.steps.map((step, index, steps) => {
         const value = step.mean_pnl_sol;
@@ -389,6 +423,10 @@ export function strategyLab() {
           : "";
         const assumptions = step.assumptions ?? [];
         const execution = Object.fromEntries(assumptions.map(item => [item.key, item.value]));
+        const assumptionLines = assumptions.map(item => `${item.key} = ${item.value} [${item.source}]`);
+        if (step.label === "realistic_execution") {
+          assumptionLines.push(executionCheckAssumption(this.executionCheck, this.result.provenance));
+        }
         const notes = {
           naive_survivors: "Survivor snapshot only. Free fills at decision and exit closes.",
           with_dead_pools: "Includes dead pools and keeps the free-fill model.",
@@ -405,7 +443,7 @@ export function strategyLab() {
           mean: `${signed(value)} SOL (${percent(fraction, true)})${delta}`,
           counts: `${count(step.attempts)} attempts · ${count(step.filled)} filled · ${count(step.censored)} censored`,
           note: notes[step.label],
-          assumptions: assumptions.map(item => `${item.key} = ${item.value} [${item.source}]`),
+          assumptions: assumptionLines,
         };
       });
     },
@@ -714,6 +752,9 @@ export function strategyLab() {
 }
 
 if (typeof document !== "undefined") {
-  document.addEventListener("alpine:init", () => Alpine.data("strategyLab", strategyLab));
+  document.addEventListener("alpine:init", () => {
+    Alpine.data("strategyLab", strategyLab);
+    Alpine.data("walletAudit", walletAudit);
+  });
   await import("./vendor/alpine-csp/alpine.min.js");
 }

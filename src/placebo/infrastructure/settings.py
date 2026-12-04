@@ -80,3 +80,11 @@ class WalletRegistrationSettings(BaseSettings):
             if value.lower() in {"", "false"}:
                 return False
         raise ValueError("expected true or false")
+
+
+class WalletAuditSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="PLACEBO_WALLET_AUDIT_", env_file=".env", extra="ignore", hide_input_in_errors=True
+    )
+
+    daily_calls: int = Field(default=1_000, ge=1)

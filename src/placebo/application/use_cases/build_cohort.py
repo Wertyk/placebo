@@ -4,12 +4,13 @@ import asyncio
 import json
 import math
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from itertools import pairwise
 from typing import Protocol
 
+from placebo.application.market_origin import valid_response_origin
 from placebo.application.ports import CohortMarketData
 from placebo.application.ports_onchain import CohortMigrationSource, OnchainReadError
 from placebo.application.use_cases.scan_migrations import MigrationScan, scan_migrations
@@ -235,8 +236,8 @@ class _MarketRead:
 
 
 def _response_origin(market: CohortMarketData) -> float:
-    origin = market.last_receipt_unix
-    if origin is None or not math.isfinite(origin) or origin < 0:
+    origin = valid_response_origin(market.last_receipt_unix)
+    if origin is None:
         raise _CoverageError("missing_receipt_time")
     return origin
 
@@ -259,6 +260,7 @@ async def build_cohort(  # noqa: PLR0913
     progress: CandleProgress | None = None,
     attempt_counter: Callable[[], int] | None = None,
     endpoint_attempts: dict[str, int] | None = None,
+    include_wallet_mints: bool = False,
 ) -> CohortBuild:
     """Return a census even when required chain, chart or listing coverage is incomplete."""
     window.validate(clock())
@@ -301,6 +303,12 @@ async def build_cohort(  # noqa: PLR0913
     if not report.complete or acquired is None:
         return CohortBuild(None, report)
     provenance = _provenance(window, report, acquired, read)
+    if include_wallet_mints:
+        mints = {pool.pool_address: pool.base_mint for pool in migrations}
+        provenance = replace(
+            provenance,
+            params={**provenance.params, "wallet_pool_mints": json.dumps(mints, sort_keys=True, separators=(",", ":"))},
+        )
     rows = tuple(
         PoolBars(pool, candles[pool.pool_address], snapshots.get(pool.pool_address, False))
         for pool in migrations

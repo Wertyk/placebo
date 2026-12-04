@@ -83,7 +83,7 @@ class _Pricing:
             base_fee=(BASE_FEE_LAMPORTS / _LAMPORTS_PER_SOL) * multiplier,
             priority_fee=(execution.priority_fee_lamports / _LAMPORTS_PER_SOL) * multiplier,
             network_fee=((BASE_FEE_LAMPORTS + execution.priority_fee_lamports) / _LAMPORTS_PER_SOL) * multiplier,
-            net_input=notional / (1.0 + fee),
+            net_input=_net_buy_input(notional, fee),
             slippage_limit=execution.max_entry_slippage_bp / _BP,
         )
 
@@ -207,7 +207,7 @@ def _build_cells(cohort: Cohort, grid: NDArray[np.int64], pricing: _Pricing) -> 
     return cells
 
 
-def _opening_products(cohort: Cohort, chunk: slice) -> NDArray[np.float64]:
+def _opening_products(cohort: Cohort, chunk: slice | NDArray[np.intp]) -> NDArray[np.float64]:
     # Python int division rounds each integer ratio just once, including int64 reserves above 2**53.
     return np.fromiter(
         (
@@ -223,11 +223,93 @@ def _opening_products(cohort: Cohort, chunk: slice) -> NDArray[np.float64]:
 def _reserves(
     product: NDArray[np.float64], opening: NDArray[np.float64]
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    quote = np.sqrt(product * opening)
-    base = np.sqrt(product / opening)
-    if not np.all(np.isfinite(quote) & np.isfinite(base) & (quote > 0.0) & (base > 0.0)):
+    quote, base = _reserve_values(product, opening)
+    if not np.all(_valid_reserves(quote, base)):
         raise ValueError("CPMM reserves must be finite and positive")
     return quote, base
+
+
+def _reserve_values(
+    product: NDArray[np.float64], opening: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    return np.sqrt(product * opening), np.sqrt(product / opening)
+
+
+def _valid_reserves(quote: NDArray[np.float64], base: NDArray[np.float64]) -> NDArray[np.bool_]:
+    return np.isfinite(quote) & np.isfinite(base) & (quote > 0.0) & (base > 0.0)
+
+
+def _net_buy_input(gross_sol: float, fee_rate: float) -> float:
+    return gross_sol / (1.0 + fee_rate)
+
+
+def _buy(
+    opening: NDArray[np.float64], quote: NDArray[np.float64], base: NDArray[np.float64], net_input: float
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    total_quote = quote + net_input
+    return base * net_input / total_quote, opening * total_quote / quote
+
+
+@dataclass(frozen=True, slots=True)
+class BuyQuote:
+    open_price: float
+    tokens: float
+    curve_price: float
+    gross_price: float
+
+
+def buy_at_bar(spec: StrategySpec, cohort: Cohort, pool: int, bar: int, gross_sol: float) -> BuyQuote:
+    """Price a positive gross SOL input at an observed candle open under S9 to S11.
+
+    The quote includes the modeled pool fee in gross_price. Network fees and the
+    strategy's entry-slippage gate do not apply to a quote for a trade that took place.
+    """
+    if not isfinite(gross_sol) or gross_sol <= 0.0:
+        raise ValueError("buy size must be finite and positive")
+    if not (0 <= pool < len(cohort.pool_ids) and 0 <= bar < cohort.n_bars[pool] and cohort.tradeable[pool, bar]):
+        raise ValueError("buy quote requires a tradeable observed bar")
+    product = _opening_products(cohort, slice(pool, pool + 1))
+    opening = cohort.open[pool, bar : bar + 1]
+    quote, base = _reserves(product, opening)
+    net_input = _net_buy_input(gross_sol, spec.exec.pool_fee_bp / _BP)
+    tokens, curve_price = _buy(opening, quote, base, net_input)
+    received = float(tokens[0])
+    if not isfinite(received) or received <= 0.0:
+        raise ValueError("modeled buy must return finite positive tokens")
+    return BuyQuote(float(opening[0]), received, float(curve_price[0]), gross_sol / received)
+
+
+def round_returns_at_bars(
+    spec: StrategySpec, cohort: Cohort, rows: NDArray[np.intp], entries: NDArray[np.int64], exits: NDArray[np.int64]
+) -> tuple[NDArray[np.float64], NDArray[np.uint8]]:
+    """Price scheduled round trips at exact, prevalidated tradeable local bars."""
+    pricing = _Pricing.from_spec(spec, 1.0)
+    products = _opening_products(cohort, rows)
+    opens = cohort.open[rows, entries]
+    status = np.full(rows.shape, Status.UNFILLED, dtype=np.uint8)
+    returns = np.zeros(rows.shape, dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        quote, base = _reserve_values(products, opens)
+        usable_entry = _valid_reserves(quote, base)
+        slippage_ok = pricing.net_input / quote <= pricing.slippage_limit
+        status[usable_entry & ~slippage_ok] = Status.SLIPPAGE_REJECTED
+        exit_quote, exit_base = _reserve_values(products, cohort.open[rows, exits])
+        fillable = usable_entry & slippage_ok & _valid_reserves(exit_quote, exit_base)
+        trades = np.zeros(int(fillable.sum()), dtype=_CELL_DTYPE)
+        trades["tokens"], entry_price = _buy(opens[fillable], quote[fillable], base[fillable], pricing.net_input)
+        trades = _sell(cohort, (rows[fillable], exits[fillable]), products[fillable], trades, pricing)
+        valid = (
+            np.isfinite(trades["net_pnl_sol"])
+            & np.isfinite(entry_price)
+            & (entry_price > 0)
+            & np.isfinite(trades["tokens"])
+            & (trades["tokens"] > 0)
+            & np.isfinite(trades["exit_price"])
+            & (trades["exit_price"] > 0)
+        )
+        status[fillable] = np.where(valid, Status.TIME, Status.UNFILLED)
+        returns[fillable] = np.where(valid, trades["net_pnl_sol"] / pricing.notional, 0)
+    return returns, status
 
 
 def _execute(cohort: Cohort, chunk: slice, candidates: _Indices, pricing: _Pricing) -> NDArray[np.void]:
@@ -257,9 +339,9 @@ def _execute(cohort: Cohort, chunk: slice, candidates: _Indices, pricing: _Prici
     trades = cells[filled]
     trades["entry_fill_bar"] = entry_fill[accepted]
     trades["entry_open"] = entry_open[accepted]
-    total_quote = quote[accepted] + pricing.net_input
-    trades["tokens"] = base[accepted] * pricing.net_input / total_quote
-    trades["entry_price"] = trades["entry_open"] * total_quote / quote[accepted]
+    trades["tokens"], trades["entry_price"] = _buy(
+        trades["entry_open"], quote[accepted], base[accepted], pricing.net_input
+    )
     trade_rows = global_rows[accepted]
     exit_bar, status = _exit_decisions(
         cohort, (trade_rows, trades["entry_fill_bar"]), trades["entry_price"], pricing.exit

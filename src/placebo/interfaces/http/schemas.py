@@ -209,7 +209,7 @@ class StatusResponse(Envelope):
     limits: LimitsResponse
     cohorts: list[CohortSummaryResponse]
     coingecko_calls: Literal[0] = 0
-    note: str = "The HTTP API never calls CoinGecko."
+    note: str = "The HTTP API calls CoinGecko only for wallet audits."
 
 
 class Verdict(BaseModel):

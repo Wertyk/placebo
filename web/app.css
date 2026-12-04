@@ -555,3 +555,15 @@ tbody tr:nth-child(odd), tbody tr.selected-row { background: var(--raised); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto; animation: none !important; transition: none !important; }
 }
+
+.wallet-audit-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
+  gap: .75rem;
+}
+.wallet-audit-fields label { min-width: 0; }
+.wallet-audit-fields input { display: block; width: 100%; margin-top: .35rem; }
+.wallet-audit-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 520px) {
+  .wallet-audit-fields, .wallet-audit-metrics { grid-template-columns: minmax(0, 1fr); }
+}

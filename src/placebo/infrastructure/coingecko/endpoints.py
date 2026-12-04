@@ -1,6 +1,7 @@
 """CoinGecko implementations of the market-data ports."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta
 from decimal import Decimal
 from urllib.parse import quote
@@ -134,6 +135,9 @@ class CoinGecko:
     @property
     def task_attempts(self) -> int:
         return self._client.task_attempts
+
+    def limit_attempts(self, budget: int) -> AbstractContextManager[None]:
+        return self._client.limit_attempts(budget)
 
     @property
     def last_receipt_unix(self) -> float | None:

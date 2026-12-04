@@ -13,6 +13,7 @@ from placebo.domain.errors import PlaceboError
 from placebo.interfaces.cli.cache import app as cache_app
 from placebo.interfaces.cli.cohort import app as cohort_app
 from placebo.interfaces.cli.cohort import build_cohort
+from placebo.interfaces.cli.execution import app as execution_app
 from placebo.interfaces.cli.forward import forward
 from placebo.interfaces.cli.migrations import app as migrations_app
 from placebo.interfaces.cli.registry import app as registry_app
@@ -20,11 +21,14 @@ from placebo.interfaces.cli.registry import register
 from placebo.interfaces.cli.run import run
 from placebo.interfaces.cli.semantics import app as semantics_app
 from placebo.interfaces.cli.spec import app as spec_app
+from placebo.interfaces.cli.wallet import app as wallet_app
 
 app = typer.Typer()
 app.add_typer(cache_app, name="cache")
 app.add_typer(cohort_app, name="cohort")
+app.add_typer(execution_app, name="execution")
 app.add_typer(spec_app, name="spec")
+app.add_typer(wallet_app, name="wallet")
 app.add_typer(registry_app, name="registry")
 app.command("register")(register)
 app.command("build-cohort")(build_cohort)

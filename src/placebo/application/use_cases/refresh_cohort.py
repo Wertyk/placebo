@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
 
@@ -48,6 +48,8 @@ class RefreshBudget:
     allowance: int
     next_eligible_at: float
     reserve_reached: bool = False
+    remaining_monthly_calls: int | None = None
+    balance_checked_at: float | None = None
 
 
 class RefreshPorts(ApiUsage, Protocol):
@@ -115,14 +117,21 @@ async def _attempt_refresh(
         headroom = remaining - 1 - policy.reserve_calls if remaining is not None else None
         renewal = _next_month(started_at)
         if headroom is not None and headroom <= 0:
-            checkpoint = RefreshBudget(1, renewal, reserve_reached=True)
+            checkpoint = RefreshBudget(1, renewal, True, max(0, headroom + policy.reserve_calls), started_at)
             ports.save_budget(checkpoint)
             ports.set_state("skipped", checked_at, "reserve")
             _LOG.info("Cohort refresh skipped: monthly reserve reached")
             return RefreshOutcome(max(0, renewal - checked_at), budget_paused=True)
         if headroom is None or policy.max_calls == 1:
             reason = "balance unavailable" if headroom is None else "attempt cap"
-            ports.save_budget(RefreshBudget(1, checked_at + policy.retry_seconds))
+            ports.save_budget(
+                RefreshBudget(
+                    1,
+                    checked_at + policy.retry_seconds,
+                    remaining_monthly_calls=None if remaining is None else remaining - 1,
+                    balance_checked_at=started_at,
+                )
+            )
             ports.set_state("skipped", checked_at, reason)
             _LOG.info("Cohort refresh skipped: %s", reason)
             return RefreshOutcome(policy.retry_seconds)
@@ -131,7 +140,11 @@ async def _attempt_refresh(
         # If this grant could reach the reserve, assume it did until actual spending is known.
         exhausting = max_calls == headroom
         checkpoint = RefreshBudget(
-            max_calls + 1, renewal if exhausting else checked_at + policy.retry_seconds, exhausting
+            max_calls + 1,
+            renewal if exhausting else checked_at + policy.retry_seconds,
+            exhausting,
+            headroom + policy.reserve_calls - max_calls,
+            started_at,
         )
         ports.save_budget(checkpoint)
         ports.set_state("building", checked_at)
@@ -139,17 +152,21 @@ async def _attempt_refresh(
         result = await ports.build(policy.window(checked_at), max_calls=max_calls)
         used = result.report.api_calls
         exhausted = used >= headroom
-        checkpoint = RefreshBudget(max_calls + 1, renewal, exhausted)
+        checkpoint = replace(
+            checkpoint,
+            reserve_reached=exhausted,
+            remaining_monthly_calls=max(0, headroom + policy.reserve_calls - used),
+        )
         _LOG.info("Cohort build estimated remaining monthly calls=%d", max(0, headroom + policy.reserve_calls - used))
         acquired = _publish(ports, result, origin, now=clock())
         finished_at = clock()
-        ports.save_budget(RefreshBudget(checkpoint.allowance, renewal if exhausted else finished_at, exhausted))
+        ports.save_budget(replace(checkpoint, next_eligible_at=renewal if exhausted else finished_at))
         ports.set_state("idle", finished_at)
         _LOG.info("Cohort build published")
         return RefreshOutcome(max(0, acquired + policy.refresh_after_seconds - finished_at))
     except _REFRESH_ERRORS:
         if not checkpoint.reserve_reached:
-            checkpoint = RefreshBudget(checkpoint.allowance, clock() + policy.retry_seconds)
+            checkpoint = replace(checkpoint, next_eligible_at=clock() + policy.retry_seconds)
         ports.save_budget(checkpoint)
         raise
 

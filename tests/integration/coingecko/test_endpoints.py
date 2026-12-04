@@ -803,11 +803,12 @@ def test_any_out_of_range_trade_rejects_the_whole_page_before_cache(
 
 
 @pytest.mark.parametrize("explicit_null", [False, True])
-def test_full_trade_page_requires_explicit_pagination_metadata(*, explicit_null: bool) -> None:
+@pytest.mark.parametrize("item_count", [0, 1, 300])
+def test_range_trade_page_requires_explicit_pagination_metadata(*, explicit_null: bool, item_count: int) -> None:
     payload = fixture("trades_range")
     example = payload["data"][0]
     page_size = 300
-    payload["data"] = [{**example, "id": f"trade-{index}"} for index in range(page_size)]
+    payload["data"] = [{**example, "id": f"trade-{index}"} for index in range(item_count)]
     payload["meta"] = {"next_cursor": None} if explicit_null else {}
     start = datetime.fromisoformat(example["attributes"]["block_timestamp"])
 
@@ -817,7 +818,7 @@ def test_full_trade_page_requires_explicit_pagination_metadata(*, explicit_null:
             page = await CoinGecko(client).pool_trades_range(
                 "solana", "pool", start=start, end=start + timedelta(minutes=5), per_page=page_size
             )
-            assert len(page.items) == page_size
+            assert len(page.items) == item_count
             assert page.next_cursor is None
             assert page.cursor_known is explicit_null
 
@@ -843,5 +844,45 @@ def test_token_metadata_checks_response_mint_and_network_before_cache(
             with pytest.raises(UpstreamError, match="invalid response"):
                 await CoinGecko(client).token_info("solana", mint)
         assert cache.get(key) is None
+
+    asyncio.run(run())
+
+
+def test_wallet_wire_precision_survives_fifo_at_mint_decimals() -> None:
+    from dataclasses import replace  # noqa: PLC0415
+    from decimal import Decimal  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+
+    from placebo.domain.universe.migration import WSOL_MINT  # noqa: PLC0415
+    from placebo.domain.wallet.audit import match_rounds  # noqa: PLC0415
+    from tests.unit.domain.wallet.test_audit import swap, wallet_cohort  # noqa: PLC0415
+
+    payload = fixture("wallet_trades")
+    row = payload["data"][0]
+    row["attributes"]["from_token_amount"] = "1"  # noqa: S105
+    row["attributes"]["to_token_amount"] = "10000000.000000001"  # noqa: S105
+
+    async def run() -> None:
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+        async with CoinGeckoClient("fake-key", transport=transport) as client:
+            (buy, *_) = (await CoinGecko(client).wallet_trades("wallet")).items
+        assert buy.to_token_amount == Decimal("10000000.000000001")
+        cohort = wallet_cohort([[1] * 5])
+        cohort = replace(cohort, base_decimals=np.array([9]), provenance=replace(cohort.provenance, fingerprint=""))
+        buy = replace(
+            buy,
+            pool_address="pool-0",
+            from_token_address=WSOL_MINT,
+            to_token_address="base",  # noqa: S106
+            block_timestamp=datetime.fromtimestamp(10, UTC),
+        )
+        sells = [
+            replace(swap(310, 10_000_000, buy=False), from_token_amount=Decimal("10000000")),
+            replace(swap(610, 1, buy=False), from_token_amount=Decimal("0.000000001")),
+        ]
+        matched = match_rounds(cohort, [buy, *sells], {"pool-0": "base"})
+        assert [r.tokens for r in matched.rounds] == [Decimal("10000000"), Decimal("0.000000001")]
+        assert matched.censored == matched.unmatched_sells == 0
 
     asyncio.run(run())

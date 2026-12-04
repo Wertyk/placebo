@@ -124,7 +124,7 @@ def test_status_schema_examples_and_normalize(lab: Lab, spec: dict[str, Any]) ->
     status = _wire(client.get(STATUS))
     assert status["PLACEBO_B"] == PLACEBO_B
     assert status["coingecko_calls"] == 0
-    assert "never calls CoinGecko" in status["note"]
+    assert "calls CoinGecko only for wallet audits" in status["note"]
     assert status["limits"]["rates"]["run"] == {"per_minute": 10, "burst": 3}
     assert status["cohorts"] == [
         {

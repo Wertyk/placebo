@@ -67,15 +67,27 @@ export function verdictStats(raw, adjusted, trials) {
   return `p ${probability(raw, 2)} · adjusted ${probability(adjusted, 2)} · N ${count(trials)}`;
 }
 
+function retryAfterMs(value) {
+  if (!value) return null;
+  if (/^\d+$/.test(value)) {
+    const delay = Number(value) * 1000;
+    return Number.isFinite(delay) ? delay : null;
+  }
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? Math.max(0, time - Date.now()) : null;
+}
+
 export async function api(url, options = {}) {
   const response = await fetch(url, { cache: "no-store", ...options });
-  if (!response.ok) {
-    const { detail } = await response.json();
-    if (response.status === 429 || response.status === 503) {
-      const wait = response.headers.get("Retry-After");
-      throw new Error(wait ? `${detail} Try again in ${wait} seconds.` : detail);
-    }
-    throw new Error(typeof detail === "string" ? detail : `${detail.path}: ${detail.message}`);
+  if (response.ok) return response.json();
+  const body = await response.json().catch(() => null);
+  const detail = body?.detail;
+  const header = response.headers.get("Retry-After");
+  const delay = retryAfterMs(header);
+  let message = typeof detail === "string" ? detail :
+    detail?.path ? `${detail.path}: ${detail.message}` : `Request failed (HTTP ${response.status}).`;
+  if ((response.status === 429 || response.status === 503) && delay !== null) {
+    message += ` Try again in ${Math.ceil(delay / 1000)} seconds.`;
   }
-  return response.json();
+  throw Object.assign(new Error(message), { status: response.status, retryAfterMs: delay });
 }

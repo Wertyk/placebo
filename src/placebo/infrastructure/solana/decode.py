@@ -3,6 +3,7 @@
 import base64
 import re
 import struct
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ from typing import NotRequired, TypedDict, cast
 
 from solders.pubkey import Pubkey
 
+from placebo.application.ports import BuyAmounts, BuyRequest
 from placebo.application.ports_onchain import TransactionMigrations
 from placebo.domain.market.models import PoolRef
 from placebo.domain.universe.migration import WSOL_DECIMALS, WSOL_MINT, Migration, MigrationInstruction, MigrationMode
@@ -782,3 +784,160 @@ def _account(keys: list[str], index: int) -> str:
     if type(index) is not int or index < 0:
         raise ValueError("invalid instruction account index")
     return keys[index]
+
+
+# PumpSwap IDL instruction and BuyEvent discriminators. The swap accounts share positions 0 through 8.
+_BUY = bytes.fromhex("66063d1201daebea")
+_BUY_EXACT_QUOTE = bytes.fromhex("c62e1552b4d9e870")
+_BUY_V2 = bytes.fromhex("b817ee6167c5d33d")
+_BUY_EXACT_QUOTE_V2 = bytes.fromhex("c2ab1c46684d5b2f")
+_BUY_V2_FORMS = {_BUY_V2, _BUY_EXACT_QUOTE_V2}
+_BUY_EXACT_QUOTE_FORMS = {_BUY_EXACT_QUOTE, _BUY_EXACT_QUOTE_V2}
+_BUY_FORMS = {_BUY, _BUY_EXACT_QUOTE, *_BUY_V2_FORMS}
+_BUY_EVENT = bytes.fromhex("67f4521f2cf57777")
+_BUY_EVENT_KEYS = struct.calcsize("<q13Q")
+_CREATOR_FEE_OFFSET = _BUY_EVENT_KEYS + 7 * Pubkey.LENGTH
+_BUY_IX_NAME_OFFSET = _CREATOR_FEE_OFFSET + 16 + struct.calcsize("<?3QqQ")
+
+
+def decode_buy_amounts(value: object, request: BuyRequest) -> BuyAmounts | None:
+    """Match one swap and reconcile its authenticated event against SPL transfers and vault balances."""
+    try:
+        result = cast("_Result", value)
+        meta = result["meta"]
+        if (
+            meta["err"] is not None
+            or result["slot"] != request.trade.block_number
+            or result.get("blockTime") != request.trade.block_timestamp.timestamp()
+            or result["transaction"]["signatures"][:1] != [request.trade.tx_hash]
+        ):
+            return None
+        keys = _account_keys(result)
+        roots = _invocations(result, keys)
+        (swap,) = (
+            node
+            for root in roots
+            for node in root.walk()
+            if node.program == _PUMP_SWAP
+            and node.discriminator in _BUY_FORMS
+            and node.accounts[:1] == (request.pool_id,)
+        )
+        if swap.damaged or swap.accounts[3:5] != (request.base_mint, WSOL_MINT):
+            return None
+        events = tuple(_events(swap, _BUY_EVENT))
+        if not events and (logs := meta.get("logMessages")) and _bind_logs(_ordered_trace(roots), logs):
+            # Some legacy swaps emit this event through program logs.
+            events = tuple(_logged_events(swap, _BUY_EVENT))
+        (event,) = events
+        return _reconcile_buy(swap, event, meta, keys, request)
+    except _DECODE_ERRORS:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _SwapTransfer:
+    source: str
+    destination: str
+    authority: str
+    amount: int
+    mint_precision: tuple[str, int]
+
+
+def _reconcile_buy(swap: _Invocation, event: bytes, meta: _Meta, keys: list[str], request: BuyRequest) -> BuyAmounts:
+    timestamp, tokens, _, _, _, _, _, quote_in, _, lp, _, protocol, with_lp, _ = struct.unpack_from("<q13Q", event)
+    _, creator = struct.unpack_from("<QQ", event, _CREATOR_FEE_OFFSET)
+    event_accounts = tuple(_pubkey(event, _BUY_EVENT_KEYS + n * Pubkey.LENGTH) for n in range(4))
+    pool, trader, _, base_mint, _, user_base, user_quote, base_vault, quote_vault = swap.accounts[:9]
+    if timestamp != request.trade.block_timestamp.timestamp() or event_accounts != (
+        pool,
+        trader,
+        user_base,
+        user_quote,
+    ):
+        raise ValueError("BuyEvent identity differs from the swap")
+    curve = with_lp - lp if swap.discriminator in _BUY_EXACT_QUOTE_FORMS else quote_in
+    gross = curve + lp + protocol + creator
+    if curve <= 0 or tokens <= 0 or with_lp != curve + lp:
+        raise ValueError("BuyEvent amounts do not reconcile")
+
+    quote_precision = (WSOL_MINT, WSOL_DECIMALS)
+    base_precision = (base_mint, request.base_decimals)
+    fees = _buy_fee_transfers(swap, event, protocol, creator)
+    vault_gain = gross - sum(amount for _, amount in fees)
+    expected: Counter[_SwapTransfer] = Counter(
+        [
+            _SwapTransfer(base_vault, user_base, pool, tokens, base_precision),
+            _SwapTransfer(user_quote, quote_vault, trader, vault_gain, quote_precision),
+        ]
+    )
+    expected.update(
+        _SwapTransfer(user_quote, destination, trader, amount, quote_precision)
+        for destination, amount in fees
+        if amount
+    )
+    if _buy_transfers(swap, base_precision) != expected:
+        raise ValueError("BuyEvent does not agree with the swap transfers")
+    for account, precision, delta in (
+        (quote_vault, quote_precision, vault_gain),
+        (base_vault, base_precision, -tokens),
+        (user_base, base_precision, tokens),
+    ):
+        before = _swap_token_balance(meta.get("preTokenBalances"), keys, account, precision)
+        after = _swap_token_balance(meta.get("postTokenBalances"), keys, account, precision)
+        if after is None or (before is None and account != user_base) or after - (before or 0) != delta:
+            raise ValueError("BuyEvent does not agree with token balances")
+    return BuyAmounts(gross, curve, tokens)
+
+
+def _buy_fee_transfers(swap: _Invocation, event: bytes, protocol: int, creator: int) -> tuple[tuple[str, int], ...]:
+    if swap.discriminator in _BUY_V2_FORMS:
+        # V2 retains protocol and creator accruals in the vault, less the protocol buyback.
+        (size,) = struct.unpack_from("<I", event, _BUY_IX_NAME_OFFSET)
+        (_, _, _, buyback) = struct.unpack_from("<4Q", event, _BUY_IX_NAME_OFFSET + 4 + size)
+        if buyback > protocol:
+            raise ValueError("buyback exceeds protocol fee")
+        return ((swap.accounts[14], buyback),)
+    # Legacy buys pay protocol and creator separately, leaving the LP fee in the vault.
+    return ((swap.accounts[10], protocol), (swap.accounts[17], creator))
+
+
+def _buy_transfers(swap: _Invocation, base_precision: tuple[str, int]) -> Counter[_SwapTransfer]:
+    user_base, user_quote, base_vault, quote_vault = swap.accounts[5:9]
+    base_accounts = {user_base, base_vault}
+    relevant = base_accounts | {user_quote, quote_vault}
+    transfers: Counter[_SwapTransfer] = Counter()
+    for node in swap.walk():
+        if node.program not in _TOKEN_PROGRAMS or not relevant.intersection(node.accounts):
+            continue
+        if node.damaged or not node.data:
+            raise ValueError("unreadable transfer in swap")
+        destination = _TRANSFER_DESTINATION.get(node.data[0])
+        if destination is None:
+            if node.data[0] in _UNSUPPORTED_VAULT_MOVEMENTS:
+                raise ValueError("unsupported swap token movement")
+            continue
+        source, target, authority = node.accounts[0], node.accounts[destination], node.accounts[destination + 1]
+        precision = base_precision if base_accounts.intersection((source, target)) else (WSOL_MINT, WSOL_DECIMALS)
+        checked = node.data[0] == _CHECKED_TRANSFER
+        if len(node.data) != 9 + checked or (checked and (node.accounts[1], node.data[-1]) != precision):
+            raise ValueError("swap transfer amount or mint cannot be read")
+        (amount,) = struct.unpack_from("<Q", node.data, 1)
+        if amount:
+            transfers[_SwapTransfer(source, target, authority, amount, precision)] += 1
+    return transfers
+
+
+def _swap_token_balance(
+    balances: list[_TokenBalance] | None, keys: list[str], account: str, precision: tuple[str, int]
+) -> int | None:
+    if balances is None:
+        raise ValueError("swap token balances are missing")
+    matching = [row for row in balances if _account(keys, row["accountIndex"]) == account]
+    if not matching:
+        return None
+    (row,) = matching
+    tokens = row["uiTokenAmount"]
+    raw = tokens["amount"]
+    if (row["mint"], tokens["decimals"]) != precision or not raw.isascii() or not raw.isdecimal():
+        raise ValueError("invalid swap balance")
+    return int(raw)

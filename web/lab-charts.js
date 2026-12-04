@@ -76,7 +76,7 @@ function emptyLabel(data, text, palette) {
   return data.length ? [] : [{ type: "text", left: "center", top: "middle", style: { text, fill: palette.text } }];
 }
 
-export function histogramOption(placebo, palette) {
+export function histogramOption(placebo, palette, unit = "SOL / attempt") {
   const { counts, bin_edges: edges } = placebo.histogram;
   const observed = placebo.t_obs;
   const marker = finite(observed);
@@ -90,7 +90,7 @@ export function histogramOption(placebo, palette) {
     graphic: emptyLabel(data, "No placebo sample", palette),
     tooltip: { renderMode: "richText", formatter: ({ data: row }) => `${number(row[0])} to ${number(row[1])} SOL · ${row[2]} replays` },
     xAxis: {
-      type: "value", name: "Mean SOL / attempt", nameLocation: "center", nameGap: 32, scale: true,
+      type: "value", name: `Mean ${unit}`, nameLocation: "center", nameGap: 32, scale: true,
       axisLabel: { color: palette.muted, formatter: number, hideOverlap: true, showMaxLabel: false },
       splitLine: { show: false },
     },
@@ -152,4 +152,9 @@ export function drawLabCharts(result) {
   const palette = paletteFromPage();
   drawChart("ladder-chart", width => waterfallOption(result.ladder.steps, palette, width < 500), palette);
   drawChart("placebo-chart", () => histogramOption(result.placebo, palette), palette);
+}
+
+export function drawWalletHistogram(evidence) {
+  const palette = paletteFromPage();
+  drawChart("wallet-placebo-chart", () => histogramOption(evidence, palette, "SOL / round"), palette);
 }

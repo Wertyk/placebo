@@ -9,7 +9,7 @@ from typing import Literal, Protocol
 from placebo.domain.cohort.model import BAR_SECONDS, COINGECKO_COHORT_MAX_AGE_SECONDS, Cohort
 from placebo.domain.engine import evaluate
 from placebo.domain.engine.ladder import HonestyLadder, honesty_ladder
-from placebo.domain.engine.outcomes import build
+from placebo.domain.engine.outcomes import OutcomeTable, build
 from placebo.domain.journal.chain import JournalHead, TrialEntry, TrialStatus, append_entry, count_trials, verify
 from placebo.domain.semantics.reference_v1 import ReferenceResult
 from placebo.domain.semantics.version import PLACEBO_B
@@ -231,10 +231,7 @@ def run_strategy(  # noqa: PLR0913
         anchor = JournalAnchor(resolved) if isinstance(resolved, str) else resolved
     loaded = load_cohort(cohort)
     data = loaded.cohort
-    if data.n_global > MAX_CALENDAR_BARS:
-        raise RunInputError(f"calendar exceeds {MAX_CALENDAR_BARS} five-minute bars")
-    outcomes = build(spec, data)
-    strategy = evaluate(spec, data, outcomes=outcomes)
+    outcomes, strategy = strategy_fills(spec, data)
     if entries or record_run:
         status: TrialStatus = "ok" if strategy.filled else "no_trades"
         tail = entries[-1] if entries else None
@@ -296,6 +293,30 @@ def run_strategy(  # noqa: PLR0913
         provenance.diagnostic,
         provenance.status,
         _cohort_window(data.provenance.params),
+    )
+
+
+def strategy_fills(spec: StrategySpec, cohort: Cohort) -> tuple[OutcomeTable, ReferenceResult]:
+    """Run the unit-cost strategy evaluation without the ladder or placebo."""
+    if cohort.n_global > MAX_CALENDAR_BARS:
+        raise RunInputError(f"calendar exceeds {MAX_CALENDAR_BARS} five-minute bars")
+    outcomes = build(spec, cohort)
+    return outcomes, evaluate(spec, cohort, outcomes=outcomes)
+
+
+def unjournaled_run_provenance(cohort: Cohort, build_info: BuildInfo, spec: StrategySpec) -> RunProvenance:
+    """Identify the corresponding reportable run without running the placebo."""
+    return _provenance(
+        LoadedCohort(cohort),
+        build_info,
+        spec_sha256(spec),
+        None,
+        (),
+        replicates=PLACEBO_B,
+        diagnostic=False,
+        submitted_head=None,
+        journal_anchor=JournalAnchor("none"),
+        verified_n_trials=None,
     )
 
 

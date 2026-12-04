@@ -363,3 +363,51 @@ test("Alpine CSP evaluates the new conditional and action bindings", () => {
   assert.equal(evaluate({ registration: { signature: "signature" } },
     "'https://solscan.io/tx/' + registration.signature"), "https://solscan.io/tx/signature");
 });
+
+test("the execution rung names the metric, discloses coverage and matches all three digests", async t => {
+  const { strategyLab } = await moduleAt("app.js");
+  const lab = strategyLab();
+  const identity = {
+    cohort_fingerprint: "cohort-a", spec_sha256: "spec-a", source_sha256: "source-a", run_id: "checked-run",
+  };
+  lab.result = { provenance: { ...identity, run_id: "current-run" }, ladder: { steps: [
+    { label: "with_dead_pools", assumptions: [] },
+    { label: "realistic_execution", assumptions: [{ key: "latency_bars", value: 1, source: "spec" }] },
+  ] } };
+  const lastAssumption = () => lab.ladderSteps[1].assumptions.at(-1);
+  const unverified = "Bar-open prediction error against the first in-bar buy was not verified for this window";
+  assert.equal(lastAssumption(), unverified);
+  let response = { available: false };
+  t.mock.method(globalThis, "fetch", async url => {
+    assert.equal(url, "/api/execution-check");
+    return { ok: true, json: async () => response };
+  });
+  await lab.loadExecutionCheck();
+  assert.equal(lastAssumption(), unverified);
+  response = {
+    available: true, provenance: identity,
+    summary: {
+      n_verified: 47, n_ambiguous: 1, n_incomplete: 2,
+      denominator: "47 verified of 50 sampled model-accepted entries (49 entries rejected by the slippage limit were not sampled)",
+      bar_open_vs_first_in_bar_buy_error_bp: { median_abs_bp: 42, p90_abs_bp: 90, bias_bp: -5 },
+    },
+  };
+  await lab.loadExecutionCheck();
+  assert.match(lastAssumption(), /^Run checked-run\. Bar-open prediction error against the first in-bar buy — median \|error\| 42 bp, P90 90 bp, bias −5 bp/);
+  assert.match(lastAssumption(), /47 verified of 50 sampled model-accepted entries \(49 entries rejected by the slippage limit were not sampled\)/);
+  assert.match(lastAssumption(), /1 ambiguous and 2 incomplete/);
+  assert.match(lastAssumption(), /without replacement/);
+  assert.match(lastAssumption(), /Trades between the bar open and the first buy, including sells, contribute/);
+  assert.equal(lab.showExecutionAttribution, true);
+  assert.deepEqual(lab.ladderSteps[0].assumptions, []);
+  for (const field of ["cohort_fingerprint", "spec_sha256", "source_sha256"]) {
+    lab.result.provenance[field] = "different";
+    assert.match(lastAssumption(), /^Measured on run checked-run.*not verified for this window/);
+    lab.result.provenance[field] = identity[field];
+  }
+  lab.executionCheck.summary.bar_open_vs_first_in_bar_buy_error_bp = null;
+  lab.executionCheck.summary.message = "not verified: tape fee convention could not be reconciled";
+  assert.match(lastAssumption(), /not verified: tape fee convention could not be reconciled/);
+  assert.doesNotMatch(lastAssumption(), /P90/);
+  assert.match(source("lab.html"), /<li x-text="assumption"><\/li>/);
+});
