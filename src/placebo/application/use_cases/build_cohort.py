@@ -63,6 +63,14 @@ _LISTING_PAGE_CAP = 40
 _LISTING_EXTRA_PAGES_PER_HOUR = 20
 _LISTING_ATTEMPTS = 5
 _LISTING_RETRY_DELAY = timedelta(seconds=65)
+_LISTING_UPSTREAM_RETRY_SECONDS = 30
+_TERMINAL_LISTING_ERRORS = (
+    CallBudgetExceeded,
+    FreshResponseUnavailableError,
+    PlanUnavailable,
+    RateLimited,
+    ReplayMissError,
+)
 _BAR = timedelta(seconds=BAR_SECONDS)
 _SECOND = timedelta(seconds=1)
 _HOUR = timedelta(hours=1)
@@ -305,7 +313,7 @@ async def build_cohort(  # noqa: PLR0913
     if check_archive_size is not None:
         check_archive_size(len(migrations), int((window.t_end - window.t0).total_seconds()) // BAR_SECONDS)
     read = _MarketRead(market, attempt_counter, endpoint_calls={} if endpoint_attempts is None else endpoint_attempts)
-    collected = await _collect_candles(read, migrations, window, candle_concurrency, progress)
+    collected = await _collect_candles(read, migrations, window, candle_concurrency, progress, sleep=sleep)
     candles = collected.candles
     listing, chain_gaps, exclusion_conflicts = await _cross_check(
         source,
@@ -456,12 +464,14 @@ async def _collect_pool_candles(
         return PoolGap(address, _reason(exc))
 
 
-async def _collect_candles(
+async def _collect_candles(  # noqa: PLR0913
     read: _MarketRead,
     migrations: list[Migration],
     window: CohortWindow,
     concurrency: int,
     progress: CandleProgress | None,
+    *,
+    sleep: Callable[[float], Awaitable[None]],
 ) -> _CandleCollection:
     remaining = iter(migrations)
     results: dict[str, _PoolCandleResult] = {}
@@ -487,7 +497,7 @@ async def _collect_candles(
             for _ in range(min(concurrency, len(migrations))):
                 group.create_task(collect())
 
-    retried, recovered = await _retry_candle_gaps(read, migrations, window, results, failed_evidence)
+    retried, recovered = await _retry_candle_gaps(read, migrations, window, results, failed_evidence, sleep=sleep)
     candles: dict[str, dict[int, Candle]] = {}
     no_trades: list[str] = []
     gaps: list[PoolGap] = []
@@ -505,14 +515,17 @@ async def _collect_candles(
     return _CandleCollection(candles, tuple(no_trades), tuple(gaps), tuple(unindexed), retried, recovered)
 
 
-async def _retry_candle_gaps(
+async def _retry_candle_gaps(  # noqa: PLR0913
     read: _MarketRead,
     migrations: list[Migration],
     window: CohortWindow,
     results: dict[str, _PoolCandleResult],
     failed_evidence: dict[str, _PoolCandleEvidence],
+    *,
+    sleep: Callable[[float], Awaitable[None]],
 ) -> tuple[int, int]:
     retried = recovered = 0
+    waited = False
     for pool in migrations:
         address = pool.pool_address
         gap = results[address]
@@ -522,6 +535,9 @@ async def _retry_candle_gaps(
             continue
         if not read.port.has_data_budget:
             break
+        if not waited:
+            await sleep(60)
+            waited = True
         evidence = failed_evidence.pop(address)
         earlier_bars = evidence.observed_bars.copy()
         result = await _collect_pool_candles(read, pool, window, evidence, fresh=True)
@@ -785,10 +801,13 @@ async def _cross_check(  # noqa: PLR0913
                     delay = (exc.latest_receipt + _LISTING_RETRY_DELAY - clock()).total_seconds()
                     if delay > 0:
                         await sleep(delay)
+                except PlaceboError as exc:
+                    if isinstance(exc, _TERMINAL_LISTING_ERRORS) or attempt + 1 == _LISTING_ATTEMPTS:
+                        raise
+                    slice_retries += 1
+                    await sleep(_LISTING_UPSTREAM_RETRY_SECONDS * 2**attempt)
         except (PlaceboError, _CoverageError) as exc:
-            terminal = isinstance(
-                exc, (CallBudgetExceeded, FreshResponseUnavailableError, PlanUnavailable, RateLimited, ReplayMissError)
-            )
+            terminal = isinstance(exc, _TERMINAL_LISTING_ERRORS)
             uncovered_end = window.end if terminal else end
             reason = (
                 "fresh_listing_unavailable_in_replay"
@@ -858,10 +877,13 @@ async def _list_slice(  # noqa: PLR0913
     )
     if first.boundary_ties:
         # A shifted snapshot can skip an in-slice row even when the overlapping tie is outside the slice.
-        # A CDN serving the same stale page to both passes within one second is undetectable here.
+        # With newest-first sorting, the extra old hour only appends rows. Confirmation (a, b+1) uses a separate
+        # CDN URL from (a, b) and the plain neighbouring slices (a±1, b±1), even within the same second.
+        # It can match the previous slice widened on the young side (a+1-1, b+1). A nonzero Age on any
+        # confirmation page triggers the 65-second retry wait for the CDN copy to expire.
         # The on-chain scan remains the authoritative census and the listing is a secondary cross-check.
         confirmation = await _list_slice_pass(
-            read, window, bounds, clock, listed, is_canonical_pool=is_canonical_pool, young_hours=young_hours
+            read, window, bounds, clock, listed, is_canonical_pool=is_canonical_pool, young_hours=young_hours, age_pad=1
         )
         if first.canonical != confirmation.canonical or set(first.boundary_ties) != set(confirmation.boundary_ties):
             raise _ListingInstabilityError(
@@ -886,6 +908,7 @@ async def _list_slice_pass(  # noqa: PLR0913
     *,
     is_canonical_pool: Callable[[PoolRef], bool],
     young_hours: int,
+    age_pad: int = 0,
 ) -> _ListingPass:
     start, end = bounds
     lower = max(start, window.scan_start)
@@ -903,7 +926,7 @@ async def _list_slice_pass(  # noqa: PLR0913
     for page in range(1, page_cap + 1):
         sent = clock()
         # Round outward. The extra hour on the old side allows time to fetch pages.
-        ages = (max(0, (sent - end) // _HOUR - young_hours), max(1, (sent - start) // _HOUR + 2))
+        ages = (max(0, (sent - end) // _HOUR - young_hours), max(1, (sent - start) // _HOUR + 2) + age_pad)
         pools = await read.request(
             _LISTING_ENDPOINT,
             read.port.megafilter_pool_refs(
@@ -917,11 +940,15 @@ async def _list_slice_pass(  # noqa: PLR0913
         # Keep observed listings across retries. The canonical filter and chain cross-check still apply.
         canonical.update(listed.add(pools, window, is_canonical_pool, (lower, end)))
         date = read.port.last_response_date_unix
+        cached = (age_pad > 0 or previous_receipt is not None) and read.port.last_response_age_seconds != 0
         # Compare server dates directly. Allow one second of precision only when comparing with local receipt time.
-        if previous_receipt is not None and (
-            read.port.last_response_age_seconds != 0
-            or (date is not None and previous_date is not None and date < previous_date)
-            or (date is not None and date + _SECOND.total_seconds() < previous_receipt.timestamp())
+        if cached or (
+            previous_receipt is not None
+            and date is not None
+            and (
+                (previous_date is not None and date < previous_date)
+                or date + _SECOND.total_seconds() < previous_receipt.timestamp()
+            )
         ):
             raise _ListingInstabilityError("listing_cached_page", latest_receipt)
         if (

@@ -206,6 +206,9 @@ def test_malformed_http_200_chart_blocks_exclusion_only_for_the_matched_pair(pai
     pool_lookups: list[str] = []
     date = {"Date": formatdate(NOW.timestamp(), usegmt=True)}
 
+    async def sleep(_seconds: float) -> None:
+        assert chart_calls == 1
+
     def respond(request: httpx.Request) -> httpx.Response:
         nonlocal chart_calls
         path = request.url.path
@@ -237,7 +240,7 @@ def test_malformed_http_200_chart_blocks_exclusion_only_for_the_matched_pair(pai
                 window,
                 is_canonical_pool=lambda _: True,
                 clock=lambda: NOW,
-                sleep=asyncio.sleep,
+                sleep=sleep,
             )
 
         assert (built.report.candle_retried, chart_calls) == (1, 2)

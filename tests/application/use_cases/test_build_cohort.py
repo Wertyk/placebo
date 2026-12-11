@@ -139,7 +139,7 @@ class Market(CohortMarketData):
         self.usd_pages: dict[tuple[str, datetime], tuple[Candle, ...] | Exception] = {}
         self.tape_bounds: list[tuple[datetime, datetime]] = []
         self.listing_pages: dict[int, tuple[PoolRef, ...] | Exception] = {}
-        self.listing_responses: deque[tuple[PoolRef, ...]] = deque()
+        self.listing_responses: deque[tuple[PoolRef, ...] | Exception] = deque()
         self.listing_requests: list[int] = []
         self.listing_sent_at: list[datetime] = []
         self.listing_ages: list[tuple[int, int]] = []
@@ -266,9 +266,11 @@ class Market(CohortMarketData):
             self.last_response_age_seconds = self.listing_response_ages.popleft()
             if self.last_response_age_seconds is None:
                 self.last_received_at_unix = None
-        if self.listing_responses:
-            return self.listing_responses.popleft()
-        response = self.listing_pages.get(page, self.listed if page == 1 else ())
+        response = (
+            self.listing_responses.popleft()
+            if self.listing_responses
+            else self.listing_pages.get(page, self.listed if page == 1 else ())
+        )
         if isinstance(response, Exception):
             raise response
         return response
@@ -705,6 +707,27 @@ def test_candle_retry_pass_recovers_transient_and_invalid_pages(monkeypatch: pyt
     assert (report.candle_retried, report.candle_recovered) == (2, 2)
 
 
+@pytest.mark.parametrize("eligible", [True, False], ids=["eligible", "ineligible"])
+def test_candle_retry_pass_waits_once_before_eligible_gaps(monkeypatch: pytest.MonkeyPatch, eligible: bool) -> None:
+    market = Market()
+    error = UpstreamError("transient") if eligible else PlanUnavailable("terminal")
+    market.candles = {"first": error, "second": error}
+    market.fresh_candles = {address: (candle(0),) for address in market.candles}
+    record_sleep = market.sleep
+
+    async def sleep(seconds: float) -> None:
+        assert market.fresh_chart_requests == []
+        await record_sleep(seconds)
+
+    monkeypatch.setattr(market, "sleep", sleep)
+
+    report = run(Source(tuple(market.candles)), market).report
+
+    expected_retries = len(market.candles) if eligible else 0
+    assert (report.candle_retried, report.candle_recovered) == (expected_retries, expected_retries)
+    assert market.sleeps == ([60.0] if eligible else [])
+
+
 def test_candle_retry_pass_stops_at_budget() -> None:
     market = Market()
     market.data_budget = 2
@@ -713,6 +736,7 @@ def test_candle_retry_pass_stops_at_budget() -> None:
     report = run(Source(tuple(market.candles)), market).report
 
     assert not market.fresh_chart_requests
+    assert market.sleeps == []
     assert report.candle_gaps == (
         cohort_use_case.PoolGap("first", "upstream_error"),
         cohort_use_case.PoolGap("second", "upstream_error"),
@@ -1082,6 +1106,42 @@ def test_terminal_listing_error_covers_all_remaining_slices(error: Exception, re
     assert market.sleeps == []
 
 
+def test_listing_retries_transient_upstream_errors_without_widening() -> None:
+    market = Market()
+    market.listing_responses.extend([UpstreamError("503"), UpstreamError("503"), (ref("recovered"),), ()])
+
+    listing = run(Source(()), market).report.listing
+
+    assert listing.gaps == ()
+    assert listing.coingecko_only == ("recovered",)
+    expected_sleeps = [30.0, 60.0]
+    assert listing.slice_retries == len(expected_sleeps)
+    assert market.sleeps == expected_sleeps
+    assert market.listing_requests == [1, 1, 1, 2]
+    assert {age_min for age_min, _ in market.listing_ages} == {24}
+
+
+def test_listing_exhausts_upstream_retries_and_lists_the_next_slice() -> None:
+    market = Market()
+    next_start = START + timedelta(hours=1)
+    end = next_start + timedelta(hours=1)
+    window = CohortWindow(START, end, GRID + timedelta(hours=2, minutes=5))
+    later = replace(ref("later"), created_at=next_start)
+    older = replace(ref("older"), created_at=START - timedelta(seconds=1))
+    market.listing_responses.extend([UpstreamError("503")] * 5)
+    market.listing_responses.append((later, older))
+    market.listing_origin_ages.extend([timedelta()] * len(market.listing_responses))
+
+    listing = run(Source(()), market, window).report.listing
+
+    assert listing.gaps == (f"[{START.isoformat()}, {next_start.isoformat()}): upstream_error",)
+    assert listing.coingecko_only == ("later",)
+    assert market.listing_requests == [1] * 6
+    expected_sleeps = [30.0, 60.0, 120.0, 240.0]
+    assert market.sleeps == expected_sleeps
+    assert listing.slice_retries == len(expected_sleeps)
+
+
 def test_run_attempts_are_excluded_from_identical_fingerprints() -> None:
     market = Market()
     market.attempt_cost = 2
@@ -1347,6 +1407,30 @@ class OffsetMarket(Market):
         return chunk
 
 
+class CachedOffsetMarket(OffsetMarket):
+    def __init__(self, rows: tuple[PoolRef, ...]) -> None:
+        super().__init__(rows)
+        self.cache: dict[tuple[int, int, int], tuple[datetime, tuple[PoolRef, ...]]] = {}
+
+    async def megafilter_pool_refs(
+        self, network: str, *, age_min_hours: int, age_max_hours: int, page: int, dex_id: str
+    ) -> tuple[PoolRef, ...]:
+        self.now += timedelta(seconds=1)
+        rows = await super().megafilter_pool_refs(
+            network, age_min_hours=age_min_hours, age_max_hours=age_max_hours, page=page, dex_id=dex_id
+        )
+        key = (age_min_hours, age_max_hours, page)
+        if key in self.cache:
+            stored_at, stored_rows = self.cache[key]
+            age = self.now - stored_at
+            if age < timedelta(seconds=60):
+                self.last_response_age_seconds = int(age.total_seconds())
+                self.last_response_date_unix = self.last_receipt_unix = stored_at.timestamp()
+                return stored_rows
+        self.cache[key] = (self.now, rows)
+        return rows
+
+
 @pytest.mark.parametrize(
     ("side", "tie_size", "pages", "overlaps"),
     [("inside", 3, 2, 0), ("outside", 3, 2, 1), ("outside", 25, 4, 1)],
@@ -1378,6 +1462,49 @@ def test_listing_boundary_ties_use_real_offsets(side: str, tie_size: int, pages:
         # Inspect the listing independently of the chain census to check the exact canonical ID set.
         check = OffsetMarket(market.rows)
         assert set(run(Source(()), check).report.listing.coingecko_only) == expected
+
+
+def test_listing_confirmation_uses_fresh_urls_with_a_url_keyed_cdn() -> None:
+    younger = listing_rows("young", 18, END + timedelta(minutes=5), step_seconds=1)
+    tied = listing_rows("tie", 3, END + timedelta(minutes=3))
+    inside = listing_rows("inside", 2, START)
+    old = listing_rows("old", 1, START - timedelta(seconds=1))
+    padding = listing_rows("padding", 1, NOW - timedelta(hours=27, minutes=1))
+    market = CachedOffsetMarket((*younger, *tied, *inside, *old, *padding))
+
+    listing = run(Source(()), market).report.listing
+
+    assert listing.gaps == ()
+    assert listing.slice_retries == 0
+    assert listing.tolerated_boundary_ties > 0
+    assert listing.coingecko_only == tuple(row.address for row in inside)
+    assert market.listing_ages == [(24, 26)] * 2 + [(24, 27)] * 2
+    assert market.listing_requests == [1, 2, 1, 2]
+    assert market.sleeps == []
+
+
+@pytest.mark.parametrize("recovers", [True, False], ids=["recovers", "persistent"])
+def test_listing_confirmation_retries_cached_first_page(recovers: bool) -> None:
+    market = Market()
+    tie = replace(ref("tie"), created_at=END + timedelta(minutes=3))
+    older = replace(ref("older"), created_at=START - timedelta(seconds=1))
+    market.listing_pages = {1: (tie,), 2: (tie, ref("inside"), older)}
+    cached_attempts = 1 if recovers else 5
+    market.listing_response_ages.extend([0, 0, 4] * cached_attempts)
+
+    listing = run(Source(()), market).report.listing
+
+    if recovers:
+        assert listing.gaps == ()
+        assert listing.tolerated_boundary_ties == 1
+        assert market.listing_requests == [1, 2, 1, 1, 2, 1, 2]
+        assert market.sleeps == [65.0]
+        assert listing.slice_retries == 1
+    else:
+        assert listing.gaps == (f"[{START.isoformat()}, {END.isoformat()}): listing_cached_page",)
+        assert market.listing_requests == [1, 2, 1] * cached_attempts
+        assert market.sleeps == [65.0] * (cached_attempts - 1)
+        assert listing.slice_retries == cached_attempts - 1
 
 
 def test_listing_confirmation_catches_page_three_from_before_insertion() -> None:
