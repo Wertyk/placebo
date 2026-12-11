@@ -21,7 +21,12 @@ from placebo.domain.registry.record import RegistrationRecord
 from placebo.domain.semantics.version import PLACEBO_B, PLACEBO_COLLISION_LIMIT_PERCENT, PLACEBO_COLLISION_STATUS
 from placebo.domain.stats.multiple_testing import sidak_adjusted_p_value
 from placebo.domain.stats.verdict import Verdict, inconclusive_verdict, verdict
-from placebo.interfaces.http.schemas import ForwardPublication, ForwardSpecResponse, unique_report_fields
+from placebo.interfaces.http.schemas import (
+    FORWARD_PUBLICATION_VERSION,
+    ForwardPublication,
+    ForwardSpecResponse,
+    unique_report_fields,
+)
 
 _RELATIVE_TOLERANCE = 1e-12
 _ALPHA = 0.05
@@ -174,7 +179,10 @@ def publish_forward(path: Path, result: ForwardResult) -> None:
         raise ValueError("Cannot publish a forward result with diagnostic replicates.")
     raw = (
         json.dumps(
-            {"kind": "placebo/forward", "version": 1, **asdict(result)}, sort_keys=True, indent=2, allow_nan=False
+            {"kind": "placebo/forward", "version": FORWARD_PUBLICATION_VERSION, **asdict(result)},
+            sort_keys=True,
+            indent=2,
+            allow_nan=False,
         ).encode("ascii")
         + b"\n"
     )

@@ -167,6 +167,9 @@ class ApiUsage(Protocol):
 
 
 class CohortMarketData(PoolMarketData, Protocol):
+    async def fresh_pool(self, network: str, address: str) -> PoolSnapshot:
+        """Check the pool, bypassing the local cache. Transient failures are retried within the call budget."""
+
     @override
     async def pool_ohlcv(
         self,
@@ -181,6 +184,7 @@ class CohortMarketData(PoolMarketData, Protocol):
         currency: CandleCurrency = "usd",
         expected_pair: tuple[str, str] | None = None,
         required_close: datetime | None = None,
+        fresh: bool = False,
     ) -> tuple[Candle, ...]:
         """Verify the requested mint pair and bypass cache entries that predate the required close."""
 
@@ -202,16 +206,20 @@ class CohortMarketData(PoolMarketData, Protocol):
     async def megafilter_pool_refs(
         self, network: str, *, age_min_hours: int, age_max_hours: int, page: int, dex_id: str
     ) -> tuple[PoolRef, ...]:
-        """List pool creation facts in descending creation time."""
+        """List pool creation facts in descending creation time, bypassing the local cache."""
 
     @property
     def attempts(self) -> int:
         """Number of upstream HTTP attempts, including retries."""
 
     @property
+    def has_data_budget(self) -> bool:
+        """Whether the current caller can dispatch a data request."""
+
+    @property
     def last_receipt_unix(self) -> float | None:
-        """Origin time of the last successful port response, including cache hits."""
+        """Origin of the last accepted response, including cache hits and fresh 404s."""
 
     @property
     def last_response_age_seconds(self) -> int | None:
-        """HTTP Age of the last successful response, zero if absent, or None for a local cache hit."""
+        """HTTP Age of the last accepted response, zero if absent, or None for a local cache hit."""

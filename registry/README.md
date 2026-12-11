@@ -71,12 +71,18 @@ known historical withdraw authorities. The result lists the authorities scanned 
 Reuse an unexpired archive with `--cohort <fingerprint>` when its payload digest, registration signature, window,
 grid and cutoff match. CoinGecko archives expire 24 hours after acquisition.
 
+As a disclosed deviation from SEMANTICS_v1 S2, forward results list the IDs and count of migrations excluded after fresh
+post-cutoff HTTP 404 responses from both CoinGecko's candle and pool lookups. A successful candle page or a contradictory
+canonical listing prevents a complete build with that exclusion. The build is incomplete if exclusions exceed 1% of the
+migration census.
+
 Published forward results are computed from a clean checkout of the public repository so the evaluator commit
 resolves on the server. `--publish` writes `registry/forward/<batch>.json` after the full 10,000 placebo replicates.
 The cohort must use real CoinGecko candles and come from a clean builder whose package-source digest matches the
 evaluator's. Forward publication files are excluded from the checkout's dirty check.
 
-Version 1 uses kind `placebo/forward` and UTF-8 JSON with sorted object keys, two-space indentation, ASCII escapes and
+Version 2 uses kind `placebo/forward` and UTF-8 JSON with sorted object keys, two-space indentation, ASCII escapes and
 one trailing LF. It contains aggregate counts and statistics, cohort fingerprints, registration and code provenance,
-and any fallback attempts with up to 50 strata. Decisions awaiting settlement count as censored. Publication refuses
-to replace a newer snapshot or replace a final result with a provisional result.
+and any fallback attempts with up to 50 strata. Both exclusion fields are required, including when the count is zero.
+Readers default omitted exclusion fields to empty values for version 1 only. Decisions awaiting settlement count as
+censored. Publication refuses to replace a newer snapshot or replace a final result with a provisional result.

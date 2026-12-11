@@ -172,6 +172,8 @@ async def _attempt_refresh(
 
 
 def _publish(ports: RefreshPorts, result: CohortBuild, origin: float | None, *, now: float) -> float:
+    if result.report.exclusion_gap is not None:
+        raise _RejectedCohortError(result.report.exclusion_gap)
     if result.cohort is None or not result.report.complete:
         raise _RejectedCohortError("incomplete cohort")
     acquired = result.cohort.provenance.acquired_at_unix

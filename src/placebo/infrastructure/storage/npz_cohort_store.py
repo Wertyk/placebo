@@ -112,6 +112,8 @@ def save_cohort(path: str | Path, cohort: Cohort) -> None:
             "acquired_at_unix": provenance.acquired_at_unix,
             "no_trade_pool_ids": provenance.no_trade_pool_ids,
             "snapshot_missing_pool_ids": provenance.snapshot_missing_pool_ids,
+            "coingecko_unindexed_pool_ids": provenance.coingecko_unindexed_pool_ids,
+            "coingecko_unindexed_pool_count": provenance.coingecko_unindexed_pool_count,
         },
     }
     encoded = json.dumps(metadata, allow_nan=False, separators=(",", ":"), sort_keys=True)
@@ -365,6 +367,11 @@ def _decode_census(raw: dict[str, object], archive_format: str) -> None:
     if not isinstance(no_trade_ids, list):
         raise ValueError("invalid cohort no-trade census metadata")
     raw["no_trade_pool_ids"] = tuple(no_trade_ids)
+    unindexed = raw.get("coingecko_unindexed_pool_ids", [])
+    count = raw.pop("coingecko_unindexed_pool_count", 0)
+    if not isinstance(unindexed, list) or type(count) is not int or count != len(unindexed):
+        raise ValueError("invalid cohort CoinGecko unindexed census metadata")
+    raw["coingecko_unindexed_pool_ids"] = tuple(unindexed)
     if archive_format == _FORMAT:
         missing = raw["snapshot_missing_pool_ids"]
         if missing is not None:

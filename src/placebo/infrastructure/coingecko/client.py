@@ -8,7 +8,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from email.utils import parsedate_to_datetime
+from email.utils import format_datetime, parsedate_to_datetime
+from http import HTTPStatus
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from random import random
 from threading import Lock
@@ -21,9 +22,12 @@ from pydantic import SecretStr
 from placebo.domain.errors import (
     CallBudgetExceeded,
     FreshResponseUnavailableError,
+    InvalidUpstreamPayloadError,
     PlanUnavailable,
     RateLimited,
+    ReplayMissError,
     UpstreamError,
+    UpstreamNotFound,
 )
 from placebo.infrastructure.cache.sqlite_ttl import MAX_AGE_SECONDS, Payload, QueryValue, SQLiteTTLCache, request_key
 from placebo.infrastructure.coingecko.credentials import KEY_HEADER, CredentialGuard
@@ -31,6 +35,7 @@ from placebo.infrastructure.coingecko.mappers import nonnegative_integer, normal
 
 BASE_URL = "https://pro-api.coingecko.com/api/v3"
 PLAN_UNAVAILABLE = 10005
+NOT_FOUND = 404
 THROTTLED = 429
 SERVER_ERROR = 500
 SERVICE_UNAVAILABLE = 503
@@ -165,9 +170,13 @@ class _Result:
     date_at: float | None = None
 
 
-def _validated[T](mapper: Callable[[Payload], T], payload: Payload) -> T | None:
+def _validated[T](mapper: Callable[[Payload], T], payload: Payload, *, status: int | None = None) -> T | None:
     try:
         return mapper(payload)
+    except InvalidUpstreamPayloadError:
+        if status == HTTPStatus.OK:
+            raise
+        return None
     except ValueError, KeyError, TypeError, OverflowError, AttributeError, OSError:
         return None
 
@@ -244,6 +253,10 @@ class CoinGeckoClient:
         return self._task_attempts.get()
 
     @property
+    def has_data_budget(self) -> bool:
+        return self._has_budget("/onchain")
+
+    @property
     def last_receipt_unix(self) -> float | None:
         return self._receipt.get().origin
 
@@ -298,7 +311,7 @@ class CoinGeckoClient:
     async def _send(self, path: str, params: Mapping[str, QueryValue], backoff: float) -> _Result | None:
         await _rate_limit.acquire(self._rpm)
         if not self._has_budget(path):
-            return None
+            raise CallBudgetExceeded(f"GET {_safe_path(path)} (call budget exhausted)")
         token = _in_request.set(True)
         try:
             request = self._http.build_request("GET", path, params=params)
@@ -316,14 +329,19 @@ class CoinGeckoClient:
             try:
                 if settle is not None:
                     settle()
-                await response.aread()
+                try:
+                    await response.aread()
+                except httpx.HTTPError:
+                    if response.is_success:
+                        return None
+                    return _Result(status, retry_wait, False, None, sent_at, received_at)
                 return self._inspect_response(response, retry_wait, sent_at, self._now())
-            except httpx.HTTPError:
-                return _Result(status, retry_wait, False, None, sent_at, received_at)
             finally:
                 await response.aclose()
-        except httpx.HTTPError, httpx.InvalidURL, ValueError, OverflowError, OSError:
+        except httpx.HTTPError, OSError:
             return None
+        except httpx.InvalidURL, ValueError, OverflowError:
+            raise UpstreamError(f"GET {_safe_path(path)} (invalid request or response)") from None
         finally:
             _in_request.reset(token)
 
@@ -351,20 +369,37 @@ class CoinGeckoClient:
     def _inspect_response(
         self, response: httpx.Response, retry_wait: float, sent_at: float, received_at: float
     ) -> _Result:
+        status = response.status_code
         payload = self._json(response)
         error_status = payload.get("status") if payload is not None else None
         error_fields = error_status if isinstance(error_status, dict) else payload or {}
         unavailable = nonnegative_integer(error_fields.get("error_code")) == PLAN_UNAVAILABLE
+        failure = _Result(status, retry_wait, unavailable, None, sent_at, received_at)
+        if unavailable:
+            return failure
         safe = payload if response.is_success and not self._credential.contains(payload) else None
-        if safe is None:
-            return _Result(response.status_code, retry_wait, unavailable, None, sent_at, received_at)
-        age_seconds = self._response_age(response)
-        date_at = self._response_date(response)
+        if safe is None and status != NOT_FOUND:
+            return failure
+        try:
+            age_seconds = self._response_age(response)
+            date_at = self._response_date(response)
+        except ValueError, TypeError, OverflowError, OSError:
+            if status == NOT_FOUND:
+                return failure
+            raise
+        # Use 404s as evidence only with fresh response headers. HTTP Date has one-second precision.
+        if status == NOT_FOUND and (
+            age_seconds
+            or "," in response.headers.get("Age", "")
+            or date_at is None
+            or not sent_at - 1 <= date_at <= received_at + 1
+        ):
+            return failure
         # RFC 9111 corrected initial age adds the time spent waiting for the response.
         origin = sent_at - age_seconds
         if date_at is not None:
             origin = min(origin, date_at)
-        return _Result(response.status_code, retry_wait, unavailable, safe, origin, received_at, age_seconds, date_at)
+        return _Result(status, retry_wait, unavailable, safe, origin, received_at, age_seconds, date_at)
 
     @staticmethod
     def _response_age(response: httpx.Response) -> int:
@@ -379,7 +414,7 @@ class CoinGeckoClient:
         if date is None:
             return None
         when = parsedate_to_datetime(date)
-        if when.tzinfo is None:
+        if when.tzinfo is None or (response.status_code == NOT_FOUND and format_datetime(when, usegmt=True) != date):
             raise ValueError("invalid Date header")
         return when.timestamp()
 
@@ -420,10 +455,10 @@ class CoinGeckoClient:
             if cached is not None:
                 return cached
         if self._mode == "replay":
-            raise UpstreamError(f"GET {_safe_path(path)} (replay miss)")
+            raise ReplayMissError(f"GET {_safe_path(path)} (replay miss)")
 
         payload, result = await self._fetch(path, query)
-        mapped = payload if mapper is None else _validated(mapper, payload)
+        mapped = payload if mapper is None else _validated(mapper, payload, status=result.status)
         if mapped is None:
             raise UpstreamError(f"GET {_safe_path(path)} (invalid response, {result.status})")
         origin = result.origin_at
@@ -439,20 +474,27 @@ class CoinGeckoClient:
         for attempt in range(attempts):
             if not self._has_budget(path):
                 raise CallBudgetExceeded(f"GET {_safe_path(path)} (call budget exhausted)")
-            result = await self._send(path, query, 2**attempt + self._jitter())
+            backoff = 2**attempt + self._jitter()
+            result = await self._send(path, query, backoff)
+            can_retry = attempt + 1 < attempts and self._has_budget(path)
             if result is None:
-                status = "transport error" if self._has_budget(path) else "transport error or call budget exhausted"
-                raise UpstreamError(f"GET {_safe_path(path)} ({status})")
+                if not can_retry:
+                    raise UpstreamError(f"GET {_safe_path(path)} (transport error)")
+                await self._sleep(backoff)
+                continue
             logger.debug("GET %s (%d)", _safe_path(path), result.status)
             if result.plan_unavailable:
                 raise PlanUnavailable(f"GET {_safe_path(path)} ({result.status})")
+            if result.status == NOT_FOUND and result.date_at is not None:
+                self._receipt.set(_Receipt(result.origin_at, result.received_at, result.age_seconds, result.date_at))
+                raise UpstreamNotFound(f"GET {_safe_path(path)} ({result.status})")
             if result.payload is not None:
                 return result.payload, result
-            retryable = result.status == THROTTLED or result.status >= SERVER_ERROR
-            if not retryable or attempt + 1 == attempts or not self._has_budget(path):
+            retryable = result.status in (NOT_FOUND, THROTTLED) or result.status >= SERVER_ERROR
+            if not retryable or not can_retry:
                 error = RateLimited if result.status == THROTTLED else UpstreamError
                 raise error(f"GET {_safe_path(path)} ({result.status})")
-            await self._sleep(result.retry_wait)
+            await self._sleep(backoff if result.status == NOT_FOUND else result.retry_wait)
         raise AssertionError("CoinGecko request loop exhausted")
 
     async def _get_cached[T](

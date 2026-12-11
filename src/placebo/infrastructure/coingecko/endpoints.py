@@ -136,6 +136,10 @@ class CoinGecko:
     def task_attempts(self) -> int:
         return self._client.task_attempts
 
+    @property
+    def has_data_budget(self) -> bool:
+        return self._client.has_data_budget
+
     def limit_attempts(self, budget: int) -> AbstractContextManager[None]:
         return self._client.limit_attempts(budget)
 
@@ -191,8 +195,13 @@ class CoinGecko:
         path = f"/onchain/categories/{_segment(category_id)}/pools"
         return await self._get(path, mappers.pools, {"page": page, "sort": sort})
 
-    async def pool(self, network: str, address: str) -> PoolSnapshot:
-        return await self._get(_pool_path(network, address), lambda body: mappers.pool(body, network, address))
+    async def pool(self, network: str, address: str, *, fresh: bool = False) -> PoolSnapshot:
+        return await self._client.get(
+            _pool_path(network, address), mapper=lambda body: mappers.pool(body, network, address), fresh=fresh
+        )
+
+    async def fresh_pool(self, network: str, address: str) -> PoolSnapshot:
+        return await self.pool(network, address, fresh=True)
 
     async def pools_multi(self, network: str, addresses: Sequence[str]) -> tuple[PoolSnapshot, ...]:
         if not addresses:
@@ -229,6 +238,7 @@ class CoinGecko:
         currency: CandleCurrency = "usd",
         expected_pair: tuple[str, str] | None = None,
         required_close: datetime | None = None,
+        fresh: bool = False,
     ) -> tuple[Candle, ...]:
         path = f"{_pool_path(network, pool)}/ohlcv/{_segment(timeframe)}"
         params: dict[str, QueryValue] = {
@@ -253,6 +263,7 @@ class CoinGecko:
             params,
             mapper=lambda body: mappers.candles(body, currency, expected_pair=expected_pair),
             cache_min_origin_unix=min_origin,
+            fresh=fresh,
         )
 
     async def pool_trades(  # noqa: PLR0913

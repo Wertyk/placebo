@@ -6,15 +6,18 @@ import signal
 import sys
 import time
 from collections import Counter
+from datetime import UTC, datetime
+from functools import partial
 from typing import Annotated
 
 import typer
 
 from placebo import bootstrap
 from placebo.application.ports_onchain import OnchainReadError
-from placebo.application.use_cases.build_cohort import DEFAULT_MAX_CALLS, CohortCoverage, CohortWindow
+from placebo.application.use_cases.build_cohort import DEFAULT_MAX_CALLS, CohortCoverage, CohortWindow, ListingCoverage
 from placebo.domain.errors import PlaceboError
-from placebo.interfaces.cli.migrations import _print_authority_history, _utc_bound
+from placebo.interfaces.cli.migrations import _format_utc, _print_authority_history, _utc_bound
+from placebo.interfaces.cli.run import _terminal_text
 
 app = typer.Typer(help="Maintain the daily PumpSwap cohort.")
 
@@ -70,7 +73,13 @@ def build_cohort(
     started = time.monotonic()
     try:
         result = asyncio.run(
-            bootstrap.run_cohort_build(window, max_calls=max_calls, additional_authorities=tuple(authority or ()))
+            bootstrap.run_cohort_build(
+                window,
+                max_calls=max_calls,
+                additional_authorities=tuple(authority or ()),
+                progress=partial(_candle_progress, max_calls=max_calls),
+                scan_progress=_scan_progress,
+            )
         )
         _print_coverage(window, result.report, max_calls)
         if result.cohort is None:
@@ -107,6 +116,9 @@ def _print_coverage(window: CohortWindow, report: CohortCoverage, max_calls: int
         f"with candles={len(report.candle_pool_ids)}, no trade={len(report.no_trade_pool_ids)}, "
         f"candle gaps={len(report.candle_gaps)}{snapshots}"
     )
+    _print_excluded(report.coingecko_unindexed_pool_ids)
+    if report.exclusion_gap is not None:
+        typer.echo(f"Coverage gap: {report.exclusion_gap}")
     typer.echo(
         f"Chain coverage: reached start={scan.reached_start_boundary}, "
         f"uncovered tail={scan.uncovered_tail_start}, null transactions={scan.null_transactions}, "
@@ -124,13 +136,7 @@ def _print_coverage(window: CohortWindow, report: CohortCoverage, max_calls: int
         ids = ", ".join(gap.pool_id for gap in report.candle_gaps if gap.reason == reason)
         typer.echo(f"Candle gap {reason} ({count}): {ids}")
     listing = report.listing
-    typer.echo(
-        f"Listing cross-check: canonical={listing.canonical_count}, CoinGecko only={len(listing.coingecko_only)}, "
-        f"chain only={len(listing.chain_only)}, unverified={len(listing.unverified)}, "
-        f"rejected noncanonical={listing.rejected_noncanonical_count}, "
-        f"resolved outside window={len(listing.resolved_outside_window)}, listing gaps={len(listing.gaps)}, "
-        f"slice retries={listing.slice_retries}"
-    )
+    _print_listing_coverage(listing)
     for label, details in (
         ("CoinGecko only", listing.coingecko_only),
         ("Chain only", listing.chain_only),
@@ -144,7 +150,24 @@ def _print_coverage(window: CohortWindow, report: CohortCoverage, max_calls: int
     _print_attempts(report, max_calls)
 
 
+def _print_listing_coverage(listing: ListingCoverage) -> None:
+    typer.echo(
+        f"Listing cross-check: canonical={listing.canonical_count}, CoinGecko only={len(listing.coingecko_only)}, "
+        f"chain only={len(listing.chain_only)}, unverified={len(listing.unverified)}, "
+        f"rejected noncanonical={listing.rejected_noncanonical_count}, "
+        f"resolved outside window={len(listing.resolved_outside_window)}, listing gaps={len(listing.gaps)}, "
+        f"slice retries={listing.slice_retries}, tolerated boundary ties={listing.tolerated_boundary_ties}"
+    )
+
+
+def _print_excluded(pool_ids: tuple[str, ...]) -> None:
+    if pool_ids:
+        ids = ", ".join(map(_terminal_text, pool_ids))
+        typer.echo(f"Excluded: {len(pool_ids)} migrations not indexed by CoinGecko (HTTP 404): {ids}")
+
+
 def _print_attempts(report: CohortCoverage, max_calls: int) -> None:
+    typer.echo(f"Candle retry pass: retried={report.candle_retried}, recovered={report.candle_recovered}")
     typer.echo(
         f"CoinGecko HTTP attempts={report.api_calls}/{max_calls}, Solana RPC attempts={report.rpc_calls}, "
         f"earliest CoinGecko origin={report.acquired_at_unix}"
@@ -152,3 +175,16 @@ def _print_attempts(report: CohortCoverage, max_calls: int) -> None:
     if report.coingecko_endpoint_calls:
         calls = ", ".join(f"{endpoint}={count}" for endpoint, count in report.coingecko_endpoint_calls)
         typer.echo(f"CoinGecko HTTP attempts by endpoint: {calls}")
+
+
+def _print_progress(message: str) -> None:
+    typer.echo(f"{datetime.now(UTC):%H:%M:%SZ} {message}", err=True)
+
+
+def _scan_progress(scanned_to: datetime | None, attempts: int) -> None:
+    bound = _format_utc(scanned_to) if scanned_to is not None else "unknown"
+    _print_progress(f"Migration scan down to {bound} | Solana RPC attempts={attempts:,}")
+
+
+def _candle_progress(done: int, total: int, attempts: int, *, max_calls: int) -> None:
+    _print_progress(f"Candles {done:,}/{total:,} pools | CoinGecko HTTP attempts={attempts:,}/{max_calls:,}")

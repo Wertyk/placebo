@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from math import isfinite
 from typing import Any
 
+from placebo.domain.errors import InvalidUpstreamPayloadError
 from placebo.domain.market.models import (
     ApiUsageSnapshot,
     Candle,
@@ -266,6 +267,15 @@ def candles(
         meta = payload["meta"]
         if (meta["base"]["address"], meta["quote"]["address"]) != expected_pair:
             raise ValueError("Unexpected candle base or quote mint")
+    try:
+        return _candle_rows(payload, currency)
+    except ValueError, KeyError, TypeError, OverflowError, AttributeError, OSError:
+        if expected_pair is None:
+            raise
+    raise InvalidUpstreamPayloadError("Invalid response for the requested candle pair")
+
+
+def _candle_rows(payload: Payload, currency: CandleCurrency) -> tuple[Candle, ...]:
     rows = payload["data"]["attributes"]["ohlcv_list"]
     if not isinstance(rows, list):
         raise ValueError("Expected a candle array")

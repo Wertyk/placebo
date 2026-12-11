@@ -4,13 +4,17 @@ import re
 import traceback
 from base64 import b64encode, urlsafe_b64encode
 from collections.abc import AsyncIterator
+from datetime import timedelta
+from email.utils import formatdate
 from http import HTTPStatus, cookiejar
 from pathlib import Path
 
 import httpx
 import pytest
 
-from placebo.domain.errors import PlanUnavailable, RateLimited, UpstreamError
+from placebo.application.use_cases.build_cohort import CohortWindow, build_cohort
+from placebo.domain.errors import CallBudgetExceeded, PlanUnavailable, RateLimited, UpstreamError, UpstreamNotFound
+from placebo.domain.universe.migration import WSOL_MINT
 from placebo.infrastructure.cache.sqlite_ttl import (
     MAX_AGE_SECONDS,
     MAX_EFFECTIVE_AGE_SECONDS,
@@ -23,6 +27,7 @@ from placebo.infrastructure.cache.sqlite_ttl import (
 from placebo.infrastructure.coingecko import client as client_module
 from placebo.infrastructure.coingecko.client import CoinGeckoClient
 from placebo.infrastructure.coingecko.endpoints import CoinGecko
+from tests.application.use_cases.test_build_cohort import END, GRID, NOW, START, WINDOW, Source
 
 SENTINEL = "private-test-value"
 
@@ -109,6 +114,186 @@ def test_retry_and_plan_mapping(retry_after: str) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Age": "172800", "Date": formatdate(100, usegmt=True)},
+        {"Age": "1", "Date": formatdate(100, usegmt=True)},
+        {"Age": "0, 172800", "Date": formatdate(100, usegmt=True)},
+        {"Age": "0", "Date": formatdate(98, usegmt=True)},
+        {"Age": "0", "Date": formatdate(102, usegmt=True)},
+        {"Age": "0", "Date": "invalid"},
+        {"Age": "0", "Date": formatdate(100, usegmt=True) + " +0800"},
+        {"Age": "0", "Date": formatdate(100, usegmt=True).replace("Thu,", "Sun,")},
+        {"Age": "0", "Date": formatdate(100, usegmt=True).replace("GMT", "+0000")},
+        {"Age": "0"},
+        {"Age": "invalid", "Date": formatdate(100, usegmt=True)},
+    ],
+)
+def test_stale_or_unverifiable_404s_are_retried_without_becoming_not_found(headers: dict[str, str]) -> None:
+    sleeps: list[float] = []
+    max_attempts = 2
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    async def run() -> None:
+        async with CoinGeckoClient(
+            SENTINEL,
+            transport=httpx.MockTransport(lambda _: httpx.Response(404, headers=headers)),
+            now=lambda: 100.5,
+            max_attempts=max_attempts,
+            sleep=sleep,
+            jitter=lambda: 0,
+        ) as client:
+            with pytest.raises(UpstreamError) as error:
+                await client.get("/test")
+            assert type(error.value) is UpstreamError
+            assert client.last_receipt_unix is None
+            assert client.attempts == max_attempts
+            assert sleeps == [1]
+
+    asyncio.run(run())
+
+
+def test_fresh_404_keeps_server_date_as_origin() -> None:
+    server_date, received = 100, 100.5
+    headers = {"Age": "0", "Date": formatdate(server_date, usegmt=True)}
+
+    async def run() -> None:
+        async with CoinGeckoClient(
+            SENTINEL,
+            transport=httpx.MockTransport(lambda _: httpx.Response(404, headers=headers)),
+            now=lambda: received,
+        ) as client:
+            with pytest.raises(UpstreamNotFound):
+                await client.get("/test", fresh=True)
+            assert client.last_receipt_unix == client.last_response_date_unix == server_date
+            assert client.last_received_at_unix == received
+            assert client.attempts == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("received", [100, 100.75])
+def test_fresh_404_accepts_clock_skew_and_caps_origin_at_send(received: float) -> None:
+    sent, server_date = 100, 101
+    times = iter((sent, received, received))
+
+    async def run() -> None:
+        async with CoinGeckoClient(
+            SENTINEL,
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(404, headers={"Date": formatdate(server_date, usegmt=True)})
+            ),
+            now=lambda: next(times, received),
+            max_attempts=1,
+        ) as client:
+            with pytest.raises(UpstreamNotFound):
+                await client.get("/test", fresh=True)
+            assert client.last_receipt_unix == sent
+            assert client.last_response_date_unix == server_date
+            assert client.last_received_at_unix == received
+            assert client.attempts == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("pair_matches", [True, False])
+def test_malformed_http_200_chart_blocks_exclusion_only_for_the_matched_pair(pair_matches: bool) -> None:
+    pool, chart_calls = "pool", 0
+    pool_path = f"/api/v3/onchain/networks/solana/pools/{pool}"
+    pool_lookups: list[str] = []
+    date = {"Date": formatdate(NOW.timestamp(), usegmt=True)}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal chart_calls
+        path = request.url.path
+        if path == f"{pool_path}/ohlcv/minute":
+            chart_calls += 1
+            if chart_calls == 1:
+                launch = int(GRID.timestamp())
+                malformed = {
+                    "meta": {
+                        "base": {"address": f"mint-{pool}" if pair_matches else "other"},
+                        "quote": {"address": WSOL_MINT},
+                    },
+                    "data": {"attributes": {"ohlcv_list": [[launch, 1, 2, 1, 2, 1], [launch + 300, 2, 1, 1, 2, 1]]}},
+                }
+                return httpx.Response(200, json=malformed, headers=date)
+        elif path == pool_path:
+            pool_lookups.append(path)
+        else:
+            assert path == "/api/v3/onchain/pools/megafilter"
+            return httpx.Response(200, json={"data": []}, headers=date)
+        return httpx.Response(404, headers=date)
+
+    async def run() -> None:
+        window = CohortWindow(START - timedelta(seconds=1), END, END, forward=True)
+        async with CoinGeckoClient(SENTINEL, transport=httpx.MockTransport(respond), now=NOW.timestamp) as client:
+            built = await build_cohort(
+                Source((pool,)),
+                CoinGecko(client),
+                window,
+                is_canonical_pool=lambda _: True,
+                clock=lambda: NOW,
+                sleep=asyncio.sleep,
+            )
+
+        assert (built.report.candle_retried, chart_calls) == (1, 2)
+        assert built.report.no_trade_pool_ids == ()
+        if pair_matches:
+            assert [gap.reason for gap in built.report.candle_gaps] == ["chart_not_found_after_data"]
+            assert built.report.coingecko_unindexed_pool_ids == ()
+            assert pool_lookups == []
+        else:
+            assert built.report.candle_gaps == ()
+            assert built.report.coingecko_unindexed_pool_ids == (pool,)
+            assert pool_lookups == [pool_path]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", [200, 404, 503])
+def test_plan_error_takes_precedence_over_http_status_and_freshness(status: int) -> None:
+    response = httpx.Response(status, json={"status": {"error_code": 10005}}, headers={"Age": "invalid"})
+
+    async def run() -> None:
+        async with CoinGeckoClient(SENTINEL, transport=httpx.MockTransport(lambda _: response)) as client:
+            with pytest.raises(PlanUnavailable):
+                await client.get("/test")
+            assert client.attempts == 1
+
+    asyncio.run(run())
+
+
+def test_empty_replay_cache_does_not_count_a_candle_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    cache = SQLiteTTLCache(tmp_path / ".cache" / "empty.sqlite3", ttl_seconds=60, now=NOW.timestamp, read_only=True)
+
+    async def run() -> None:
+        async with CoinGeckoClient(
+            SENTINEL,
+            cache=cache,
+            mode="replay",
+            transport=httpx.MockTransport(lambda _: pytest.fail("Replay dispatched an HTTP request")),
+            now=NOW.timestamp,
+        ) as client:
+            built = await build_cohort(
+                Source(("pool",)),
+                CoinGecko(client),
+                WINDOW,
+                is_canonical_pool=lambda _: True,
+                clock=lambda: NOW,
+                sleep=asyncio.sleep,
+            )
+            assert built.report.api_calls == 0
+            assert built.report.candle_retried == built.report.candle_recovered == 0
+            assert [gap.reason for gap in built.report.candle_gaps] == ["replay_miss"]
+
+    asyncio.run(run())
+
+
 def test_physical_budget_reserves_final_usage_call() -> None:
     paths: list[str] = []
     budget = 4
@@ -130,6 +315,56 @@ def test_physical_budget_reserves_final_usage_call() -> None:
             await client.get("/key")
             assert client.attempts == budget
         assert paths == ["/key", "/test", "/test", "/key"]
+
+    asyncio.run(run())
+
+
+class _BrokenBody(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'{"ok":'
+        raise httpx.ReadError("broken body")
+
+
+@pytest.mark.parametrize(("path", "budget", "expected"), [("/test", 4, 3), ("/test", 3, 2), ("/key", 4, 1)])
+def test_transport_and_body_read_failures_use_backoff_and_budget(path: str, budget: int, expected: int) -> None:
+    sent = 0
+    sleeps: list[float] = []
+    body_failure_attempt = 2
+    successful_attempt = 3
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        nonlocal sent
+        sent += 1
+        if sent == 1:
+            raise httpx.RemoteProtocolError(SENTINEL)
+        if sent == body_failure_attempt:
+            return httpx.Response(200, stream=_BrokenBody())
+        return httpx.Response(200, json={"ok": True})
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    async def run() -> None:
+        async with CoinGeckoClient(
+            SENTINEL,
+            transport=httpx.MockTransport(respond),
+            sleep=sleep,
+            jitter=lambda: 0.25,
+            max_calls=budget,
+            reserve_usage=True,
+        ) as client:
+            if expected == successful_attempt:
+                assert await client.get(path) == {"ok": True}
+            else:
+                with pytest.raises(UpstreamError, match=r"\(transport error\)$") as error:
+                    await client.get(path)
+                assert error.value.__context__ is None
+            assert sleeps == [1.25, 2.25][: expected - 1]
+            assert client.attempts == client.task_attempts == sent == expected
+            if path != "/key":
+                with pytest.raises(CallBudgetExceeded, match="call budget exhausted"):
+                    await client.get(path)
+                assert client.attempts == sent == expected
 
     asyncio.run(run())
 

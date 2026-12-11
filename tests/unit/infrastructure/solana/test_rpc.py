@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from placebo.application.ports_onchain import OnchainReadError
-from placebo.infrastructure.solana.rpc import SolanaRpc
+from placebo.infrastructure.solana.rpc import RpcCallBudgetError, SolanaRpc
 
 
 @dataclass
@@ -74,6 +74,61 @@ def test_retry_limit_is_reported() -> None:
         with pytest.raises(OnchainReadError, match=r"getBlockTime.*429"):
             rpc.call("getBlockTime", [1])
         assert rpc.calls == 1 + max_retries
+
+
+@pytest.mark.parametrize("error", [httpx.RemoteProtocolError, httpx.ReadError, httpx.ProxyError])
+def test_transient_transport_failure_retries(error: type[httpx.RequestError]) -> None:
+    clock = Clock()
+    attempts: list[float] = []
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        attempts.append(clock.ticks)
+        if len(attempts) == 1:
+            raise error("test transport failure")
+        return httpx.Response(200, json={"result": {}})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        rpc = SolanaRpc(client, "https://rpc.example", sleep=clock.sleep, monotonic=clock.monotonic, jitter=lambda: 0)
+        assert rpc.call("getTransaction", []) == {}
+        assert rpc.calls == len(attempts)
+    assert attempts == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("error", "budget", "attempts"),
+    [
+        (httpx.RemoteProtocolError, None, 3),
+        (httpx.RemoteProtocolError, 2, 2),
+        (httpx.LocalProtocolError, None, 1),
+        (httpx.UnsupportedProtocol, None, 1),
+        (httpx.InvalidURL, None, 1),
+    ],
+)
+def test_transport_errors_stop_at_retry_or_budget_limit(
+    error: type[Exception], budget: int | None, attempts: int
+) -> None:
+    clock = Clock()
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        raise error("https://rpc.example/secret")
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        rpc = SolanaRpc(
+            client,
+            "https://rpc.example",
+            max_retries=2,
+            max_calls=budget,
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
+            jitter=lambda: 0,
+        )
+        with pytest.raises(OnchainReadError, match=rf"^getTransaction request failed \({error.__name__}\)$"):
+            rpc.call("getTransaction", [])
+        assert rpc.calls == attempts
+        if budget is not None:
+            with pytest.raises(RpcCallBudgetError):
+                rpc.call("getTransaction", [])
+            assert rpc.calls == attempts
 
 
 def test_successful_request_redacts_path_and_query_in_transport_logs(

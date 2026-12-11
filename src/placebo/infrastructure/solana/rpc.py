@@ -22,6 +22,7 @@ _SEND_PREFLIGHT_FAILURE = -32002
 # Agave codes: -32005 NodeUnhealthy, -32014 BlockStatusNotAvailableYet, -32016 MinContextSlotNotReached,
 # -32019 LongTermStorageUnreachable (observed live on the public endpoint while paging history).
 _TRANSIENT_RPC_ERRORS = {-32005, -32014, -32016, -32019}
+_TRANSIENT_TRANSPORT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError)
 _RANDOM = SystemRandom()
 
 
@@ -83,10 +84,12 @@ class SolanaRpc:
             last_attempt = attempt == remaining - 1
             try:
                 result = self._attempt(method, params)
-            except httpx.TimeoutException as exc:
+            except _TRANSIENT_TRANSPORT_ERRORS as exc:
                 if last_attempt:
                     raise OnchainReadError(f"{method} request failed ({type(exc).__name__})") from None
                 retry_delay = 0.0
+            except (httpx.RequestError, httpx.InvalidURL) as exc:
+                raise OnchainReadError(f"{method} request failed ({type(exc).__name__})") from None
             except RpcResponseError as exc:
                 if last_attempt or exc.code not in _TRANSIENT_RPC_ERRORS or exc.code in raise_on_codes:
                     raise
@@ -114,15 +117,10 @@ class SolanaRpc:
                 self._sleep(remaining)
         self._last_request = self._monotonic()
         self.calls += 1
-        try:
-            with _redact_transport_logs():
-                return self._client.post(
-                    self._url, json={"jsonrpc": "2.0", "id": self.calls, "method": method, "params": params}
-                )
-        except httpx.TimeoutException:
-            raise
-        except (httpx.RequestError, httpx.InvalidURL) as exc:
-            raise OnchainReadError(f"{method} request failed ({type(exc).__name__})") from None
+        with _redact_transport_logs():
+            return self._client.post(
+                self._url, json={"jsonrpc": "2.0", "id": self.calls, "method": method, "params": params}
+            )
 
     @staticmethod
     def _result(method: str, response: httpx.Response) -> object:

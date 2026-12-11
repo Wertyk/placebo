@@ -1,3 +1,4 @@
+import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -8,9 +9,11 @@ import pytest
 from typer.testing import CliRunner
 
 from placebo import bootstrap
-from placebo.application.use_cases.build_cohort import CohortBuild, CohortWindow
+from placebo.application.use_cases.build_cohort import CandleProgress, CohortBuild, CohortWindow
+from placebo.application.use_cases.scan_migrations import ScanProgress
 from placebo.domain.registry.payload import RegistrationPayload
 from placebo.domain.spec.canonical import spec_sha256
+from placebo.domain.universe.migration import WSOL_MINT
 from placebo.infrastructure import git_provenance
 from placebo.interfaces.cli import forward as forward_cli
 from placebo.interfaces.cli.main import app
@@ -26,6 +29,8 @@ def test_forward_cli_reuses_archive_and_publishes_all_rows(
 ) -> None:
     harness = Harness()
     harness.pools = 29
+    harness.no_trade_pool_ids = tuple(f"no-trade-{i:02d}" for i in range(70))
+    harness.unindexed_pool_ids = (WSOL_MINT,)
     harness.builder_dirty = builder == "dirty"
     if builder == "different":
         harness.builder_sha = "e" * 64
@@ -65,6 +70,7 @@ def test_forward_cli_reuses_archive_and_publishes_all_rows(
     assert "Powered by CoinGecko API" in completed.output
     assert "Scanned withdraw authorities: authority" in completed.output
     assert "Fallback: 29 attempts" in completed.output
+    assert f"Excluded: 1 migrations not indexed by CoinGecko (HTTP 404): {WSOL_MINT}" in completed.stdout.splitlines()
     assert "survivors" not in completed.output
     assert all(spec.name and spec.name in completed.output for spec in harness.specs.values())
     published = parse_forward((root / "forward" / f"{batch}.json").read_bytes())
@@ -73,6 +79,8 @@ def test_forward_cli_reuses_archive_and_publishes_all_rows(
     assert all(row.verdict is None for row in published.specs)
     assert published.cohort.withdraw_authorities == ["authority"]
     assert published.cohort.builder.source_sha256 == harness.builder_sha
+    assert published.cohort.coingecko_unindexed_pool_ids == [WSOL_MINT]
+    assert published.cohort.coingecko_unindexed_pool_count == 1
 
 
 def test_forward_resolves_real_batch_1_names_and_digests() -> None:
@@ -108,9 +116,18 @@ def test_forward_passes_repeatable_authorities_and_blocks_uncovered(
 
     uncovered = run(Source(()), Market()).report
 
-    async def acquire(window: CohortWindow, *, additional_authorities: tuple[str, ...], **_: object) -> CohortBuild:
+    async def acquire(
+        window: CohortWindow,
+        *,
+        additional_authorities: tuple[str, ...],
+        scan_progress: ScanProgress,
+        progress: CandleProgress,
+        **_: object,
+    ) -> CohortBuild:
         assert window.registration is not None
         assert additional_authorities == ("former-a", "former-b")
+        scan_progress(window.start, 526)
+        progress(123, 123, 456)
         return CohortBuild(
             harness.make_cohort(T_END).cohort,
             replace(uncovered, scan=replace(uncovered.scan, uncovered_authorities=("former-a",))),
@@ -138,6 +155,10 @@ def test_forward_passes_repeatable_authorities_and_blocks_uncovered(
     assert completed.exit_code == 1
     assert "uncovered" in completed.output.lower()
     assert "former-a" in completed.output
+    lines = completed.stderr.splitlines()
+    stamp = r"\d{2}:\d{2}:\d{2}Z"
+    assert re.fullmatch(rf"{stamp} Migration scan down to .*Z \| Solana RPC attempts=526", lines[0])
+    assert re.fullmatch(rf"{stamp} Candles 123/123 pools \| CoinGecko HTTP attempts=456/40,000", lines[1])
     assert not (root / "forward").exists()
 
 

@@ -19,6 +19,7 @@ from pydantic import (
     model_validator,
 )
 
+from placebo.application.use_cases.build_cohort import COINGECKO_POOL_LOOKUP_ENDPOINT
 from placebo.application.use_cases.forward_evaluate import MAX_FORWARD_FALLBACK_STRATA, ForwardRowStatus
 from placebo.application.use_cases.record_demo import ladder_step_details, normalized_spec_document
 from placebo.application.use_cases.refresh_cohort import RefreshState
@@ -29,7 +30,12 @@ from placebo.application.use_cases.run_strategy import (
     RunResult,
     SemanticsManifest,
 )
-from placebo.domain.cohort.model import BAR_SECONDS, COINGECKO_COHORT_MAX_AGE_SECONDS, CandleProvider
+from placebo.domain.cohort.model import (
+    BAR_SECONDS,
+    COINGECKO_COHORT_MAX_AGE_SECONDS,
+    CandleProvider,
+    exceeds_unindexed_limit,
+)
 from placebo.domain.engine.ladder import BreakEvenStatus, StepLabel
 from placebo.domain.journal.chain import JournalHead, TrialEntry
 from placebo.domain.semantics.reference_v1 import Trade
@@ -38,6 +44,7 @@ from placebo.domain.stats.pbo import PBOStatus
 from placebo.domain.stats.placebo import StratumDisclosure
 from placebo.domain.stats.sharpe import SharpeStatus
 from placebo.domain.stats.verdict import ConclusiveStatus
+from placebo.domain.wallet.audit import valid_wallet_address
 from placebo.interfaces.run_output import _modeled_trade
 from placebo.interfaces.schemas.spec import ExecutionSchema, NonnegativeInt, PositiveInt, StrategySpecSchema
 
@@ -231,6 +238,8 @@ class ReportModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
+FORWARD_PUBLICATION_VERSION = 2
+
 type ForwardDigest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 type ForwardTime = Annotated[int, Field(ge=0, le=253402300799)]
 type ForwardProbability = Annotated[float, Field(ge=0, le=1)]
@@ -274,6 +283,22 @@ class ForwardCohortResponse(ReportModel):
     withdraw_authorities: Annotated[list[Annotated[str, Field(min_length=1)]], Field(min_length=1)]
     uncovered_authorities: list[str]
     builder: ForwardBuilderResponse
+    coingecko_unindexed_pool_ids: list[str]
+    coingecko_unindexed_pool_count: NonnegativeInt
+
+    @model_validator(mode="after")
+    def check_unindexed_census(self) -> Self:
+        ids = self.coingecko_unindexed_pool_ids
+        excluded = self.coingecko_unindexed_pool_count
+        if any(not valid_wallet_address(pool_id) for pool_id in ids):
+            raise ValueError("Each CoinGecko unindexed pool ID must be a canonical Solana public key")
+        if ids != sorted(set(ids)) or excluded != len(ids):
+            raise ValueError("Inconsistent CoinGecko unindexed census")
+        if not excluded and COINGECKO_POOL_LOOKUP_ENDPOINT in self.coingecko_endpoints:
+            raise ValueError("Pool lookup provenance requires a CoinGecko exclusion")
+        if exceeds_unindexed_limit(excluded, self.pools_with_candles + self.no_trade_pools + excluded):
+            raise ValueError("too_many_unindexed")
+        return self
 
 
 class ForwardCountsResponse(ReportModel):
@@ -322,7 +347,7 @@ class ForwardSpecResponse(ReportModel):
 
 class ForwardPublication(ReportModel):
     kind: Literal["placebo/forward"]
-    version: Annotated[int, Field(ge=1, le=1)]
+    version: Annotated[int, Field(ge=1, le=FORWARD_PUBLICATION_VERSION)]
     batch: Annotated[str, Field(min_length=1)]
     payload_sha256: ForwardDigest
     registration: ForwardRegistrationResponse
@@ -336,6 +361,20 @@ class ForwardPublication(ReportModel):
     cohort: ForwardCohortResponse
     provenance: ForwardBuild
     specs: Annotated[list[ForwardSpecResponse], Field(min_length=1)]
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_legacy_exclusion_defaults(cls, document: object) -> object:
+        if (
+            isinstance(document, dict)
+            and document.get("version") == 1
+            and isinstance(cohort := document.get("cohort"), dict)
+        ):
+            return {
+                **document,
+                "cohort": {"coingecko_unindexed_pool_ids": [], "coingecko_unindexed_pool_count": 0, **cohort},
+            }
+        return document
 
 
 class RegistryReadProvenance(Provenance):

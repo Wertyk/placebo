@@ -2,6 +2,7 @@ import asyncio
 import json
 from base64 import b64encode, urlsafe_b64encode
 from datetime import UTC, datetime, timedelta
+from email.utils import formatdate
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +10,7 @@ import httpx
 import pytest
 
 from placebo.application.use_cases.build_cohort import _MarketRead, _snapshot_survivors
-from placebo.domain.errors import PlaceboError, PlanUnavailable, UpstreamError
+from placebo.domain.errors import PlaceboError, PlanUnavailable, UpstreamError, UpstreamNotFound
 from placebo.domain.market.models import CursorPage, Trade
 from placebo.infrastructure.cache.sqlite_ttl import SQLiteTTLCache, request_key
 from placebo.infrastructure.coingecko.client import CoinGeckoClient
@@ -20,6 +21,57 @@ FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "coingecko"
 
 def fixture(name: str) -> dict[str, Any]:
     return json.loads((FIXTURES / f"{name}.json").read_text())
+
+
+def test_fresh_pool_bypasses_the_cache_and_retries_transient_failures(tmp_path: Path) -> None:
+    payload = fixture("pool")
+    address = payload["data"]["attributes"]["address"]
+    path = f"/onchain/networks/solana/pools/{address}"
+    clock = 100.0
+    cache = SQLiteTTLCache(tmp_path / ".cache" / "pool.sqlite3", ttl_seconds=60, now=lambda: clock)
+    cache.put(request_key("GET", path, {}), payload)
+    requests: list[str] = []
+    fresh_headers = {"Date": formatdate(clock, usegmt=True)}
+    responses = iter(
+        [
+            httpx.Response(404, headers=fresh_headers),
+            httpx.Response(503),
+            httpx.Response(200, json=payload),
+            httpx.Response(404, headers=fresh_headers),
+        ]
+    )
+    sleeps: list[float] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path.removeprefix("/api/v3"))
+        return next(responses)
+
+    async def no_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    async def run() -> None:
+        async with CoinGeckoClient(
+            "test-key",
+            transport=httpx.MockTransport(respond),
+            cache=cache,
+            now=lambda: clock,
+            rpm=10000,
+            sleep=no_sleep,
+        ) as client:
+            adapter = CoinGecko(client)
+            assert (await adapter.pool("solana", address)).ref.address == address
+            assert requests == []
+            with pytest.raises(UpstreamNotFound):
+                await adapter.fresh_pool("solana", address)
+            # A 503 is retried, so a transient failure cannot pass for a missing pool.
+            assert (await adapter.fresh_pool("solana", address)).ref.address == address
+            assert len(sleeps) == 1
+            with pytest.raises(UpstreamNotFound):
+                await adapter.pool_ohlcv("solana", address, "minute")
+            assert requests == [path, path, path, f"{path}/ohlcv/minute"]
+            assert client.attempts == len(requests)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("meta_shape", ["correct", "reversed", "wrong_quote", "missing"])

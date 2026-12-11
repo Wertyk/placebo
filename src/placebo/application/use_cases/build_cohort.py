@@ -3,17 +3,17 @@
 import asyncio
 import json
 import math
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from itertools import pairwise
-from typing import Protocol
+from typing import Literal, Protocol
 
 from placebo.application.market_origin import valid_response_origin
 from placebo.application.ports import CohortMarketData
 from placebo.application.ports_onchain import CohortMigrationSource, OnchainReadError
-from placebo.application.use_cases.scan_migrations import MigrationScan, scan_migrations
+from placebo.application.use_cases.scan_migrations import MigrationScan, ScanProgress, scan_migrations
 from placebo.domain.cohort.builder import (
     Candle,
     PoolBars,
@@ -22,13 +22,16 @@ from placebo.domain.cohort.builder import (
     index_forward_pool_candles,
     index_pool_candles,
 )
-from placebo.domain.cohort.model import BAR_SECONDS, Cohort, Provenance
+from placebo.domain.cohort.model import BAR_SECONDS, Cohort, Provenance, exceeds_unindexed_limit
 from placebo.domain.errors import (
     CallBudgetExceeded,
     FreshResponseUnavailableError,
+    InvalidUpstreamPayloadError,
     PlaceboError,
     PlanUnavailable,
     RateLimited,
+    ReplayMissError,
+    UpstreamNotFound,
 )
 from placebo.domain.market.models import Candle as MarketCandle
 from placebo.domain.market.models import CandleCurrency, PoolRef
@@ -38,10 +41,13 @@ NETWORK = "solana"
 DEX = "pumpswap"
 DEFAULT_MAX_CALLS = 400
 _LISTING_ENDPOINT = "/onchain/pools/megafilter"
+COINGECKO_POOL_LOOKUP_ENDPOINT = "/onchain/networks/solana/pools/{pool}"
 _CHART_ENDPOINT = "/onchain/networks/solana/pools/{pool}/ohlcv/minute"
 _TRADE_ENDPOINT = "/onchain/networks/solana/pools/{pool}/trades/range"
 _SNAPSHOT_ENDPOINT = "/onchain/networks/solana/pools/multi/{addresses}"
-COINGECKO_COHORT_ENDPOINTS = frozenset((_LISTING_ENDPOINT, _CHART_ENDPOINT, _TRADE_ENDPOINT, _SNAPSHOT_ENDPOINT))
+COINGECKO_COHORT_ENDPOINTS = frozenset(
+    (_LISTING_ENDPOINT, COINGECKO_POOL_LOOKUP_ENDPOINT, _CHART_ENDPOINT, _TRADE_ENDPOINT, _SNAPSHOT_ENDPOINT)
+)
 # The example strategies allow age 288, hold 288 and latency 1. S8 needs one more bar.
 DEFAULT_HORIZON = timedelta(seconds=(288 + 288 + 2 * 1 + 1) * BAR_SECONDS)
 _SURVIVOR_VOLUME_24H_USD = 1_000
@@ -53,6 +59,8 @@ _SNAPSHOT_MAX_AGE_SECONDS = timedelta(minutes=15).total_seconds()
 # Megafilter returns 20 pools per page and PumpSwap lists roughly 150-300 pools per hour, mostly non-canonical. A
 # one-hour slice with integer-hour age bounds can start up to an hour after the window end, so allow ~800 pools.
 _LISTING_PAGE_CAP = 40
+# Allow up to 400 additional pools for each hour added to shift the page boundaries.
+_LISTING_EXTRA_PAGES_PER_HOUR = 20
 _LISTING_ATTEMPTS = 5
 _LISTING_RETRY_DELAY = timedelta(seconds=65)
 _BAR = timedelta(seconds=BAR_SECONDS)
@@ -152,6 +160,7 @@ class ListingCoverage:
     rejected_noncanonical_count: int
     gaps: tuple[str, ...]
     slice_retries: int = 0
+    tolerated_boundary_ties: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,11 +176,24 @@ class CohortCoverage:
     rpc_calls: int
     acquired_at_unix: float | None
     coingecko_endpoint_calls: tuple[tuple[str, int], ...] = ()
+    coingecko_unindexed_pool_ids: tuple[str, ...] = ()
+    candle_retried: int = 0
+    candle_recovered: int = 0
+
+    @property
+    def exclusion_gap(self) -> str | None:
+        if exceeds_unindexed_limit(len(self.coingecko_unindexed_pool_ids), len(self.scan.pools)):
+            return "too_many_unindexed"
+        return None
 
     @property
     def complete(self) -> bool:
         return self.scan.complete and not (
-            self.chain_gaps or self.candle_gaps or self.listing.gaps or self.listing.coingecko_only
+            self.chain_gaps
+            or self.candle_gaps
+            or self.listing.gaps
+            or self.listing.coingecko_only
+            or self.exclusion_gap is not None
         )
 
 
@@ -188,9 +210,14 @@ class _CoverageError(ValueError):
 class _ListingInstabilityError(_CoverageError):
     """Listing pages could not establish a stable view of the slice."""
 
-    def __init__(self, reason: str, latest_receipt: datetime) -> None:
+    def __init__(self, reason: str, latest_receipt: datetime, *, in_slice_tie: bool = False) -> None:
         super().__init__(reason)
         self.latest_receipt = latest_receipt
+        self.in_slice_tie = in_slice_tie
+
+
+class _ChartNotFound(UpstreamNotFound):
+    """The OHLCV endpoint specifically returned 404."""
 
 
 class _TimedCohortMarketData(CohortMarketData, Protocol):
@@ -201,11 +228,11 @@ class _TimedCohortMarketData(CohortMarketData, Protocol):
 
     @property
     def last_received_at_unix(self) -> float | None:
-        """Time the last successful response arrived, absent for local cache hits."""
+        """Time the last accepted response arrived, absent for local cache hits."""
 
     @property
     def last_response_date_unix(self) -> float | None:
-        """Timestamp from the last successful response's HTTP Date header, if present."""
+        """Timestamp from the last accepted response's HTTP Date header, if present."""
 
 
 @dataclass(slots=True)
@@ -258,6 +285,7 @@ async def build_cohort(  # noqa: PLR0913
     check_archive_size: Callable[[int, int], None] | None = None,
     candle_concurrency: int = 1,
     progress: CandleProgress | None = None,
+    scan_progress: ScanProgress | None = None,
     attempt_counter: Callable[[], int] | None = None,
     endpoint_attempts: dict[str, int] | None = None,
     include_wallet_mints: bool = False,
@@ -270,14 +298,24 @@ async def build_cohort(  # noqa: PLR0913
         raise ValueError("parallel candle reads require task-local attempt counts")
     initial_attempts = market.attempts
     initial_rpc_calls = source.rpc_calls
-    scan = scan_migrations(source, window.scan_start, window.end, additional_authorities=additional_authorities)
+    scan = scan_migrations(
+        source, window.scan_start, window.end, additional_authorities=additional_authorities, progress=scan_progress
+    )
     migrations = sorted(scan.pools, key=lambda pool: pool.pool_address)
     if check_archive_size is not None:
         check_archive_size(len(migrations), int((window.t_end - window.t0).total_seconds()) // BAR_SECONDS)
     read = _MarketRead(market, attempt_counter, endpoint_calls={} if endpoint_attempts is None else endpoint_attempts)
-    candles, no_trades, gaps = await _collect_candles(read, migrations, window, candle_concurrency, progress)
-    listing, chain_gaps = await _cross_check(
-        source, read, window, clock, scan, is_canonical_pool=is_canonical_pool, sleep=sleep
+    collected = await _collect_candles(read, migrations, window, candle_concurrency, progress)
+    candles = collected.candles
+    listing, chain_gaps, exclusion_conflicts = await _cross_check(
+        source,
+        read,
+        window,
+        clock,
+        scan,
+        is_canonical_pool=is_canonical_pool,
+        sleep=sleep,
+        unindexed=collected.unindexed,
     )
     survivor_statuses = {} if window.forward else await _snapshot_survivors(read, tuple(candles))
     built_at = clock().timestamp()
@@ -291,20 +329,24 @@ async def build_cohort(  # noqa: PLR0913
         scan=scan,
         chain_gaps=chain_gaps,
         candle_pool_ids=tuple(candles),
-        no_trade_pool_ids=tuple(no_trades),
-        candle_gaps=tuple(gaps),
+        no_trade_pool_ids=collected.no_trades,
+        candle_gaps=(*collected.gaps, *exclusion_conflicts),
         snapshot_missing_pool_ids=() if window.forward else tuple(sorted(candles.keys() - snapshots.keys())),
         listing=listing,
         api_calls=market.attempts - initial_attempts,
         rpc_calls=source.rpc_calls - initial_rpc_calls,
         acquired_at_unix=acquired,
         coingecko_endpoint_calls=tuple(sorted(read.endpoint_calls.items())),
+        coingecko_unindexed_pool_ids=collected.unindexed,
+        candle_retried=collected.retried,
+        candle_recovered=collected.recovered,
     )
     if not report.complete or acquired is None:
         return CohortBuild(None, report)
     provenance = _provenance(window, report, acquired, read)
     if include_wallet_mints:
-        mints = {pool.pool_address: pool.base_mint for pool in migrations}
+        included = candles.keys() | set(collected.no_trades)
+        mints = {pool.pool_address: pool.base_mint for pool in migrations if pool.pool_address in included}
         provenance = replace(
             provenance,
             params={**provenance.params, "wallet_pool_mints": json.dumps(mints, sort_keys=True, separators=(",", ":"))},
@@ -357,7 +399,61 @@ def _provenance(window: CohortWindow, report: CohortCoverage, acquired: float, r
         acquired_at_unix=acquired,
         no_trade_pool_ids=report.no_trade_pool_ids,
         snapshot_missing_pool_ids=None if window.forward else report.snapshot_missing_pool_ids,
+        coingecko_unindexed_pool_ids=report.coingecko_unindexed_pool_ids,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _CandleCollection:
+    candles: dict[str, dict[int, Candle]]
+    no_trades: tuple[str, ...]
+    gaps: tuple[PoolGap, ...]
+    unindexed: tuple[str, ...]
+    retried: int
+    recovered: int
+
+
+type _PoolCandleResult = dict[int, Candle] | PoolGap | Literal["coingecko_unindexed"]
+
+
+@dataclass(slots=True)
+class _PoolCandleEvidence:
+    page_succeeded: bool = False
+    data_seen: bool = False
+    pool_known: bool = False
+    observed_bars: set[datetime] = field(default_factory=set)
+    trade_observed: bool = False
+
+
+def _negative_origin(read: _MarketRead, window: CohortWindow) -> float | None:
+    origin = valid_response_origin(read.port.last_receipt_unix)
+    return origin if origin is not None and origin >= window.t_end.timestamp() else None
+
+
+async def _collect_pool_candles(
+    read: _MarketRead, pool: Migration, window: CohortWindow, evidence: _PoolCandleEvidence, *, fresh: bool = False
+) -> _PoolCandleResult:
+    address = pool.pool_address
+    try:
+        return await _pool_candles(read, pool, window, evidence, fresh=fresh)
+    except _ChartNotFound:
+        if evidence.page_succeeded or evidence.trade_observed:
+            return PoolGap(address, "chart_not_found_after_data")
+        if not evidence.pool_known and (chart_origin := _negative_origin(read, window)) is not None:
+            try:
+                await read.request(COINGECKO_POOL_LOOKUP_ENDPOINT, read.port.fresh_pool(NETWORK, address))
+            except UpstreamNotFound:
+                if (pool_origin := _negative_origin(read, window)) is not None:
+                    read.record(_CHART_ENDPOINT, chart_origin)
+                    read.record(COINGECKO_POOL_LOOKUP_ENDPOINT, pool_origin)
+                    return "coingecko_unindexed"
+            except PlaceboError as exc:
+                return PoolGap(address, _reason(exc))
+            else:
+                evidence.pool_known = True
+        return PoolGap(address, "upstream_error")
+    except (PlaceboError, _CoverageError) as exc:
+        return PoolGap(address, _reason(exc))
 
 
 async def _collect_candles(
@@ -366,18 +462,20 @@ async def _collect_candles(
     window: CohortWindow,
     concurrency: int,
     progress: CandleProgress | None,
-) -> tuple[dict[str, dict[int, Candle]], list[str], list[PoolGap]]:
+) -> _CandleCollection:
     remaining = iter(migrations)
-    results: dict[str, dict[int, Candle] | PoolGap] = {}
+    results: dict[str, _PoolCandleResult] = {}
+    failed_evidence: dict[str, _PoolCandleEvidence] = {}
     initial_attempts = read.port.attempts
 
     async def collect() -> None:
         for pool in remaining:
             address = pool.pool_address
-            try:
-                results[address] = await _pool_candles(read, pool, window)
-            except (PlaceboError, _CoverageError) as exc:
-                results[address] = PoolGap(address, _reason(exc))
+            evidence = _PoolCandleEvidence()
+            result = await _collect_pool_candles(read, pool, window, evidence)
+            results[address] = result
+            if isinstance(result, PoolGap):
+                failed_evidence[address] = evidence
             done = len(results)
             if progress is not None and (done % _CANDLE_PROGRESS_INTERVAL == 0 or done == len(migrations)):
                 progress(done, len(migrations), read.port.attempts - initial_attempts)
@@ -389,30 +487,77 @@ async def _collect_candles(
             for _ in range(min(concurrency, len(migrations))):
                 group.create_task(collect())
 
+    retried, recovered = await _retry_candle_gaps(read, migrations, window, results, failed_evidence)
     candles: dict[str, dict[int, Candle]] = {}
     no_trades: list[str] = []
     gaps: list[PoolGap] = []
+    unindexed: list[str] = []
     for address in sorted(results):
         entry = results[address]
         if isinstance(entry, PoolGap):
             gaps.append(entry)
+        elif entry == "coingecko_unindexed":
+            unindexed.append(address)
         elif entry:
             candles[address] = entry
         else:
             no_trades.append(address)
-    return candles, no_trades, gaps
+    return _CandleCollection(candles, tuple(no_trades), tuple(gaps), tuple(unindexed), retried, recovered)
 
 
-async def _pool_candles(read: _MarketRead, pool: Migration, window: CohortWindow) -> dict[int, Candle]:
+async def _retry_candle_gaps(
+    read: _MarketRead,
+    migrations: list[Migration],
+    window: CohortWindow,
+    results: dict[str, _PoolCandleResult],
+    failed_evidence: dict[str, _PoolCandleEvidence],
+) -> tuple[int, int]:
+    retried = recovered = 0
+    for pool in migrations:
+        address = pool.pool_address
+        gap = results[address]
+        if not isinstance(gap, PoolGap) or (
+            gap.reason not in {"upstream_error", "chart_not_found_after_data"} and not gap.reason.startswith("invalid_")
+        ):
+            continue
+        if not read.port.has_data_budget:
+            break
+        evidence = failed_evidence.pop(address)
+        earlier_bars = evidence.observed_bars.copy()
+        result = await _collect_pool_candles(read, pool, window, evidence, fresh=True)
+        if isinstance(result, dict):
+            # The retry reads one fresh snapshot. Late-indexed trades can legitimately change earlier bar values.
+            recovered_bars = (datetime.fromtimestamp(candle.start_unix, UTC) for candle in result.values())
+            if not earlier_bars.issubset(recovered_bars) or (not result and evidence.trade_observed):
+                result = PoolGap(address, "retry_lost_bars")
+        results[address] = result
+        if isinstance(result, PoolGap) and result.reason == "replay_miss":
+            continue
+        retried += 1
+        recovered += not isinstance(result, PoolGap)
+    return retried, recovered
+
+
+async def _pool_candles(
+    read: _MarketRead, pool: Migration, window: CohortWindow, evidence: _PoolCandleEvidence, *, fresh: bool
+) -> dict[int, Candle]:
     launch = _floor_bar(pool.block_time)
     cutoff = window.t_end
-    native = await _candle_pages(read, pool, (launch, cutoff), "token")
-    usd = await _candle_pages(read, pool, (launch, cutoff), "usd")
+    try:
+        native = await _candle_pages(read, pool, (launch, cutoff), "token", evidence, fresh=fresh)
+        usd = await _candle_pages(read, pool, (launch, cutoff), "usd", evidence, fresh=fresh)
+    except UpstreamNotFound:
+        raise _ChartNotFound from None
+    except InvalidUpstreamPayloadError:
+        evidence.page_succeeded = evidence.data_seen = True
+        raise
     if native.keys() != usd.keys():
         raise _CoverageError("usd_volume_coverage")
+    if not native and evidence.data_seen:
+        raise _CoverageError("retry_lost_bars" if fresh else "invalid_empty_chart")
     first = min(native, default=cutoff)
     if first > launch:
-        await _confirm_no_trades(read, pool.pool_address, (launch, first))
+        await _confirm_no_trades(read, pool.pool_address, (launch, first), evidence)
     candles = tuple(_usd_volume_candle(candle, usd[ts]) for ts, candle in sorted(native.items()))
     if any(current.open != prior.close for prior, current in pairwise(candles)):
         raise _CoverageError("discontinuous_native_open")
@@ -441,8 +586,14 @@ def _usd_volume_candle(native: MarketCandle, usd: MarketCandle) -> Candle:
     return Candle(int(native.ts.timestamp()), opening, high, low, close, volume)
 
 
-async def _candle_pages(
-    read: _MarketRead, pool: Migration, bounds: tuple[datetime, datetime], currency: CandleCurrency
+async def _candle_pages(  # noqa: PLR0913
+    read: _MarketRead,
+    pool: Migration,
+    bounds: tuple[datetime, datetime],
+    currency: CandleCurrency,
+    evidence: _PoolCandleEvidence,
+    *,
+    fresh: bool,
 ) -> dict[datetime, MarketCandle]:
     launch, cutoff = bounds
     before = cutoff - _SECOND
@@ -461,8 +612,12 @@ async def _candle_pages(
                 currency=currency,
                 expected_pair=(pool.base_mint, WSOL_MINT),
                 required_close=required_close,
+                fresh=fresh,
             ),
         )
+        evidence.page_succeeded = True
+        if page:
+            evidence.data_seen = True
         if read.observe(_CHART_ENDPOINT) < required_close.timestamp():
             raise _CoverageError("candles_acquired_before_close")
         if len(page) > _OHLCV_PAGE_LIMIT or any(candle.ts > before for candle in page):
@@ -485,6 +640,7 @@ async def _candle_pages(
             )
             if overlap is None or not _same_boundary_bar(previous, overlap, currency, predecessor):
                 raise _CoverageError("inconsistent_chart_pages")
+        evidence.observed_bars.update(page_candles)
         result.update(page_candles)
         oldest = min((candle.ts for candle in page), default=before)
         if oldest <= launch or oldest == before:
@@ -507,7 +663,9 @@ def _same_boundary_bar(
     return older.o == predecessor.c and older.h == max(newer.h, older.o) and older.l == min(newer.l, older.o)
 
 
-async def _confirm_no_trades(read: _MarketRead, pool: str, bounds: tuple[datetime, datetime]) -> None:
+async def _confirm_no_trades(
+    read: _MarketRead, pool: str, bounds: tuple[datetime, datetime], evidence: _PoolCandleEvidence
+) -> None:
     start, cutoff = bounds
     while start < cutoff:
         end = min(start + _TRADE_RANGE, cutoff)
@@ -519,6 +677,7 @@ async def _confirm_no_trades(read: _MarketRead, pool: str, bounds: tuple[datetim
         )
         received = read.observe(_TRADE_ENDPOINT)
         if page.items:
+            evidence.trade_observed = True
             raise _CoverageError("trades_without_candles")
         if received < end.timestamp() or not page.cursor_known or page.next_cursor is not None:
             raise _CoverageError("incomplete_trade_coverage")
@@ -553,14 +712,36 @@ async def _snapshot_survivors(read: _MarketRead, addresses: tuple[str, ...]) -> 
 @dataclass(slots=True)
 class _ListedPools:
     canonical: set[str] = field(default_factory=set)
+    seen_canonical: set[str] = field(default_factory=set)
     rejected: set[str] = field(default_factory=set)
 
-    def add(self, pools: tuple[PoolRef, ...], window: CohortWindow, is_canonical: Callable[[PoolRef], bool]) -> None:
+    def add(
+        self,
+        pools: tuple[PoolRef, ...],
+        window: CohortWindow,
+        is_canonical: Callable[[PoolRef], bool],
+        slice_bounds: tuple[datetime, datetime],
+    ) -> set[str]:
+        in_slice: set[str] = set()
         for pool in pools:
-            created = pool.created_at.replace(microsecond=0) if window.forward else pool.created_at
-            if pool.network == NETWORK and pool.dex_id == DEX and window.scan_start <= created < window.end:
-                accepted = is_canonical(pool)
-                (self.canonical if accepted else self.rejected).add(pool.address)
+            if pool.network != NETWORK or pool.dex_id != DEX:
+                continue
+            canonical = is_canonical(pool)
+            if canonical:
+                self.seen_canonical.add(pool.address)
+            created = _listing_creation(pool.created_at, window)
+            if window.scan_start <= created < window.end:
+                if canonical:
+                    self.canonical.add(pool.address)
+                    if slice_bounds[0] <= created < slice_bounds[1]:
+                        in_slice.add(pool.address)
+                else:
+                    self.rejected.add(pool.address)
+        return in_slice
+
+
+def _listing_creation(created_at: datetime, window: CohortWindow) -> datetime:
+    return created_at.replace(microsecond=0) if window.forward else created_at
 
 
 async def _cross_check(  # noqa: PLR0913
@@ -572,38 +753,56 @@ async def _cross_check(  # noqa: PLR0913
     *,
     is_canonical_pool: Callable[[PoolRef], bool],
     sleep: Callable[[float], Awaitable[None]],
-) -> tuple[ListingCoverage, tuple[PoolGap, ...]]:
+    unindexed: Collection[str],
+) -> tuple[ListingCoverage, tuple[PoolGap, ...], tuple[PoolGap, ...]]:
     listed = _ListedPools()
     gaps: list[str] = []
     slice_retries = 0
+    tolerated_boundary_ties = 0
     start = window.start
     while start < window.end:
         end = min(start + _HOUR, window.end)
+        young_hours = 0
         try:
             for attempt in range(_LISTING_ATTEMPTS):
                 try:
-                    await _list_slice(read, window, (start, end), clock, listed, is_canonical_pool=is_canonical_pool)
+                    tolerated_boundary_ties += await _list_slice(
+                        read,
+                        window,
+                        (start, end),
+                        clock,
+                        listed,
+                        is_canonical_pool=is_canonical_pool,
+                        young_hours=young_hours,
+                    )
                     break
                 except _ListingInstabilityError as exc:
                     if attempt + 1 == _LISTING_ATTEMPTS:
                         raise
                     slice_retries += 1
+                    if exc.in_slice_tie or young_hours:
+                        young_hours += 1
                     delay = (exc.latest_receipt + _LISTING_RETRY_DELAY - clock()).total_seconds()
                     if delay > 0:
                         await sleep(delay)
         except (PlaceboError, _CoverageError) as exc:
             terminal = isinstance(
-                exc, (CallBudgetExceeded, FreshResponseUnavailableError, PlanUnavailable, RateLimited)
+                exc, (CallBudgetExceeded, FreshResponseUnavailableError, PlanUnavailable, RateLimited, ReplayMissError)
             )
             uncovered_end = window.end if terminal else end
-            gaps.append(f"[{start.isoformat()}, {uncovered_end.isoformat()}): {_reason(exc)}")
+            reason = (
+                "fresh_listing_unavailable_in_replay"
+                if isinstance(exc, FreshResponseUnavailableError)
+                else _reason(exc)
+            )
+            gaps.append(f"[{start.isoformat()}, {uncovered_end.isoformat()}): {reason}")
             if terminal:
                 break
         start = end
 
     chain_ids = {pool.pool_address for pool in scan.pools}
     extra = listed.canonical - chain_ids
-    absent = chain_ids - listed.canonical
+    absent = chain_ids.difference(listed.canonical, unindexed)
     resolved, chain_gaps = _resolve_listing_discrepancies(source, window, extra)
     extra -= set(resolved)
     chain_complete = scan.complete
@@ -617,8 +816,12 @@ async def _cross_check(  # noqa: PLR0913
         rejected_noncanonical_count=len(listed.rejected),
         gaps=tuple(gaps),
         slice_retries=slice_retries,
+        tolerated_boundary_ties=tolerated_boundary_ties,
     )
-    return listing, chain_gaps
+    exclusion_conflicts = tuple(
+        PoolGap(pool, "listed_but_unindexed") for pool in sorted(listed.seen_canonical.intersection(unindexed))
+    )
+    return listing, chain_gaps, exclusion_conflicts
 
 
 def _resolve_listing_discrepancies(
@@ -648,19 +851,59 @@ async def _list_slice(  # noqa: PLR0913
     listed: _ListedPools,
     *,
     is_canonical_pool: Callable[[PoolRef], bool],
-) -> None:
+    young_hours: int,
+) -> int:
+    first = await _list_slice_pass(
+        read, window, bounds, clock, listed, is_canonical_pool=is_canonical_pool, young_hours=young_hours
+    )
+    if first.boundary_ties:
+        # A shifted snapshot can skip an in-slice row even when the overlapping tie is outside the slice.
+        # A CDN serving the same stale page to both passes within one second is undetectable here.
+        # The on-chain scan remains the authoritative census and the listing is a secondary cross-check.
+        confirmation = await _list_slice_pass(
+            read, window, bounds, clock, listed, is_canonical_pool=is_canonical_pool, young_hours=young_hours
+        )
+        if first.canonical != confirmation.canonical or set(first.boundary_ties) != set(confirmation.boundary_ties):
+            raise _ListingInstabilityError(
+                "listing_unconfirmed_tie", max(first.latest_receipt, confirmation.latest_receipt)
+            )
+    return len(first.boundary_ties)
+
+
+@dataclass(frozen=True, slots=True)
+class _ListingPass:
+    canonical: set[str]
+    boundary_ties: list[datetime]
+    latest_receipt: datetime
+
+
+async def _list_slice_pass(  # noqa: PLR0913
+    read: _MarketRead,
+    window: CohortWindow,
+    bounds: tuple[datetime, datetime],
+    clock: Callable[[], datetime],
+    listed: _ListedPools,
+    *,
+    is_canonical_pool: Callable[[PoolRef], bool],
+    young_hours: int,
+) -> _ListingPass:
     start, end = bounds
-    seen: set[str] = set()
+    lower = max(start, window.scan_start)
+    canonical: set[str] = set()
+    seen: dict[str, datetime] = {}
+    boundary_ties: list[datetime] = []
     previous_ages: tuple[int, int] | None = None
     previous_origin: datetime | None = None
     previous_receipt: datetime | None = None
     previous_date: float | None = None
     latest_receipt: datetime | None = None
     previous_creation: datetime | None = None
-    for page in range(1, _LISTING_PAGE_CAP + 1):
+    widened = min(young_hours, max(0, (clock() - end) // _HOUR)) if young_hours else 0
+    page_cap = _LISTING_PAGE_CAP + widened * _LISTING_EXTRA_PAGES_PER_HOUR
+    for page in range(1, page_cap + 1):
         sent = clock()
         # Round outward. The extra hour on the old side allows time to fetch pages.
-        ages = (max(0, (sent - end) // _HOUR), max(1, (sent - start) // _HOUR + 2))
+        ages = (max(0, (sent - end) // _HOUR - young_hours), max(1, (sent - start) // _HOUR + 2))
         pools = await read.request(
             _LISTING_ENDPOINT,
             read.port.megafilter_pool_refs(
@@ -672,7 +915,7 @@ async def _list_slice(  # noqa: PLR0913
         receipt = datetime.fromtimestamp(arrival, UTC) if arrival is not None else clock()
         latest_receipt = max(latest_receipt, receipt) if latest_receipt is not None else receipt
         # Keep observed listings across retries. The canonical filter and chain cross-check still apply.
-        listed.add(pools, window, is_canonical_pool)
+        canonical.update(listed.add(pools, window, is_canonical_pool, (lower, end)))
         date = read.port.last_response_date_unix
         # Compare server dates directly. Allow one second of precision only when comparing with local receipt time.
         if previous_receipt is not None and (
@@ -688,18 +931,30 @@ async def _list_slice(  # noqa: PLR0913
         ):
             raise _ListingInstabilityError("listing_age_drift", latest_receipt)
         if not pools:
-            return
-        ids = {pool.address for pool in pools}
-        if seen & ids or len(ids) != len(pools):
+            return _ListingPass(canonical, boundary_ties, latest_receipt)
+        page_times = {pool.address: pool.created_at for pool in pools}
+        if len(page_times) != len(pools):
             raise _ListingInstabilityError("listing_page_overlap", latest_receipt)
         created = tuple(pool.created_at for pool in pools)
+        if overlaps := seen.keys() & page_times.keys():
+            boundary = created[0]
+            if boundary != previous_creation or any(
+                seen[pool] != boundary or page_times[pool] != boundary for pool in overlaps
+            ):
+                raise _ListingInstabilityError("listing_page_overlap", latest_receipt)
+            normalized_boundary = _listing_creation(boundary, window)
+            if lower <= normalized_boundary < end:
+                raise _ListingInstabilityError("listing_page_overlap", latest_receipt, in_slice_tie=True)
+            # With descending creation time and arbitrary tie order, offset pagination can only duplicate or
+            # skip members of the tie at the page boundary. That tie lies outside the slice.
+            boundary_ties.append(normalized_boundary)
         if (previous_creation is not None and created[0] > previous_creation) or any(
             newer < older for newer, older in pairwise(created)
         ):
             raise _ListingInstabilityError("listing_order_changed", latest_receipt)
         if created[-1] < start:
-            return
-        seen.update(ids)
+            return _ListingPass(canonical, boundary_ties, latest_receipt)
+        seen.update(page_times)
         previous_ages, previous_origin, previous_receipt, previous_creation = ages, origin, receipt, created[-1]
         if date is not None:
             previous_date = date
@@ -715,8 +970,8 @@ def _reason(exc: PlaceboError | _CoverageError) -> str:
         return str(exc)
     if isinstance(exc, CallBudgetExceeded):
         return "call_budget_exhausted"
-    if isinstance(exc, FreshResponseUnavailableError):
-        return "fresh_listing_unavailable_in_replay"
+    if isinstance(exc, (FreshResponseUnavailableError, ReplayMissError)):
+        return "replay_miss"
     if isinstance(exc, PlanUnavailable):
         return "plan_unavailable"
     if isinstance(exc, RateLimited):

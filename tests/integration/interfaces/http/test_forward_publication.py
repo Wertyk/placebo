@@ -24,6 +24,7 @@ from placebo.domain.registry.payload import RegistrationPayload
 from placebo.domain.semantics.version import PLACEBO_B
 from placebo.domain.stats.multiple_testing import sidak_adjusted_p_value
 from placebo.domain.stats.verdict import conclusive_verdict, inconclusive_verdict
+from placebo.domain.universe.migration import WSOL_MINT
 from placebo.interfaces.http.app import create_app
 from placebo.interfaces.http.routers import registry_browser
 from placebo.interfaces.http.schemas import RegistryDetailResponse
@@ -106,6 +107,103 @@ def test_publish_forward_canonical_and_monotonic(
     with pytest.raises(ValueError, match="provisional"):
         publish_forward(path, _provisional(result))
     assert path.read_bytes() == raw
+
+
+def test_publish_forward_round_trips_exclusions_and_reads_legacy_results(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path],
+) -> None:
+    _, _, result, path = publication
+    publish_forward(path, result)
+    legacy = json.loads(path.read_bytes())
+    legacy["version"] = 1
+    del legacy["cohort"]["coingecko_unindexed_pool_ids"]
+    del legacy["cohort"]["coingecko_unindexed_pool_count"]
+    parsed = parse_forward(json.dumps(legacy).encode())
+    assert parsed.cohort.coingecko_unindexed_pool_ids == []
+    assert parsed.cohort.coingecko_unindexed_pool_count == 0
+
+    cohort = replace(
+        result.cohort,
+        pools_with_candles=195,
+        no_trade_pools=3,
+        coingecko_unindexed_pool_ids=("1" * 32, WSOL_MINT),
+        coingecko_unindexed_pool_count=2,
+    )
+    publish_forward(path, replace(result, cohort=cohort))
+    parsed = parse_forward(path.read_bytes())
+    current_version = 2
+    assert parsed.version == current_version
+    assert parsed.cohort.coingecko_unindexed_pool_ids == ["1" * 32, WSOL_MINT]
+    assert parsed.cohort.coingecko_unindexed_pool_count == len(cohort.coingecko_unindexed_pool_ids)
+    assert parsed.model_dump(mode="json") == json.loads(path.read_bytes())
+
+    with pytest.raises(ValidationError, match="too_many_unindexed"):
+        publish_forward(path, replace(result, cohort=replace(cohort, pools_with_candles=194)))
+    with pytest.raises(ValidationError, match="Inconsistent CoinGecko unindexed census"):
+        publish_forward(path, replace(result, cohort=replace(cohort, coingecko_unindexed_pool_count=1)))
+
+
+@pytest.mark.parametrize("stripped", [("ids",), ("count",), ("ids", "count")])
+def test_current_publication_rejects_stripped_disclosure(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path], stripped: tuple[str, ...]
+) -> None:
+    _, _, result, path = publication
+    cohort = replace(
+        result.cohort,
+        pools_with_candles=99,
+        coingecko_unindexed_pool_ids=(WSOL_MINT,),
+        coingecko_unindexed_pool_count=1,
+    )
+    publish_forward(path, replace(result, cohort=cohort))
+    document = json.loads(path.read_bytes())
+    for field in stripped:
+        del document["cohort"][f"coingecko_unindexed_pool_{field}"]
+    with pytest.raises(ValidationError, match="Field required"):
+        parse_forward(json.dumps(document).encode())
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_publication_rejects_pool_lookup_provenance_with_zero_exclusions(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path], version: int
+) -> None:
+    _, _, result, path = publication
+    cohort = replace(
+        result.cohort,
+        pools_with_candles=99,
+        coingecko_endpoints=("/onchain/networks/solana/pools/{pool}",),
+        coingecko_unindexed_pool_ids=(WSOL_MINT,),
+        coingecko_unindexed_pool_count=1,
+    )
+    publish_forward(path, replace(result, cohort=cohort))
+    document = json.loads(path.read_bytes())
+    document["version"] = version
+    assert parse_forward(json.dumps(document).encode()).cohort.coingecko_unindexed_pool_count == 1
+    if version == 1:
+        del document["cohort"]["coingecko_unindexed_pool_ids"]
+        del document["cohort"]["coingecko_unindexed_pool_count"]
+    else:
+        document["cohort"].update(coingecko_unindexed_pool_ids=[], coingecko_unindexed_pool_count=0)
+    with pytest.raises(ValidationError, match="Pool lookup provenance requires a CoinGecko exclusion"):
+        parse_forward(json.dumps(document).encode())
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(
+    "ids",
+    [("",), (" ",), ("0" * 32,), ("1" * 31,), ("1" * 33,), (WSOL_MINT, WSOL_MINT)],
+)
+def test_published_exclusion_ids_are_unique_canonical_solana_public_keys(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path], version: int, ids: tuple[str, ...]
+) -> None:
+    _, _, result, path = publication
+    publish_forward(path, result)
+    document = json.loads(path.read_bytes())
+    document["version"] = version
+    document["cohort"].update(
+        pools_with_candles=198, coingecko_unindexed_pool_ids=ids, coingecko_unindexed_pool_count=len(ids)
+    )
+    with pytest.raises(ValidationError, match=r"Solana public key|Inconsistent CoinGecko unindexed census"):
+        parse_forward(json.dumps(document).encode())
 
 
 def test_publish_forward_refuses_dirty_and_diagnostic(
@@ -424,6 +522,7 @@ def test_new_forward_publication_can_replace_legacy_provisional(
     _, _, result, path = publication
     publish_forward(path, _provisional(result))
     previous = json.loads(path.read_bytes())
+    previous["version"] = 1
     previous["cohort"].pop("builder")
     previous["cohort"].pop("candle_provider")
     previous["cohort"]["survivors"] = 42

@@ -127,6 +127,27 @@ def test_arrays_and_metadata_are_immutable_snapshots() -> None:
             getattr(cohort, field).setflags(write=True)
 
 
+@pytest.mark.parametrize(("no_trade_count", "accepted"), [(96, False), (97, True)])
+def test_coingecko_cohort_constructor_enforces_one_percent_of_the_full_census(
+    no_trade_count: int, accepted: bool
+) -> None:
+    provenance = Provenance(
+        False,
+        "fixture-market",
+        None,
+        {},
+        "coingecko",
+        acquired_at_unix=1800,
+        no_trade_pool_ids=tuple(f"no-trade-{i}" for i in range(no_trade_count)),
+        coingecko_unindexed_pool_ids=("excluded",),
+    )
+    if accepted:
+        assert build_cohort(provenance=provenance).provenance.coingecko_unindexed_pool_count == 1
+    else:
+        with pytest.raises(ValueError, match="too_many_unindexed"):
+            build_cohort(provenance=provenance)
+
+
 @given(st.dictionaries(st.text(min_size=1), st.integers(), min_size=2, max_size=5))
 def test_fingerprint_ignores_mapping_and_memory_layout(params: dict[str, int]) -> None:
     provenance = Provenance(synthetic=True, source="fixture", seed=3, params=params, candle_provider="synthetic")

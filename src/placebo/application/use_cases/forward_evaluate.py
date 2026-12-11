@@ -93,6 +93,8 @@ class ForwardCohort:
     withdraw_authorities: tuple[str, ...]
     uncovered_authorities: tuple[str, ...]
     builder: CohortBuilder
+    coingecko_unindexed_pool_ids: tuple[str, ...] = ()
+    coingecko_unindexed_pool_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +227,8 @@ async def forward_evaluate(
         _authorities(params, "withdraw_authorities"),
         uncovered,
         builder,
+        coingecko_unindexed_pool_ids=data.provenance.coingecko_unindexed_pool_ids,
+        coingecko_unindexed_pool_count=data.provenance.coingecko_unindexed_pool_count,
     )
     try:
         rows = tuple(

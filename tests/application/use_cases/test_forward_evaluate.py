@@ -93,6 +93,8 @@ class Harness:
         self.now = NOW
         self.market_calls = 0
         self.pools = 30
+        self.no_trade_pool_ids: tuple[str, ...] = ()
+        self.unindexed_pool_ids: tuple[str, ...] = ()
         self.archive_delta = 0
         self.archive_overrides: dict[str, str | int] = {}
         self.synthetic = False
@@ -125,6 +127,8 @@ class Harness:
             source="test-market-fixture",
             candle_provider=self.provider,
             acquired_at_unix=float(NOW) if self.provider == "coingecko" else None,
+            no_trade_pool_ids=self.no_trade_pool_ids,
+            coingecko_unindexed_pool_ids=self.unindexed_pool_ids,
             params={
                 "forward": 1,
                 "registration_block_time": BLOCK,

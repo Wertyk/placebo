@@ -26,6 +26,7 @@ from placebo.domain.errors import (
     PlanUnavailable,
     RateLimited,
     UpstreamError,
+    UpstreamNotFound,
 )
 from placebo.domain.market.models import Candle, CandleCurrency, CursorPage, PoolRef, PoolSnapshot, Trade
 from placebo.domain.universe.migration import WSOL_MINT, Migration
@@ -122,6 +123,11 @@ class Market(CohortMarketData):
 
     def __init__(self) -> None:
         self.candles: dict[str, tuple[Candle, ...] | Exception] = {}
+        self.fresh_candles: dict[str, tuple[Candle, ...] | Exception] = {}
+        self.fresh_chart_requests: list[str] = []
+        self.pool_responses: dict[str, PoolSnapshot | Exception] = {}
+        self.pool_requests: list[str] = []
+        self.data_budget: int | None = None
         self.snapshot_addresses: Sequence[str] = ()
         self.snapshots: tuple[PoolSnapshot, ...] = ()
         self.listed: tuple[PoolRef, ...] = ()
@@ -130,7 +136,7 @@ class Market(CohortMarketData):
         self.used_currencies: list[tuple[str, CandleCurrency]] = []
         self.chart_requests: list[tuple[CandleCurrency, datetime]] = []
         self.usd_only: dict[str, tuple[Candle, ...]] = {}
-        self.usd_pages: dict[tuple[str, datetime], tuple[Candle, ...]] = {}
+        self.usd_pages: dict[tuple[str, datetime], tuple[Candle, ...] | Exception] = {}
         self.tape_bounds: list[tuple[datetime, datetime]] = []
         self.listing_pages: dict[int, tuple[PoolRef, ...] | Exception] = {}
         self.listing_responses: deque[tuple[PoolRef, ...]] = deque()
@@ -153,6 +159,19 @@ class Market(CohortMarketData):
         self.last_receipt_unix = (self.origin or NOW - timedelta(seconds=30 - self.reads)).timestamp()
         self.last_response_age_seconds = 0
 
+    @property
+    def has_data_budget(self) -> bool:
+        return self.data_budget is None or self.attempts < self.data_budget
+
+    async def fresh_pool(self, network: str, address: str) -> PoolSnapshot:
+        assert network == "solana"
+        self._receipt()
+        self.pool_requests.append(address)
+        response = self.pool_responses[address]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
     async def pool_ohlcv(  # noqa: PLR0913
         self,
         network: str,
@@ -166,6 +185,7 @@ class Market(CohortMarketData):
         currency: CandleCurrency = "usd",
         expected_pair: tuple[str, str] | None = None,
         required_close: datetime | None = None,
+        fresh: bool = False,
     ) -> tuple[Candle, ...]:
         self._receipt()
         self.used_currencies.append((pool, currency))
@@ -176,12 +196,17 @@ class Market(CohortMarketData):
         assert required_close == before_timestamp - (before_timestamp - GRID) % bar + bar
         self.chart_requests.append((currency, before_timestamp))
         response = self.pages.get((pool, before_timestamp), self.candles.get(pool, ()))
+        if fresh:
+            self.fresh_chart_requests.append(pool)
+            response = self.fresh_candles.get(pool, response)
         if isinstance(response, Exception):
             raise response
         response = tuple(c for c in response if c.ts <= before_timestamp)[:limit]
         if currency == "usd":
-            if (pool, before_timestamp) in self.usd_pages:
-                return self.usd_pages[pool, before_timestamp]
+            if (usd_page := self.usd_pages.get((pool, before_timestamp))) is not None:
+                if isinstance(usd_page, Exception):
+                    raise usd_page
+                return usd_page
             response = tuple(c for c in self.usd_only.get(pool, response) if c.ts <= before_timestamp)[:limit]
             return tuple(
                 replace(
@@ -387,6 +412,312 @@ def test_no_trade_ids_are_preserved_in_an_empty_cohort() -> None:
     assert result.cohort.provenance.no_trade_pool_ids == ("no-trade",)
     assert result.cohort.provenance.params["trade_range_checked"] == 1
     assert result.cohort.t_end_unix == int(CUTOFF.timestamp())
+
+
+@pytest.mark.parametrize("forward", [False, True])
+@pytest.mark.parametrize("census_size", [100, 99])
+def test_double_404_excludes_an_unindexed_migration_with_a_one_percent_limit(forward: bool, census_size: int) -> None:
+    market = Market()
+    unindexed = "unindexed"
+    indexed = tuple(f"pool-{i:03d}" for i in range(census_size - 1))
+    market.candles = {address: (candle(0), candle(25)) for address in indexed}
+    market.candles[unindexed] = UpstreamNotFound("chart")
+    market.pool_responses[unindexed] = UpstreamNotFound("pool")
+    market.listed = tuple(map(ref, indexed))
+    window = CohortWindow(START - timedelta(seconds=1), CUTOFF, CUTOFF, forward=True) if forward else WINDOW
+
+    built = run(Source((unindexed, *indexed)), market, window)
+
+    assert market.pool_requests == [unindexed]
+    assert built.report.coingecko_unindexed_pool_ids == (unindexed,)
+    assert built.report.candle_pool_ids == indexed
+    assert built.report.no_trade_pool_ids == built.report.candle_gaps == ()
+    assert built.report.listing.chain_only == built.report.listing.unverified == ()
+    assert ("/onchain/networks/solana/pools/{pool}", 1) in built.report.coingecko_endpoint_calls
+    minimum_census = 100
+    if census_size == minimum_census:
+        assert built.report.complete
+        assert built.report.exclusion_gap is None
+        assert built.cohort is not None
+        assert built.cohort.pool_ids == indexed
+        assert built.cohort.provenance.coingecko_unindexed_pool_ids == (unindexed,)
+        assert built.cohort.provenance.coingecko_unindexed_pool_count == 1
+    else:
+        assert not built.report.complete
+        assert built.report.exclusion_gap == "too_many_unindexed"
+        assert built.cohort is None
+
+
+@pytest.mark.parametrize("oldest", ["chart", "pool", "pre_cutoff_chart", "pre_cutoff_pool"])
+def test_exclusion_requires_post_cutoff_evidence_and_records_its_oldest_origin(oldest: str) -> None:
+    pre_cutoff = oldest.startswith("pre_cutoff")
+
+    class NegativeReceipts(Market):
+        def _receipt(self) -> None:
+            super()._receipt()
+            if self.reads in (1, 2):
+                endpoint = "chart" if self.reads == 1 else "pool"
+                if oldest == f"pre_cutoff_{endpoint}":
+                    date = CUTOFF - timedelta(seconds=1)
+                else:
+                    date = NOW - timedelta(seconds=90 if oldest == endpoint else 60)
+                self.last_response_date_unix = self.last_receipt_unix = date.timestamp()
+
+    market = NegativeReceipts()
+    indexed = tuple(f"indexed-{i:02d}" for i in range(99))
+    market.candles = {address: (candle(0),) for address in indexed}
+    market.candles["excluded"] = UpstreamNotFound("chart")
+    market.pool_responses["excluded"] = UpstreamNotFound("pool")
+    if pre_cutoff:
+        market.data_budget = 1
+
+    built = run(Source(("excluded", *indexed)), market)
+
+    if pre_cutoff:
+        assert not built.report.complete
+        assert built.report.coingecko_unindexed_pool_ids == ()
+        assert market.pool_requests == (["excluded"] if oldest == "pre_cutoff_pool" else [])
+    else:
+        assert built.cohort is not None
+        assert built.cohort.provenance.acquired_at_unix == (NOW - timedelta(seconds=90)).timestamp()
+        encoded = built.cohort.provenance.params["coingecko_endpoints"]
+        assert isinstance(encoded, str)
+        endpoints = json.loads(encoded)
+        assert "/onchain/networks/solana/pools/{pool}" in endpoints
+        assert "/onchain/networks/solana/pools/{pool}/ohlcv/minute" in endpoints
+
+
+@pytest.mark.parametrize(
+    ("chart", "pool", "reason", "lookups"),
+    [
+        # A pool CoinGecko confirmed to know is not looked up again in the retry pass.
+        (UpstreamNotFound("chart"), PoolSnapshot(ref("pool")), "upstream_error", 1),
+        # A failed lookup proves nothing, so the retry pass looks the pool up again.
+        (UpstreamNotFound("chart"), UpstreamError("GET pool (503)"), "upstream_error", 2),
+        (UpstreamNotFound("chart"), UpstreamError("transport error"), "upstream_error", 2),
+        (UpstreamNotFound("chart"), CallBudgetExceeded("pool"), "call_budget_exhausted", 1),
+        (UpstreamError("GET chart (503)"), UpstreamNotFound("pool"), "upstream_error", 0),
+    ],
+)
+def test_unconfirmed_404_and_other_candle_failures_block_coverage(
+    chart: Exception, pool: PoolSnapshot | Exception, reason: str, lookups: int
+) -> None:
+    market = Market()
+    market.candles["pool"] = chart
+    market.pool_responses["pool"] = pool
+
+    built = run(Source(("pool",)), market)
+
+    assert built.cohort is None
+    assert built.report.coingecko_unindexed_pool_ids == ()
+    assert built.report.candle_gaps == (cohort_use_case.PoolGap("pool", reason),)
+    assert market.pool_requests == ["pool"] * lookups
+    assert built.report.listing.chain_only == ("pool",)
+
+
+def test_a_failed_pool_lookup_is_retried_before_the_migration_is_classified() -> None:
+    class FlakyLookup(Market):
+        async def fresh_pool(self, network: str, address: str) -> PoolSnapshot:
+            self.pool_responses[address] = (
+                UpstreamError("transport error") if not self.pool_requests else UpstreamNotFound("pool")
+            )
+            return await super().fresh_pool(network, address)
+
+    market = FlakyLookup()
+    market.candles = {"unindexed": UpstreamNotFound("chart"), "indexed": (candle(0),)}
+
+    built = run(Source(("unindexed", "indexed")), market)
+
+    assert market.pool_requests == ["unindexed", "unindexed"]
+    assert built.report.candle_gaps == ()
+    assert built.report.coingecko_unindexed_pool_ids == ("unindexed",)
+    assert (built.report.candle_retried, built.report.candle_recovered) == (1, 1)
+
+
+def test_successful_pool_lookup_is_only_dispatched_provenance() -> None:
+    market = Market()
+    market.candles["pool"] = UpstreamNotFound("chart")
+    market.pool_responses["pool"] = PoolSnapshot(ref("pool"))
+    market.fresh_candles["pool"] = (candle(0),)
+    window = CohortWindow(START - timedelta(seconds=1), END, END, forward=True)
+
+    built = run(Source(("pool",)), market, window)
+
+    assert built.cohort is not None
+    assert built.report.coingecko_unindexed_pool_ids == ()
+    endpoint = "/onchain/networks/solana/pools/{pool}"
+    params = built.cohort.provenance.params
+    assert endpoint in json.loads(str(params["coingecko_dispatched_endpoints"]))
+    assert endpoint not in json.loads(str(params["coingecko_endpoints"]))
+
+
+@pytest.mark.parametrize("after", ["older_page", "other_currency", "retry", "empty_page"])
+def test_chart_404_after_a_successful_page_blocks_exclusion(after: str) -> None:
+    market = Market()
+    pool = "pool"
+    indexed = tuple(f"indexed-{i:02d}" for i in range(99))
+    market.candles = {address: (candle(0),) for address in indexed}
+    market.pool_responses[pool] = UpstreamNotFound("pool")
+    not_found = UpstreamNotFound("chart")
+    if after in {"older_page", "retry"}:
+        market.candles[pool] = (candle(5),)
+        market.pages[pool, candle(5).ts] = not_found if after == "older_page" else UpstreamError("503")
+        market.fresh_candles[pool] = not_found
+    else:
+        market.candles[pool] = () if after == "empty_page" else (candle(0),)
+        market.usd_pages[pool, CUTOFF - timedelta(seconds=1)] = not_found
+
+    built = run(Source((pool, *indexed)), market)
+
+    assert built.cohort is None
+    assert built.report.candle_gaps == (cohort_use_case.PoolGap(pool, "chart_not_found_after_data"),)
+    assert built.report.coingecko_unindexed_pool_ids == ()
+    assert market.pool_requests == []
+
+
+def test_chart_404_after_data_recovers_with_complete_fresh_snapshot() -> None:
+    market = Market()
+    market.candles["pool"] = (candle(5),)
+    market.pages["pool", candle(5).ts] = UpstreamNotFound("older chart page")
+    market.fresh_candles["pool"] = (candle(5, opening=2), candle(0))
+    window = CohortWindow(START - timedelta(seconds=1), END, END, forward=True)
+
+    built = run(Source(("pool",)), market, window)
+
+    assert built.cohort is not None
+    assert built.cohort.pool_ids == ("pool",)
+    assert (built.report.candle_retried, built.report.candle_recovered) == (1, 1)
+    assert built.report.coingecko_unindexed_pool_ids == ()
+    assert market.pool_requests == []
+
+
+@pytest.mark.parametrize(
+    ("retry_bars", "recovered"),
+    [((), False), ((5,), False), ((0, 5), False), ((0, 5, 10), True)],
+)
+def test_candle_retry_preserves_observed_bars(retry_bars: tuple[int, ...], recovered: bool) -> None:
+    market = Market()
+    market.candles["pool"] = (candle(10), candle(5))
+    market.pages["pool", candle(5).ts] = UpstreamError("503")
+    market.fresh_candles["pool"] = tuple(candle(minute, opening=2 if minute else 1) for minute in retry_bars)
+
+    built = run(Source(("pool",)), market)
+
+    assert built.report.no_trade_pool_ids == ()
+    assert built.report.coingecko_unindexed_pool_ids == ()
+    assert built.report.candle_retried == 1
+    assert built.report.candle_recovered == int(recovered)
+    assert (built.cohort is not None) == recovered
+    assert built.report.candle_gaps == (() if recovered else (cohort_use_case.PoolGap("pool", "retry_lost_bars"),))
+
+
+def test_nonempty_duplicate_candle_page_cannot_become_no_trade_on_retry() -> None:
+    market = Market()
+    market.candles["pool"] = (candle(10), candle(5), candle(5))
+    market.fresh_candles["pool"] = ()
+
+    built = run(Source(("pool",)), market)
+
+    assert built.cohort is None
+    assert built.report.candle_gaps == (cohort_use_case.PoolGap("pool", "retry_lost_bars"),)
+    assert built.report.no_trade_pool_ids == built.report.coingecko_unindexed_pool_ids == ()
+    assert (built.report.candle_retried, built.report.candle_recovered) == (1, 0)
+
+
+def test_candle_retry_accepts_updated_closed_bar_values() -> None:
+    market = Market()
+    market.candles["pool"] = (candle(10, close=3),)
+    market.pages["pool", candle(10).ts] = UpstreamError("503")
+    market.fresh_candles["pool"] = (candle(10, close=1), candle(0, close=1))
+
+    built = run(Source(("pool",)), market)
+
+    assert built.cohort is not None
+    assert built.cohort.close[0, 2] == 1
+    assert (built.report.candle_retried, built.report.candle_recovered) == (1, 1)
+
+
+def test_candle_retry_reports_its_terminal_reason() -> None:
+    market = Market()
+    market.candles["pool"] = UpstreamError("503")
+    market.fresh_candles["pool"] = CallBudgetExceeded("chart")
+
+    report = run(Source(("pool",)), market).report
+
+    assert report.candle_gaps == (cohort_use_case.PoolGap("pool", "call_budget_exhausted"),)
+    assert (report.candle_retried, report.candle_recovered) == (1, 0)
+
+
+@pytest.mark.parametrize("listed_at_registration", [False, True])
+def test_canonical_listing_blocks_double_404_exclusion(listed_at_registration: bool) -> None:
+    market = Market()
+    indexed = tuple(f"indexed-{i:02d}" for i in range(99))
+    market.candles = {pool: (candle(0),) for pool in indexed}
+    market.candles["excluded"] = UpstreamNotFound("chart")
+    market.pool_responses["excluded"] = UpstreamNotFound("pool")
+    registered = START - timedelta(seconds=1)
+    market.listed = (replace(ref("excluded"), created_at=registered if listed_at_registration else START),)
+    window = CohortWindow(registered, CUTOFF, CUTOFF, forward=True)
+
+    built = run(Source((*indexed, "excluded")), market, window)
+
+    assert built.report.listing.canonical_count == int(not listed_at_registration)
+    assert built.report.coingecko_unindexed_pool_ids == ("excluded",)
+    assert built.report.candle_gaps == (cohort_use_case.PoolGap("excluded", "listed_but_unindexed"),)
+    assert not built.report.complete
+    assert built.cohort is None
+
+
+def test_unindexed_migration_is_omitted_from_unverified_listing_discrepancies() -> None:
+    market = Market()
+    market.candles = {"unindexed": UpstreamNotFound("chart"), "indexed": (candle(0),)}
+    market.pool_responses["unindexed"] = UpstreamNotFound("pool")
+    market.listing_pages[1] = UpstreamError("listing failed")
+
+    listing = run(Source(("unindexed", "indexed")), market).report.listing
+
+    assert listing.gaps == (f"[{START.isoformat()}, {END.isoformat()}): upstream_error",)
+    assert listing.unverified == ("indexed",)
+
+
+def test_candle_retry_pass_recovers_transient_and_invalid_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    market = Market()
+    malformed = (candle(0), replace(candle(0), ts=GRID + timedelta(seconds=1)), candle(25))
+    market.candles = {
+        "malformed": malformed,
+        "transient": UpstreamError("transport"),
+        "terminal": PlanUnavailable("plan"),
+    }
+    market.fresh_candles = {address: (candle(0), candle(25)) for address in market.candles}
+    attempted: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(cohort_use_case, "_CANDLE_PROGRESS_INTERVAL", 1)
+
+    def progress(done: int, total: int, calls: int) -> None:
+        assert not market.fresh_chart_requests
+        attempted.append((done, total, calls))
+
+    report = run(Source(tuple(market.candles)), market, progress=progress).report
+
+    assert attempted == [(1, 3, 1), (2, 3, 2), (3, 3, 3)]
+    assert market.fresh_chart_requests == ["malformed", "malformed", "transient", "transient"]
+    assert report.candle_pool_ids == ("malformed", "transient")
+    assert report.candle_gaps == (cohort_use_case.PoolGap("terminal", "plan_unavailable"),)
+    assert (report.candle_retried, report.candle_recovered) == (2, 2)
+
+
+def test_candle_retry_pass_stops_at_budget() -> None:
+    market = Market()
+    market.data_budget = 2
+    market.candles = dict.fromkeys(("first", "second"), UpstreamError("transport"))
+
+    report = run(Source(tuple(market.candles)), market).report
+
+    assert not market.fresh_chart_requests
+    assert report.candle_gaps == (
+        cohort_use_case.PoolGap("first", "upstream_error"),
+        cohort_use_case.PoolGap("second", "upstream_error"),
+    )
+    assert (report.candle_retried, report.candle_recovered) == (0, 0)
 
 
 def test_future_cutoff_is_rejected_without_fetching() -> None:
@@ -973,6 +1304,217 @@ def test_partial_listing_page_overlap_and_deduplicated_rejections() -> None:
     assert listing.chain_only == ()
     assert listing.unverified == ("missing",)
     assert listing.rejected_noncanonical_count == 1
+    assert listing.tolerated_boundary_ties == 0
+    assert [age_min for age_min, _ in market.listing_ages[::2]] == [24, 23, 22, 21, 20]
+
+
+def listing_rows(prefix: str, count: int, created: datetime, *, step_seconds: int = 0) -> tuple[PoolRef, ...]:
+    return tuple(
+        replace(ref(f"{prefix}-{i:02d}"), created_at=created + timedelta(seconds=i * step_seconds))
+        for i in range(count)
+    )
+
+
+class OffsetMarket(Market):
+    def __init__(self, rows: tuple[PoolRef, ...]) -> None:
+        super().__init__()
+        self.rows = rows
+        self.pre_insertion: tuple[PoolRef, ...] | None = None
+        self.unstable_confirmation = False
+        self.passes = 0
+
+    async def megafilter_pool_refs(
+        self, network: str, *, age_min_hours: int, age_max_hours: int, page: int, dex_id: str
+    ) -> tuple[PoolRef, ...]:
+        await super().megafilter_pool_refs(
+            network, age_min_hours=age_min_hours, age_max_hours=age_max_hours, page=page, dex_id=dex_id
+        )
+        self.last_receipt_unix = self.last_response_date_unix = self.now.timestamp()
+        if page == 1:
+            self.passes += 1
+        stale_page, overlap_page = 3, 2
+        rows = self.rows
+        if page == stale_page and self.passes % 2 and self.pre_insertion is not None:
+            rows = self.pre_insertion
+        hour = timedelta(hours=1)
+        filtered = (row for row in rows if age_min_hours <= (self.now - row.created_at) // hour <= age_max_hours)
+        tie_order = sorted(filtered, key=lambda row: row.address, reverse=page % 2 == 0)
+        ordered = sorted(tie_order, key=lambda row: row.created_at, reverse=True)
+        offset = (page - 1) * 20
+        chunk = tuple(ordered[offset : offset + 20])
+        if self.unstable_confirmation and self.passes % 2 == 0 and page == overlap_page:
+            return (chunk[0], *chunk[:-1])
+        return chunk
+
+
+@pytest.mark.parametrize(
+    ("side", "tie_size", "pages", "overlaps"),
+    [("inside", 3, 2, 0), ("outside", 3, 2, 1), ("outside", 25, 4, 1)],
+)
+def test_listing_boundary_ties_use_real_offsets(side: str, tie_size: int, pages: int, overlaps: int) -> None:
+    boundary = END + timedelta(minutes=3) if side == "outside" else END - timedelta(minutes=3)
+    tied = listing_rows("tie", tie_size, boundary)
+    younger = listing_rows("young", 18, END + timedelta(minutes=5), step_seconds=1)
+    inside = listing_rows("inside", 17, START + timedelta(seconds=1), step_seconds=1)
+    old = listing_rows("old", 2, START - timedelta(seconds=2), step_seconds=1)
+    market = OffsetMarket((*younger, *tied, *inside, *old))
+    expected = {row.address for row in inside}
+    if side == "inside":
+        expected.update(row.address for row in tied)
+    source = Source(tuple(sorted(expected)))
+
+    built = run(source, market)
+    listing = built.report.listing
+
+    assert listing.tolerated_boundary_ties == overlaps
+    if side == "inside":
+        assert listing.gaps == (f"[{START.isoformat()}, {END.isoformat()}): listing_page_overlap",)
+        assert market.listing_requests == [1, 2] * 5
+        assert built.cohort is None
+    else:
+        assert built.cohort is not None
+        assert listing.gaps == ()
+        assert market.listing_requests == list(range(1, pages + 1)) * 2
+        # Inspect the listing independently of the chain census to check the exact canonical ID set.
+        check = OffsetMarket(market.rows)
+        assert set(run(Source(()), check).report.listing.coingecko_only) == expected
+
+
+def test_listing_confirmation_catches_page_three_from_before_insertion() -> None:
+    younger = listing_rows("young", 17, END + timedelta(minutes=5), step_seconds=1)
+    tied = listing_rows("tie", 3, END + timedelta(minutes=3))
+    inside = listing_rows("inside", 20, START + timedelta(minutes=1), step_seconds=-1)
+    old = listing_rows("old", 1, START - timedelta(seconds=1))
+    insertion = listing_rows("inserted", 1, END + timedelta(minutes=6))
+    before = (*younger, *tied, *inside, *old)
+    market = OffsetMarket((*insertion, *before))
+    market.pre_insertion = before
+    missing = inside[-1].address
+    source = Source(tuple(row.address for row in inside[:-1]))
+    source.creation_times[missing] = inside[-1].created_at
+
+    built = run(source, market)
+
+    assert built.cohort is None
+    assert not built.report.complete
+    assert built.report.listing.gaps == (f"[{START.isoformat()}, {END.isoformat()}): listing_unconfirmed_tie",)
+    attempts = 5
+    assert built.report.listing.slice_retries == attempts - 1
+    assert built.report.listing.coingecko_only == (missing,)
+    assert market.listing_requests == [1, 2, 3] * (2 * attempts)
+
+
+@pytest.mark.parametrize("confirmation", ["no_tie", "different_second", "same_second", "one_off"])
+def test_listing_confirmation_requires_same_normalized_boundary_timestamps(confirmation: str) -> None:
+    boundary = END + timedelta(minutes=3, milliseconds=250)
+    younger = listing_rows("young", 18, END + timedelta(minutes=5), step_seconds=-1)
+    tied = listing_rows("tie", 3, boundary)
+    inside = listing_rows("inside", 20, START + timedelta(minutes=1), step_seconds=-1)
+    old = listing_rows("old", 1, START - timedelta(seconds=1))
+    first = ((*younger, *tied[:2]), (tied[0], *inside[:-1]), old)
+    if confirmation in {"no_tie", "one_off"}:
+        confirmed = (first[0], (tied[-1], *inside[:-1]), old)
+    else:
+        shift = timedelta(milliseconds=500) if confirmation == "same_second" else timedelta(seconds=1)
+        shifted = tuple(replace(row, created_at=boundary + shift) for row in tied)
+        confirmed = ((*younger, *shifted[:2]), (shifted[0], *inside[:-1]), old)
+    market = Market()
+    attempts = 5
+    market.listing_responses.extend((*first, *confirmed) * (1 if confirmation == "one_off" else attempts))
+    if confirmation == "one_off":
+        market.listing_responses.extend((*confirmed[:2], (inside[-1], *old)))
+    market.listing_date_ages.extend([timedelta()] * len(market.listing_responses))
+    window = CohortWindow(START, END, END, forward=True)
+
+    built = run(Source(()), market, window)
+
+    listing = built.report.listing
+    if confirmation == "same_second":
+        assert listing.gaps == ()
+        assert listing.tolerated_boundary_ties == 1
+        assert market.listing_requests == [1, 2, 3] * 2
+        assert market.sleeps == []
+    elif confirmation == "one_off":
+        assert listing.gaps == ()
+        assert set(listing.coingecko_only) == {row.address for row in inside}
+        assert market.listing_requests == [1, 2, 3] * 3
+        assert market.sleeps == [65.0]
+    else:
+        assert listing.gaps == (f"[{START.isoformat()}, {END.isoformat()}): listing_unconfirmed_tie",)
+        assert listing.slice_retries == attempts - 1
+        assert market.listing_requests == [1, 2, 3] * (2 * attempts)
+
+
+def test_listing_confirmation_rejects_non_tolerated_overlap() -> None:
+    market = OffsetMarket(
+        (
+            *listing_rows("young", 18, END + timedelta(minutes=5, seconds=1), step_seconds=1),
+            *listing_rows("tie", 3, END + timedelta(minutes=3)),
+            *listing_rows("old", 1, START - timedelta(seconds=1)),
+        )
+    )
+    market.unstable_confirmation = True
+
+    built = run(Source(()), market)
+
+    assert built.cohort is None
+    assert built.report.listing.gaps == (f"[{START.isoformat()}, {END.isoformat()}): listing_page_overlap",)
+    assert market.listing_requests == [1, 2, 1, 2] * 5
+
+
+def test_listing_registration_second_tie_is_outside_forward_slice_at_age_min_zero() -> None:
+    # Put the out-of-window registration second at offset 20, below the in-window rows.
+    inside = listing_rows("inside", 18, START + timedelta(seconds=1), step_seconds=1)
+    tied = listing_rows("tie", 3, START + timedelta(milliseconds=500))
+    old = listing_rows("old", 1, START - timedelta(seconds=1))
+    market = OffsetMarket((*inside, *tied, *old))
+    market.now = END + timedelta(minutes=1)
+    window = CohortWindow(START, END, END, forward=True)
+
+    built = run(Source(()), market, window)
+
+    assert built.report.listing.gaps == ()
+    assert built.report.listing.tolerated_boundary_ties == 1
+    assert set(built.report.listing.coingecko_only) == {row.address for row in inside}
+    assert market.listing_requests == [1, 2] * 2
+    assert {age_min for age_min, _ in market.listing_ages} == {0}
+
+
+def test_listing_retries_in_slice_tie_with_a_wider_young_side() -> None:
+    market = Market()
+    first, second = ref("first"), ref("second")
+    market.listing_responses.extend([(first,), (first, second), (first, second), ()])
+
+    built = run(Source(("first", "second")), market)
+
+    assert built.cohort is not None
+    assert built.report.listing.gaps == built.report.listing.chain_only == ()
+    assert built.report.listing.slice_retries == 1
+    assert built.report.listing.tolerated_boundary_ties == 0
+    assert market.listing_requests == [1, 2, 1, 2]
+    # The retry delay crosses 25 hours since START, so the existing old-side bound also advances.
+    assert market.listing_ages == [(24, 26), (24, 26), (23, 27), (23, 27)]
+
+
+@pytest.mark.parametrize("overlap", ["within_page", "off_boundary", "changed_timestamp"])
+def test_other_overhang_duplicates_still_block_listing_coverage(overlap: str) -> None:
+    market = Market()
+    overhang = END + timedelta(minutes=3)
+    repeated = replace(ref("repeat"), created_at=overhang)
+    older = replace(ref("older"), created_at=overhang - timedelta(seconds=1))
+    if overlap == "within_page":
+        market.listing_pages = {1: (repeated, repeated)}
+    elif overlap == "off_boundary":
+        market.listing_pages = {1: (repeated, older), 2: (repeated,)}
+    else:
+        market.listing_pages = {1: (repeated, older), 2: (replace(repeated, created_at=older.created_at),)}
+
+    built = run(Source(()), market)
+
+    assert built.cohort is None
+    assert built.report.listing.gaps == (f"[{START.isoformat()}, {END.isoformat()}): listing_page_overlap",)
+    assert built.report.listing.tolerated_boundary_ties == 0
+    assert {age for age, _ in market.listing_ages} == {24}
 
 
 def test_listing_page_cap_is_a_gap_without_retries(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1108,6 +1650,7 @@ def test_concurrent_candles_keep_fingerprint_and_report_progress(monkeypatch: py
             currency: CandleCurrency = "usd",
             expected_pair: tuple[str, str] | None = None,
             required_close: datetime | None = None,
+            fresh: bool = False,
         ) -> tuple[Candle, ...]:
             self.active += 1
             self.peak = max(self.peak, self.active)
@@ -1125,6 +1668,7 @@ def test_concurrent_candles_keep_fingerprint_and_report_progress(monkeypatch: py
                     currency=currency,
                     expected_pair=expected_pair,
                     required_close=required_close,
+                    fresh=fresh,
                 )
             finally:
                 self.active -= 1

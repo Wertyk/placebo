@@ -365,6 +365,9 @@ Powered by [CoinGecko](https://www.coingecko.com/en/api) · On-chain data provid
 - Cohort completeness depends on the current Pump withdraw authority, any supplied historical authorities and
   the listing cross-check. The builder does not automatically detect authority rotation.
   [S2](SEMANTICS_v1.md#s2-common-observation-cutoff-missing-bars-and-the-migration-census)
+- As a disclosed deviation from SEMANTICS_v1 S2, the cohort can exclude a migration after fresh post-cutoff HTTP 404
+  responses from both CoinGecko's candle and pool lookups, provided no candle page succeeded and no canonical listing
+  contradicts the exclusion. The build is incomplete if exclusions exceed 1% of the migration census.
 - After the 24-hour archive expires, the run cannot be repeated byte for byte. The two published historical
   results have source snapshots. [Published result provenance](registry/README.md#source-of-the-published-results)
 - Placebo is a research tool. It does not provide financial advice.

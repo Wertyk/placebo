@@ -40,6 +40,7 @@ from placebo.application.use_cases.run_strategy import (
     run_strategy,
     unjournaled_run_provenance,
 )
+from placebo.application.use_cases.scan_migrations import ScanProgress
 from placebo.domain.cohort.model import Cohort
 from placebo.domain.errors import UpstreamError
 from placebo.domain.market.models import ApiUsageSnapshot
@@ -200,6 +201,7 @@ async def run_cohort_build(  # noqa: PLR0913
     additional_authorities: tuple[str, ...] = (),
     candle_concurrency: int = 1,
     progress: CandleProgress | None = None,
+    scan_progress: ScanProgress | None = None,
     daily_refresh: bool = False,
 ) -> CohortBuild:
     started = monotonic()
@@ -219,6 +221,7 @@ async def run_cohort_build(  # noqa: PLR0913
                     check_archive_size=check_projected_archive_size if window.forward or daily_refresh else None,
                     candle_concurrency=candle_concurrency,
                     progress=progress,
+                    scan_progress=scan_progress,
                     attempt_counter=lambda: market.task_attempts,
                     endpoint_attempts=attempts,
                     include_wallet_mints=daily_refresh,

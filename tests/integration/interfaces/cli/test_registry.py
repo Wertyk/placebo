@@ -4,6 +4,7 @@ import subprocess
 import sys
 from base64 import b64decode
 from dataclasses import asdict, replace
+from functools import partial
 from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path
@@ -26,6 +27,7 @@ from placebo.domain.journal.chain import append_entry
 from placebo.domain.registry.payload import MEMO_PROGRAM_ADDRESS, REGISTRY_ADDRESS, RegistrationPayload, memo_text
 from placebo.domain.registry.record import RegistrationRecord, verify_registration
 from placebo.domain.spec.canonical import spec_sha256
+from placebo.infrastructure.solana.rpc import SolanaRpc
 from placebo.interfaces.cli.main import app
 from placebo.interfaces.http.app import create_app
 from placebo.interfaces.http.routers import registry as legacy_registry
@@ -557,15 +559,21 @@ def test_medium_submission_requires_a_matching_receipt_and_reports_the_local_sig
     rpc: RegistryRpcMock, tmp_path: Path, payload: RegistrationPayload, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     configure_signer(monkeypatch, tmp_path)
+    expected_submissions = 1
     if failure == "lost-response":
         rpc.lose_send_response = True
+        retries = 2
+        monkeypatch.setattr(bootstrap, "SolanaRpc", partial(SolanaRpc, max_retries=retries, sleep=lambda _: None))
+        expected_submissions += retries
     else:
         rpc.send_receipt = "pending" if failure == "pending" else str(Signature.new_unique())
 
     result = CliRunner().invoke(app, SEND)
     assert result.exit_code != 0
-    (tx,) = rpc.transactions
-    assert f"submission uncertain for local signature {tx.signatures[0]}" in result.stderr
+    assert rpc.methods.count("sendTransaction") == len(rpc.transactions) == expected_submissions
+    first = rpc.transactions[0]
+    assert all(bytes(tx) == bytes(first) for tx in rpc.transactions)
+    assert f"submission uncertain for local signature {first.signatures[0]}" in result.stderr
     assert "signature=" not in result.stdout
     assert (tmp_path / "registry" / "batch-1.json").read_bytes() == payload.canonical_bytes()
 

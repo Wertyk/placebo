@@ -166,6 +166,12 @@
               <p><span class="chip" x-text="detail.forward.badge"></span>
                 Report time <span x-text="detail.forward.reportDate"></span></p>
               <p x-text="detail.forward.evaluator"></p>
+              <template x-if="detail.forward.exclusion">
+                <details>
+                  <summary x-text="detail.forward.exclusion"></summary>
+                  <p x-text="detail.forward.excludedPoolIds"></p>
+                </details>
+              </template>
               <div class="table-scroll" tabindex="0" aria-label="Forward strategy results">
                 <table>
                   <thead>

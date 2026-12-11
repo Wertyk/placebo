@@ -176,6 +176,20 @@ def test_window_pages_through_boundary_slot_and_reports_gaps() -> None:
     assert result.duplicate_pools == 1
 
 
+def test_migration_scan_reports_progress_before_finishing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("placebo.application.use_cases.scan_migrations._SCAN_PROGRESS_INTERVAL", 3)
+    source = Source()
+    updates: list[tuple[datetime | None, int]] = []
+    result = scan_migrations(source, at(10), at(20), progress=lambda time, calls: updates.append((time, calls)))
+
+    minimum_updates = 3
+    assert len(updates) >= minimum_updates
+    assert updates[-1] == (at(9), result.rpc_calls)
+    assert updates[0][1] < result.rpc_calls
+    assert [calls for _, calls in updates] == sorted({calls for _, calls in updates})
+    assert at(10) in (time for time, _ in updates)
+
+
 @pytest.mark.parametrize("reverse", [True, False])
 def test_slot_time_from_sibling_body_is_independent_of_order(reverse: bool) -> None:
     class SameSlot(Source):

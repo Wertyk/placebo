@@ -32,10 +32,16 @@ export function forwardResultView(result, verified, evaluatorCode) {
   if (!verified || !result) return null;
   const provisional = result.status === "provisional";
   const trials = count(result.n_trials);
+  const excluded = result.cohort?.coingecko_unindexed_pool_count ?? 0;
+  const census = excluded ? result.cohort.pools_with_candles + result.cohort.no_trade_pools + excluded : 0;
   return {
     badge: provisional ? "Provisional" : "Final",
     provisional,
     reportDate: utc(result.report_at),
+    exclusion: excluded
+      ? `Excluded ${count(excluded)} of ${count(census)} migrations: not indexed by CoinGecko (deviation from SEMANTICS_v1 S2)`
+      : "",
+    excludedPoolIds: excluded ? result.cohort.coingecko_unindexed_pool_ids.join(", ") : "",
     evaluator: evaluatorCode === "verified"
       ? `Evaluator code: verified at ${result.provenance.git_sha}`
       : "Evaluator code: self-reported — commit not in this repository",

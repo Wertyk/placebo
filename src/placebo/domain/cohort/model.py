@@ -23,6 +23,11 @@ COHORT_ARRAY_FIELDS = (*_PRICE_FIELDS, "volume_usd", "tradeable", *_POOL_INT_FIE
 type CandleProvider = Literal["coingecko", "synthetic", "fixture"]
 
 
+def exceeds_unindexed_limit(unindexed_count: int, migration_count: int) -> bool:
+    """Apply the 1% limit without rounding down the exclusion percentage."""
+    return 100 * unindexed_count > migration_count
+
+
 def _validate_pool_ids(pool_ids: tuple[str, ...], field: str) -> None:
     if not isinstance(pool_ids, tuple) or any(type(pool_id) is not str or not pool_id for pool_id in pool_ids):
         raise ValueError(f"{field} must be a tuple of nonempty strings")
@@ -48,6 +53,7 @@ class Provenance:
     no_trade_pool_ids: tuple[str, ...] = ()
     # None denotes cohorts that did not record per-row snapshot certainty.
     snapshot_missing_pool_ids: tuple[str, ...] | None = None
+    coingecko_unindexed_pool_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         self._validate_source()
@@ -70,6 +76,11 @@ class Provenance:
         elif type(acquired) not in (int, float) or not math.isfinite(acquired) or acquired < 0:
             raise ValueError("acquired_at_unix must be a finite nonnegative Unix timestamp")
         _validate_pool_ids(self.no_trade_pool_ids, "no_trade_pool_ids")
+        unindexed = self.coingecko_unindexed_pool_ids
+        _validate_pool_ids(unindexed, "coingecko_unindexed_pool_ids")
+        if set(unindexed).intersection(self.no_trade_pool_ids):
+            raise ValueError("unindexed census IDs cannot also be no-trade census IDs")
+        object.__setattr__(self, "coingecko_unindexed_pool_ids", tuple(sorted(unindexed)))
         missing = self.snapshot_missing_pool_ids
         if missing is not None:
             _validate_pool_ids(missing, "snapshot_missing_pool_ids")
@@ -94,6 +105,10 @@ class Provenance:
     @property
     def no_trade_pool_count(self) -> int:
         return len(self.no_trade_pool_ids)
+
+    @property
+    def coingecko_unindexed_pool_count(self) -> int:
+        return len(self.coingecko_unindexed_pool_ids)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -188,6 +203,12 @@ class Cohort:
             raise ValueError("provenance must be a Provenance instance")
         if set(self.pool_ids).intersection(self.provenance.no_trade_pool_ids):
             raise ValueError("no-trade census IDs cannot also be candle rows")
+        if set(self.pool_ids).intersection(self.provenance.coingecko_unindexed_pool_ids):
+            raise ValueError("unindexed census IDs cannot also be candle rows")
+        excluded = self.provenance.coingecko_unindexed_pool_count
+        census = len(self.pool_ids) + len(self.provenance.no_trade_pool_ids) + excluded
+        if self.provenance.is_coingecko and exceeds_unindexed_limit(excluded, census):
+            raise ValueError("too_many_unindexed")
 
     def _validate_shapes_and_bounds(self) -> None:
         n_pools = len(self.pool_ids)
@@ -264,6 +285,9 @@ def compute_fingerprint(cohort: Cohort) -> str:
     }
     if cohort.provenance.snapshot_missing_pool_ids is not None:
         metadata["snapshot_missing_pool_ids"] = cohort.provenance.snapshot_missing_pool_ids
+    if cohort.provenance.coingecko_unindexed_pool_ids:
+        # Empty exclusions keep the fingerprint of archives saved before the census included them.
+        metadata["coingecko_unindexed_pool_ids"] = cohort.provenance.coingecko_unindexed_pool_ids
     encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
     digest = hashlib.sha256(len(encoded).to_bytes(8, "little"))
     digest.update(encoded)

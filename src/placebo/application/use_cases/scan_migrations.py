@@ -2,7 +2,7 @@
 
 from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from heapq import merge
@@ -17,6 +17,9 @@ from placebo.application.ports_onchain import (
     TransactionMigrations,
 )
 from placebo.domain.universe.migration import Migration
+
+_SCAN_PROGRESS_INTERVAL = 500
+type ScanProgress = Callable[[datetime | None, int], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +106,12 @@ class _AuthorityIndex:
 
 
 def scan_migrations(
-    source: MigrationSource, start: datetime, end: datetime, *, additional_authorities: tuple[str, ...] = ()
+    source: MigrationSource,
+    start: datetime,
+    end: datetime,
+    *,
+    additional_authorities: tuple[str, ...] = (),
+    progress: ScanProgress | None = None,
 ) -> MigrationScan:
     """Scan through the whole first slot below start and retain the earliest record per pool."""
     if start.utcoffset() != timedelta(0) or end.utcoffset() != timedelta(0) or start >= end:
@@ -111,6 +119,8 @@ def scan_migrations(
 
     calls_before = source.rpc_calls
     head = source.finalized_head()
+    scanned_to = head.block_time
+    next_progress = _SCAN_PROGRESS_INTERVAL
     authorities = tuple(dict.fromkeys((source.withdraw_authority(), *additional_authorities)))
     indices = {authority: _AuthorityIndex(authority) for authority in authorities}
     bounds = (start, end)
@@ -121,6 +131,10 @@ def scan_migrations(
     buffered: list[tuple[SignatureHit, ...]] = []
     inferred: list[tuple[SignatureHit, ...]] = []
     for _, group in groupby(signatures, _slot):
+        attempts = source.rpc_calls - calls_before
+        if progress is not None and attempts >= next_progress:
+            progress(scanned_to, attempts)
+            next_progress = attempts + _SCAN_PROGRESS_INTERVAL
         indexed = tuple((authority, hit) for authority, hit in group if not indices[authority].reached_start)
         if not indexed:
             continue
@@ -130,6 +144,8 @@ def scan_migrations(
             continue
         _flush_newer_slots(source, buffered, inferred, bounds, coverage)
         block_time = _scan_slot(source, hits, bounds, coverage)
+        if block_time is not None:
+            scanned_to = block_time
         if block_time is not None and block_time < start:
             for authority, _ in indexed:
                 indices[authority].reached_start = True
@@ -142,9 +158,12 @@ def scan_migrations(
         if not index.reached_start or coverage.conflicting_block_times or coverage.unconfirmed_boundary_slots:
             index.discard(source)
 
+    attempts = source.rpc_calls - calls_before
+    if progress is not None:
+        progress(scanned_to, attempts)
     return MigrationScan(
         tuple(sorted(coverage.pools.values(), key=lambda pool: (pool.slot, pool.pool_address))),
-        source.rpc_calls - calls_before,
+        attempts,
         coverage.null_transactions,
         coverage.missing_block_times,
         coverage.decode_failures,

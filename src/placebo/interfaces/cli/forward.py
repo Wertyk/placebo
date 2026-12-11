@@ -1,6 +1,7 @@
 """Evaluate and optionally publish a registered forward batch."""
 
 import asyncio
+from functools import partial
 from pathlib import Path
 from time import time
 from typing import Annotated
@@ -22,7 +23,14 @@ from placebo.application.use_cases.run_strategy import LoadedCohort
 from placebo.domain.registry.payload import RegistrationPayload
 from placebo.domain.semantics.version import PLACEBO_COLLISION_STATUS
 from placebo.domain.spec.model import StrategySpec
-from placebo.interfaces.cli.cohort import _print_attempts, _print_coverage
+from placebo.interfaces.cli.cohort import (
+    _candle_progress,
+    _print_attempts,
+    _print_coverage,
+    _print_excluded,
+    _print_listing_coverage,
+    _scan_progress,
+)
 from placebo.interfaces.cli.migrations import _utc_bound
 from placebo.interfaces.cli.run import _number, _terminal_text, _timestamp
 from placebo.interfaces.published_forward import publish_forward
@@ -58,18 +66,14 @@ def forward(  # noqa: PLR0913
         if publish and bootstrap.read_forward_build_info().dirty:
             raise ValueError("Cannot publish a forward result from a dirty checkout.")
 
-        def progress(done: int, total: int, attempts: int) -> None:
-            typer.echo(
-                f"Candles {done:,}/{total:,} pools | CoinGecko HTTP attempts={attempts:,}/{max_calls:,}", err=True
-            )
-
         async def acquire(window: CohortWindow) -> LoadedCohort:
             built = await bootstrap.run_cohort_build(
                 window,
                 max_calls=max_calls,
                 additional_authorities=tuple(authority or ()),
                 candle_concurrency=candle_concurrency,
-                progress=progress,
+                progress=partial(_candle_progress, max_calls=max_calls),
+                scan_progress=_scan_progress,
             )
             if built.report.scan.uncovered_authorities:
                 _print_coverage(window, built.report, max_calls)
@@ -78,6 +82,7 @@ def forward(  # noqa: PLR0913
             if built.cohort is None:
                 _print_coverage(window, built.report, max_calls)
                 raise ForwardCohortError("Forward cohort requires complete chain, candle and listing coverage.")
+            _print_listing_coverage(built.report.listing)
             _print_attempts(built.report, max_calls)
             typer.echo(f"Wrote {bootstrap.save_built_cohort(built.cohort)}")
             return bootstrap.describe_run_cohort(built.cohort)
@@ -132,6 +137,7 @@ def _print_result(result: ForwardResult) -> None:
         f"Cohort {cohort.fingerprint} | {cohort.pools_with_candles} pools with candles | "
         f"{cohort.no_trade_pools} no-trade pools"
     )
+    _print_excluded(cohort.coingecko_unindexed_pool_ids)
     typer.echo(f"Scanned withdraw authorities: {', '.join(map(_terminal_text, cohort.withdraw_authorities))}")
     typer.echo(f"CoinGecko endpoints used: {', '.join(cohort.coingecko_endpoints) or 'none'}")
     typer.echo(

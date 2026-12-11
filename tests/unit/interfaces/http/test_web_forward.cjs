@@ -46,6 +46,23 @@ test("final rows show verdicts and only verified publications render", async () 
   assert.equal(forwardResultView(final, true).rows[0].verdict, final.specs[0].verdict.text);
 });
 
+test("forward results disclose unindexed exclusions with the census size and pool IDs", async () => {
+  const { forwardResultView } = await registry;
+  assert.equal(forwardResultView(fixture, true).exclusion, "");
+  const cohort = {
+    pools_with_candles: 194,
+    no_trade_pools: 4,
+    coingecko_unindexed_pool_count: 2,
+    coingecko_unindexed_pool_ids: ["first-address", "second-address"],
+  };
+  const view = forwardResultView({ ...fixture, cohort }, true);
+  assert.equal(view.exclusion, "Excluded 2 of 200 migrations: not indexed by CoinGecko (deviation from SEMANTICS_v1 S2)");
+  assert.equal(view.excludedPoolIds, "first-address, second-address");
+
+  const noExclusions = { ...cohort, coingecko_unindexed_pool_count: 0, coingecko_unindexed_pool_ids: [] };
+  assert.equal(forwardResultView({ ...fixture, cohort: noExclusions }, true).exclusion, "");
+});
+
 test("failed browser spec hashes hide the forward publication", async () => {
   const { readFileSync } = require("node:fs");
   const { webcrypto, createHash } = require("node:crypto");
