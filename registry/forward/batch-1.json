@@ -1,10 +1,10 @@
 {
-  "as_of": 1797027600,
+  "as_of": 1797145500,
   "batch": "batch-1",
   "cohort": {
     "builder": {
       "dirty": false,
-      "git_sha": "01121d507ea5b50a03211dc9b2b7255dc05968e1",
+      "git_sha": "28c8334bfbefea4bc57feeacc33e96cb853410e1",
       "source_sha256": "9b63e3fa92ee57b1a84fc557d04e5a9735dddbb45af40c0ad85261ae29a7147e"
     },
     "candle_provider": "coingecko",
@@ -18,25 +18,25 @@
     "coingecko_unindexed_pool_ids": [
       "7zkZuuZQbvmtkav2ep96wkYdvo7bJttRnHPGXVcCiWiw"
     ],
-    "evaluation_fingerprint": "dad3f94e2c8ab49d83042af808e3702c3b57b38704f2ece2042a66ef6f85899d",
-    "fingerprint": "1b1e63109eb2fcad4312577e41b52e52d2f4e8ab15e2943dbe0ce8a88ce6a64e",
-    "migration_end_unix": 1797027600,
+    "evaluation_fingerprint": "14e9b83479fa298396e6244ebe7abbe1ff2e2e67775219fcf8419f8b8eaf386d",
+    "fingerprint": "0ab021948f58d607f0493e418d1debe361ab128e0a3265ba57b686efbf631881",
+    "migration_end_unix": 1797120000,
     "migration_start_unix": 1796302946,
     "no_trade_pools": 0,
-    "pools_with_candles": 5343,
+    "pools_with_candles": 6186,
     "t0_unix": 1796302800,
     "uncovered_authorities": [],
     "withdraw_authorities": [
       "39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg"
     ]
   },
-  "cutoff_unix": 1797027600,
+  "cutoff_unix": 1797120000,
   "kind": "placebo/forward",
   "n_trials": 4,
   "payload_sha256": "1bc09db8adf7fe97d96697e368d5ef8fea945bd722cf1342a04c425c7615de93",
   "provenance": {
     "dirty": false,
-    "git_sha": "01121d507ea5b50a03211dc9b2b7255dc05968e1",
+    "git_sha": "28c8334bfbefea4bc57feeacc33e96cb853410e1",
     "semantics": {
       "canonicalizer_sha256": "8bcfa878f8f536bbf868017982d38cdfec825fe6ae369b5ba1b245e8d1ab127e",
       "reference_sha256": "4fbc34732e00d6c1e77b8026c5c0ed503fec11398dc28bf49db08b21d7fdd17d",
@@ -56,95 +56,131 @@
   "report_at": 1797120000,
   "specs": [
     {
-      "adjusted_p_value": 0.4754961831222141,
-      "collision_rate": 0.006845857110248802,
-      "collisions": 299917,
+      "adjusted_p_value": 0.6442086778426679,
+      "collision_rate": 0.006679175578456154,
+      "collisions": 343510,
       "counts": {
-        "attempts": 4381,
-        "censored": 710,
-        "decisions": 5091,
-        "filled": 2320,
-        "slippage_rejected": 2051,
-        "unfilled": 10,
-        "written_off": 191
+        "attempts": 5143,
+        "censored": 755,
+        "decisions": 5898,
+        "filled": 2683,
+        "slippage_rejected": 2440,
+        "unfilled": 20,
+        "written_off": 244
       },
-      "fallback_attempts": 0,
-      "fallback_strata": [],
+      "fallback_attempts": 1,
+      "fallback_strata": [
+        {
+          "age": 264,
+          "attempts": 1,
+          "launch_bucket": 30,
+          "population_size": 17,
+          "tercile_sizes": [
+            6,
+            6,
+            5
+          ]
+        }
+      ],
       "low_trades": false,
       "name": "grad-dip-buy",
-      "p_value": 0.148985101489851,
-      "realistic_mean_net_return": -0.12289242831528228,
+      "p_value": 0.22767723227677233,
+      "realistic_mean_net_return": -0.12238654886203335,
       "reason": null,
-      "sidak_fraction_of_notional": 0.012113845702374794,
+      "sidak_fraction_of_notional": 0.010906032330364792,
       "spec_sha256": "3655781e437d27d15d27025ef76018638a592df6e071c367b6f3729f6f2ccb30",
       "status": "ok",
-      "t_obs": -0.12289242831528228,
+      "t_obs": -0.12238654886203335,
       "unreliable": false,
-      "verdict": null
+      "verdict": {
+        "reason": null,
+        "status": "indistinguishable_from_luck",
+        "text": "The result is indistinguishable from luck at 5% after the \u0160id\u00e1k adjustment."
+      }
     },
     {
-      "adjusted_p_value": 0.9640433743777278,
-      "collision_rate": 8.99218071242398e-06,
-      "collisions": 207,
+      "adjusted_p_value": 0.985920630852415,
+      "collision_rate": 8.618127786032689e-06,
+      "collisions": 232,
       "counts": {
-        "attempts": 2302,
-        "censored": 375,
-        "decisions": 2677,
-        "filled": 1640,
-        "slippage_rejected": 598,
-        "unfilled": 64,
-        "written_off": 116
+        "attempts": 2692,
+        "censored": 412,
+        "decisions": 3104,
+        "filled": 1910,
+        "slippage_rejected": 752,
+        "unfilled": 30,
+        "written_off": 142
       },
-      "fallback_attempts": 0,
-      "fallback_strata": [],
+      "fallback_attempts": 1,
+      "fallback_strata": [
+        {
+          "age": 49,
+          "attempts": 1,
+          "launch_bucket": 33,
+          "population_size": 24,
+          "tercile_sizes": [
+            8,
+            8,
+            8
+          ]
+        }
+      ],
       "low_trades": false,
       "name": "grad-vol-spike",
-      "p_value": 0.5645435456454354,
-      "realistic_mean_net_return": -0.15303002466244833,
+      "p_value": 0.6555344465553444,
+      "realistic_mean_net_return": -0.1498666888102283,
       "reason": null,
-      "sidak_fraction_of_notional": 0.021995814973732642,
+      "sidak_fraction_of_notional": 0.021292975271828444,
       "spec_sha256": "5c98b00f16a8ba735f7a61e1b803206815e0c193e0e33fafed0da53b33a708c8",
       "status": "ok",
-      "t_obs": -0.15303002466244833,
+      "t_obs": -0.1498666888102283,
       "unreliable": false,
-      "verdict": null
+      "verdict": {
+        "reason": null,
+        "status": "indistinguishable_from_luck",
+        "text": "The result is indistinguishable from luck at 5% after the \u0160id\u00e1k adjustment."
+      }
     },
     {
       "adjusted_p_value": 1.0,
       "collision_rate": 0.0,
       "collisions": 0,
       "counts": {
-        "attempts": 4592,
-        "censored": 736,
-        "decisions": 5328,
-        "filled": 2502,
-        "slippage_rejected": 2085,
-        "unfilled": 5,
-        "written_off": 142
+        "attempts": 5381,
+        "censored": 784,
+        "decisions": 6165,
+        "filled": 2894,
+        "slippage_rejected": 2473,
+        "unfilled": 14,
+        "written_off": 187
       },
       "fallback_attempts": 0,
       "fallback_strata": [],
       "low_trades": false,
       "name": "grad-age-6-control",
       "p_value": 1.0,
-      "realistic_mean_net_return": -0.13043184934917976,
+      "realistic_mean_net_return": -0.13037901134487268,
       "reason": null,
       "sidak_fraction_of_notional": null,
       "spec_sha256": "9a66302002b6076dcb483a6026ae4aa459cba7374a14999d58e6307bf8a03e00",
       "status": "ok",
-      "t_obs": -0.13043184934917976,
+      "t_obs": -0.13037901134487268,
       "unreliable": false,
-      "verdict": null
+      "verdict": {
+        "reason": "The placebo distribution has no spread.",
+        "status": "inconclusive",
+        "text": "Inconclusive. The placebo distribution has no spread."
+      }
     },
     {
-      "adjusted_p_value": 0.9972414253300239,
+      "adjusted_p_value": 0.9992926373329193,
       "collision_rate": 0.0,
       "collisions": 0,
       "counts": {
-        "attempts": 1134,
-        "censored": 156,
-        "decisions": 1290,
-        "filled": 1132,
+        "attempts": 1300,
+        "censored": 165,
+        "decisions": 1465,
+        "filled": 1298,
         "slippage_rejected": 2,
         "unfilled": 0,
         "written_off": 0
@@ -153,18 +189,22 @@
       "fallback_strata": [],
       "low_trades": false,
       "name": "grad-launch-momentum",
-      "p_value": 0.7708229177082292,
-      "realistic_mean_net_return": -0.2339926293724172,
+      "p_value": 0.8369163083691631,
+      "realistic_mean_net_return": -0.23878057963539714,
       "reason": null,
-      "sidak_fraction_of_notional": 0.054274054871944984,
+      "sidak_fraction_of_notional": 0.05162404669032528,
       "spec_sha256": "c8d08b5c38cff46f7b4baefd109fce9efa94a9324124e5595ae93f4f30eb33f9",
       "status": "ok",
-      "t_obs": -0.2339926293724172,
+      "t_obs": -0.23878057963539714,
       "unreliable": false,
-      "verdict": null
+      "verdict": {
+        "reason": null,
+        "status": "indistinguishable_from_luck",
+        "text": "The result is indistinguishable from luck at 5% after the \u0160id\u00e1k adjustment."
+      }
     }
   ],
-  "status": "provisional",
+  "status": "final",
   "t_end": 1797120000,
   "version": 2
 }

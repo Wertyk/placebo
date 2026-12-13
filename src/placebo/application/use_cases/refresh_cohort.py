@@ -13,7 +13,7 @@ from placebo.domain.cohort.model import BAR_SECONDS, COINGECKO_COHORT_MAX_AGE_SE
 from placebo.domain.errors import PlaceboError
 
 _LOG = logging.getLogger(__name__)
-PURGE_INTERVAL_SECONDS = 3600
+PURGE_INTERVAL_SECONDS = 300
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,14 +192,15 @@ def purge_expired(purge: Callable[[], tuple[int, int]]) -> bool:
     except (OSError, ValueError) as error:
         _LOG.warning("Expired market-data purge failed (%s)", type(error).__name__)
         return False
-    _LOG.info("Expired market-data purge: archives=%d, responses=%d", archives, responses)
+    level = logging.INFO if archives or responses else logging.DEBUG
+    _LOG.log(level, "Expired market-data purge: archives=%d, responses=%d", archives, responses)
     return True
 
 
-def purge_hourly(
+def purge_periodically(
     purge: Callable[[], tuple[int, int]], wait_until_stopped: Callable[[float], bool], *, clock: Callable[[], float]
 ) -> None:
-    """Run hourly from startup, even during a build."""
+    """Run on startup and every five minutes, even during a build."""
     while True:
         next_purge = clock() + PURGE_INTERVAL_SECONDS
         purge_expired(purge)

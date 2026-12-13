@@ -1,4 +1,5 @@
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, flock
@@ -11,7 +12,7 @@ from typer.testing import CliRunner
 
 from placebo import bootstrap
 from placebo.application.use_cases.build_cohort import CohortWindow
-from placebo.application.use_cases.refresh_cohort import PURGE_INTERVAL_SECONDS, RefreshPolicy
+from placebo.application.use_cases.refresh_cohort import RefreshPolicy
 from placebo.domain.market.models import ApiUsageSnapshot
 from placebo.interfaces.cli.main import app
 
@@ -19,7 +20,7 @@ POLICY = RefreshPolicy()
 
 
 @pytest.mark.parametrize("setting", ["PLACEBO_COHORT_REFRESH_AFTER_SECONDS", "COINGECKO_RPM"])
-def test_invalid_build_settings_keep_hourly_housekeeping(
+def test_invalid_build_settings_keep_five_minute_housekeeping(
     setting: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("PLACEBO_CACHE_DIR", str(tmp_path))
@@ -48,11 +49,48 @@ def test_invalid_build_settings_keep_hourly_housekeeping(
     monkeypatch.setattr(bootstrap, "Event", lambda: stop)
     assert bootstrap.run_cohort_refresh(once=False)
     assert purges == [tmp_path, tmp_path]
-    assert waits == [PURGE_INTERVAL_SECONDS, PURGE_INTERVAL_SECONDS]
+    assert waits == [300, 300]
     assert "Cohort builds disabled" in caplog.text
     status = json.loads((tmp_path / "cohort-refresh-status.json").read_text())
     assert status["status"] == "disabled"
     assert setting in status["reason"]
+
+
+@pytest.mark.parametrize(
+    ("market_case", "solana_case"),
+    [
+        pytest.param(((0, 0), logging.DEBUG), (0, logging.DEBUG), id="empty"),
+        pytest.param(((1, 0), logging.INFO), (0, logging.DEBUG), id="archives"),
+        pytest.param(((0, 2), logging.INFO), (0, logging.DEBUG), id="responses"),
+        pytest.param(((0, 0), logging.DEBUG), (3, logging.INFO), id="solana"),
+    ],
+)
+def test_purge_logs_at_info_only_when_entries_are_removed(
+    market_case: tuple[tuple[int, int], int],
+    solana_case: tuple[int, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    market_counts, market_level = market_case
+    solana_count, solana_level = solana_case
+    monkeypatch.setenv("PLACEBO_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("COINGECKO_CACHE_MODE", "replay")
+    monkeypatch.setattr(bootstrap, "purge_market_cache", lambda _directory: market_counts)
+    monkeypatch.setattr(bootstrap, "prune_solana_cache", lambda _directory, **_kwargs: solana_count)
+
+    with caplog.at_level(logging.DEBUG):
+        assert bootstrap.run_cohort_refresh(once=True)
+
+    archives, responses = market_counts
+    assert [
+        (level, message)
+        for _, level, message in caplog.record_tuples
+        if message.startswith(("Solana cache purge:", "Expired market-data purge:"))
+    ] == [
+        (solana_level, f"Solana cache purge: entries={solana_count}"),
+        (market_level, f"Expired market-data purge: archives={archives}, responses={responses}"),
+    ]
 
 
 class SimulatedCrash(BaseException):

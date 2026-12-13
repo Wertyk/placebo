@@ -11,11 +11,10 @@ from placebo.application.use_cases.build_cohort import (
     ListingCoverage,
 )
 from placebo.application.use_cases.refresh_cohort import (
-    PURGE_INTERVAL_SECONDS,
     RefreshBudget,
     RefreshPolicy,
     RefreshStatus,
-    purge_hourly,
+    purge_periodically,
     refresh_cohort,
 )
 from placebo.application.use_cases.scan_migrations import MigrationScan
@@ -174,7 +173,7 @@ def test_a_successful_23_hour_50_minute_build_checks_again_immediately() -> None
     assert ports.origins == [NOW.timestamp()]
 
 
-def test_purge_runs_at_startup_and_hourly_even_after_a_failure() -> None:
+def test_purge_runs_at_startup_and_every_five_minutes_even_after_a_failure() -> None:
     now = 0.0
     purges: list[float] = []
 
@@ -191,9 +190,9 @@ def test_purge_runs_at_startup_and_hourly_even_after_a_failure() -> None:
 
     def wait(seconds: float) -> bool:
         nonlocal now
-        now_at_stop = 3 * PURGE_INTERVAL_SECONDS
+        now_at_stop = 900
         now += seconds
         return now >= now_at_stop
 
-    purge_hourly(purge, wait, clock=clock)
-    assert purges == [0, PURGE_INTERVAL_SECONDS, 2 * PURGE_INTERVAL_SECONDS]
+    purge_periodically(purge, wait, clock=clock)
+    assert purges == [0, 300, 600]

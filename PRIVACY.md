@@ -64,7 +64,8 @@ Uvicorn access logs are disabled. The app can log error types and warnings about
 diagnostics. The cohort refresher logs counts, timing and outcome summaries.
 
 Fly reports that the volume storing the market-data cache is encrypted at rest. The operator purges expired
-data hourly. The cache contains public market data and cohort archives. Scheduled volume snapshots are disabled.
+data every five minutes. The cache contains public market data and cohort archives. Scheduled volume snapshots
+are disabled.
 
 ## Browser storage
 

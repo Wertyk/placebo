@@ -1,10 +1,10 @@
 {
-  "as_of": 1797030900,
+  "as_of": 1797152700,
   "batch": "batch-2",
   "cohort": {
     "builder": {
       "dirty": false,
-      "git_sha": "01121d507ea5b50a03211dc9b2b7255dc05968e1",
+      "git_sha": "28c8334bfbefea4bc57feeacc33e96cb853410e1",
       "source_sha256": "9b63e3fa92ee57b1a84fc557d04e5a9735dddbb45af40c0ad85261ae29a7147e"
     },
     "candle_provider": "coingecko",
@@ -18,25 +18,25 @@
     "coingecko_unindexed_pool_ids": [
       "7zkZuuZQbvmtkav2ep96wkYdvo7bJttRnHPGXVcCiWiw"
     ],
-    "evaluation_fingerprint": "dc0dc7fbed4fe195a60b96d7992582b928bfb923bb8106b15a0693445d9a8512",
-    "fingerprint": "3cb9408530bb55eae86989a5588c039bf20ee5f6e2af77091bfc115d281397d3",
-    "migration_end_unix": 1797030900,
+    "evaluation_fingerprint": "9f35a20e541487fcf4674479100da535d686c07a38a8b39b1ac1f76edf7af8f4",
+    "fingerprint": "e53b6417c6f932566ebcf717fa0aa3c53a66cc29a9e670aa8e50cda6b6201c48",
+    "migration_end_unix": 1797120000,
     "migration_start_unix": 1796382016,
     "no_trade_pools": 0,
-    "pools_with_candles": 4700,
+    "pools_with_candles": 5508,
     "t0_unix": 1796382000,
     "uncovered_authorities": [],
     "withdraw_authorities": [
       "39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg"
     ]
   },
-  "cutoff_unix": 1797030900,
+  "cutoff_unix": 1797120000,
   "kind": "placebo/forward",
   "n_trials": 54,
   "payload_sha256": "6dce9c2b9ddd5f73ae478e5ae95d71b828572bc19a5ddbb971bc78bf12ac9a60",
   "provenance": {
     "dirty": false,
-    "git_sha": "01121d507ea5b50a03211dc9b2b7255dc05968e1",
+    "git_sha": "28c8334bfbefea4bc57feeacc33e96cb853410e1",
     "semantics": {
       "canonicalizer_sha256": "8bcfa878f8f536bbf868017982d38cdfec825fe6ae369b5ba1b245e8d1ab127e",
       "reference_sha256": "4fbc34732e00d6c1e77b8026c5c0ed503fec11398dc28bf49db08b21d7fdd17d",
@@ -57,33 +57,60 @@
   "specs": [
     {
       "adjusted_p_value": 1.0,
-      "collision_rate": 2.7341772151898735e-06,
-      "collisions": 54,
+      "collision_rate": 1.294777729823047e-07,
+      "collisions": 3,
       "counts": {
-        "attempts": 1975,
-        "censored": 74,
-        "decisions": 2049,
-        "filled": 1340,
-        "slippage_rejected": 538,
-        "unfilled": 97,
-        "written_off": 79
+        "attempts": 2317,
+        "censored": 95,
+        "decisions": 2412,
+        "filled": 1553,
+        "slippage_rejected": 717,
+        "unfilled": 47,
+        "written_off": 98
       },
-      "fallback_attempts": 0,
-      "fallback_strata": [],
+      "fallback_attempts": 2,
+      "fallback_strata": [
+        {
+          "age": 69,
+          "attempts": 1,
+          "launch_bucket": 32,
+          "population_size": 17,
+          "tercile_sizes": [
+            6,
+            6,
+            5
+          ]
+        },
+        {
+          "age": 70,
+          "attempts": 1,
+          "launch_bucket": 32,
+          "population_size": 17,
+          "tercile_sizes": [
+            6,
+            6,
+            5
+          ]
+        }
+      ],
       "low_trades": false,
       "name": "b2-spike-v100000-tp10000-sl4000-h72",
-      "p_value": 0.7884211578842116,
-      "realistic_mean_net_return": -0.1165553710553812,
+      "p_value": 0.8961103889611038,
+      "realistic_mean_net_return": -0.11233680591954315,
       "reason": null,
-      "sidak_fraction_of_notional": 0.027372496116310322,
+      "sidak_fraction_of_notional": 0.02603415984763659,
       "spec_sha256": "041c9fc619ad58fb17455f8952d12c5ae9b825e11d5723cb174b280798d14e40",
       "status": "ok",
-      "t_obs": -0.1165553710553812,
+      "t_obs": -0.11233680591954315,
       "unreliable": false,
-      "verdict": null
+      "verdict": {
+        "reason": null,
+        "status": "indistinguishable_from_luck",
+        "text": "The result is indistinguishable from luck at 5% after the \u0160id\u00e1k adjustment."
+      }
     }
   ],
-  "status": "provisional",
+  "status": "final",
   "t_end": 1797120000,
   "version": 2
 }

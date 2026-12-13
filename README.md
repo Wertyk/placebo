@@ -117,8 +117,8 @@ and pauses paid checks at the reserve until the next UTC calendar month. Run
 check the schedule immediately after the reset. A complete build publishes alongside the previous archive and
 schedules its next check from acquisition time. Failures wait for the retry interval.
 
-Housekeeping purges expired market data and prunes the reconstructible Solana cache on startup and hourly, even
-when builds are disabled. The container keeps the cache in `/data/cache`. Run
+Housekeeping purges expired market data and prunes the reconstructible Solana cache on startup and every five minutes,
+even when builds are disabled. The container keeps the cache in `/data/cache`. Run
 `uv run placebo cohort refresh --once` for one purge and scheduled check. It exits nonzero if the purge or an
 attempted refresh fails. The current refresh state is available in `/api/status`.
 
@@ -187,7 +187,7 @@ including retries. The historical build defaults to 400 attempts. CoinGecko resp
 `.cache/coingecko.sqlite3`, with an effective read TTL capped at 23 hours from response origin. CoinGecko cohort
 archives expire by 24 hours from their earliest source origin. CoinGecko data older than 24 hours is never used.
 The next applicable cache operation deletes expired data, or you can run `uv run placebo cache purge`. The
-container purges hourly so idle caches are cleaned too. Keep persistent caches on an encrypted volume.
+container purges every five minutes so idle caches are cleaned too. Keep persistent caches on an encrypted volume.
 [S2 cache rule](SEMANTICS_v1.md#s2-common-observation-cutoff-missing-bars-and-the-migration-census)
 
 If CoinGecko API access terminates, stop processes writing to the cache and promptly run
@@ -341,6 +341,21 @@ Powered by [CoinGecko](https://www.coingecko.com/en/api) · On-chain data provid
   as their report time. We commit to publishing every completed forward evaluation of a registered batch in
   `registry/forward/`, whatever the verdict.
   [Registry and report dates](registry/README.md)
+- **Forward results (final).** Both batches were evaluated through the registered cutoff, 2026-12-13 00:00 UTC, on
+  pools that migrated after each registration block. The evaluator ran from a clean checkout of this repository at
+  commit 28c8334. None of the strategies beat the placebo after the Šidák adjustment.
+  - `batch-1`, 6,186 pools with candles, N = 4: `grad-dip-buy` returned −12.24% net per attempt over 5,143
+    attempts (raw p = 0.228, adjusted p = 0.644). `grad-vol-spike` returned −14.99% over 2,692 attempts (raw
+    p = 0.656, adjusted p = 0.986). `grad-launch-momentum` returned −23.88% over 1,300 attempts (raw p = 0.837,
+    adjusted p = 0.999). The age-six control returned −13.04% over 5,381 attempts. Its placebo has no spread, so it
+    has no verdict.
+  - `batch-2`, 5,508 pools with candles, N = 54: `b2-spike-v100000-tp10000-sl4000-h72` returned −11.23% over 2,317
+    attempts (raw p = 0.896, adjusted p = 1.00). On the historical cohort it returned −10.54%.
+  - Each build excluded one migration that CoinGecko does not index,
+    `7zkZuuZQbvmtkav2ep96wkYdvo7bJttRnHPGXVcCiWiw` (1 of 6,187 in `batch-1`, 1 of 5,509 in `batch-2`).
+
+  [Batch-1 result](registry/forward/batch-1.json), [batch-2 result](registry/forward/batch-2.json) and
+  [final forward results](registry/README.md#final-forward-results)
 
 ## Limitations
 

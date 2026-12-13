@@ -29,7 +29,7 @@ from placebo.application.use_cases.refresh_cohort import (
     RefreshPolicy,
     RefreshState,
     purge_expired,
-    purge_hourly,
+    purge_periodically,
     refresh_cohort,
 )
 from placebo.application.use_cases.run_strategy import (
@@ -327,7 +327,8 @@ def _purge_refresh_cache(directory: Path) -> tuple[int, int]:
         removed = prune_solana_cache(
             directory / "solana", now=time(), max_age_seconds=config.max_age_seconds, max_bytes=config.max_bytes
         )
-        _LOG.info("Solana cache purge: entries=%d", removed)
+        level = logging.INFO if removed else logging.DEBUG
+        _LOG.log(level, "Solana cache purge: entries=%d", removed)
 
 
 def read_cohort_refresh_state() -> RefreshState | None:
@@ -357,7 +358,7 @@ def run_cohort_refresh(*, once: bool) -> bool:
         return purged and refreshed
     stopped = Event()
     purger = Thread(
-        target=purge_hourly, args=(purge, stopped.wait), kwargs={"clock": monotonic}, name="market-cache-purge"
+        target=purge_periodically, args=(purge, stopped.wait), kwargs={"clock": monotonic}, name="market-cache-purge"
     )
     purger.start()
     try:

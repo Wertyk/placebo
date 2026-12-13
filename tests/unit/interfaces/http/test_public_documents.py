@@ -206,7 +206,7 @@ def test_readme_describes_registration_purge_and_historical_examples() -> None:
     assert "development started on 2 December" in readme
     assert "The first public snapshot is dated 2 December 2026" in readme
     assert "34 seconds" not in readme
-    for phrase in ("placebo cache purge --all", "encrypted volume", "hourly"):
+    for phrase in ("placebo cache purge --all", "encrypted volume", "every five minutes"):
         assert phrase in readme
     assert "CoinGecko data older than 24 hours is never used" in readme
 

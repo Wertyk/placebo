@@ -57,6 +57,28 @@ The cohort archive behind both results (fingerprint `68eb48d5…`) expired under
 is not redistributed, so neither run can be repeated byte for byte; the batch-2 registration itself verifies against
 `4ffd49f` alone.
 
+## Final forward results
+
+Both batches were evaluated on 2026-12-13 through the registered cutoff, 2026-12-13 00:00 UTC, from a clean checkout of
+this repository at commit 28c8334. The files are [`forward/batch-1.json`](forward/batch-1.json) and
+[`forward/batch-2.json`](forward/batch-2.json). Mean net return is per uncensored attempt with realistic execution.
+
+| Batch | Strategy | Decisions | Attempts | Mean net return | Raw p | Adjusted p | MDE | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| `batch-1` (N = 4) | `grad-dip-buy` | 5,898 | 5,143 | −12.24% | 0.228 | 0.644 | 1.09% | Indistinguishable from luck |
+| `batch-1` | `grad-vol-spike` | 3,104 | 2,692 | −14.99% | 0.656 | 0.986 | 2.13% | Indistinguishable from luck |
+| `batch-1` | `grad-age-6-control` | 6,165 | 5,381 | −13.04% | 1 | 1 | — | Inconclusive: the placebo has no spread |
+| `batch-1` | `grad-launch-momentum` | 1,465 | 1,300 | −23.88% | 0.837 | 0.999 | 5.16% | Indistinguishable from luck |
+| `batch-2` (N = 54) | `b2-spike-v100000-tp10000-sl4000-h72` | 2,412 | 2,317 | −11.23% | 0.896 | 1.00 | 2.60% | Indistinguishable from luck |
+
+The `batch-1` cohort has 6,186 pools with candles. The `batch-2` cohort has 5,508. Each build excluded one migration
+that CoinGecko does not index, `7zkZuuZQbvmtkav2ep96wkYdvo7bJttRnHPGXVcCiWiw`. That is 1 of 6,187 migrations in
+`batch-1` and 1 of 5,509 in `batch-2`. The `batch-1` build used 14,824 CoinGecko HTTP attempts and 2,246 Solana RPC
+attempts. The `batch-2` build reused unexpired candle responses and used 2,463 CoinGecko and 4 RPC attempts.
+
+Powered by [CoinGecko API](https://www.coingecko.com/en/api) · On-chain data provided by
+[GeckoTerminal](https://www.geckoterminal.com)
+
 ## Forward evaluations
 
 Run `uv run placebo forward batch-1` or `uv run placebo forward batch-2` from the checkout. By default the
