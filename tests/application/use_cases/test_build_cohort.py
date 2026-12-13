@@ -613,17 +613,23 @@ def test_candle_retry_preserves_observed_bars(retry_bars: tuple[int, ...], recov
     assert built.report.candle_gaps == (() if recovered else (cohort_use_case.PoolGap("pool", "retry_lost_bars"),))
 
 
-def test_nonempty_duplicate_candle_page_cannot_become_no_trade_on_retry() -> None:
+@pytest.mark.parametrize(("retry_bars", "recovered"), [((), False), ((0,), False), ((0, 5, 10), True)])
+@pytest.mark.parametrize(
+    "first_bars", [(10, 5, 5, 0), (10, 5, 3, 0), (10, 5, 5, 3, 0)], ids=["duplicate", "off-grid", "both"]
+)
+def test_invalid_candle_page_preserves_observed_bars(
+    first_bars: tuple[int, ...], retry_bars: tuple[int, ...], recovered: bool
+) -> None:
     market = Market()
-    market.candles["pool"] = (candle(10), candle(5), candle(5))
-    market.fresh_candles["pool"] = ()
+    market.candles["pool"] = tuple(candle(minute) for minute in first_bars)
+    market.fresh_candles["pool"] = tuple(candle(minute, opening=2 if minute else 1) for minute in retry_bars)
 
     built = run(Source(("pool",)), market)
 
-    assert built.cohort is None
-    assert built.report.candle_gaps == (cohort_use_case.PoolGap("pool", "retry_lost_bars"),)
+    assert (built.cohort is not None) == recovered
+    assert built.report.candle_gaps == (() if recovered else (cohort_use_case.PoolGap("pool", "retry_lost_bars"),))
     assert built.report.no_trade_pool_ids == built.report.coingecko_unindexed_pool_ids == ()
-    assert (built.report.candle_retried, built.report.candle_recovered) == (1, 0)
+    assert (built.report.candle_retried, built.report.candle_recovered) == (1, int(recovered))
 
 
 def test_candle_retry_accepts_updated_closed_bar_values() -> None:
@@ -1505,6 +1511,31 @@ def test_listing_confirmation_retries_cached_first_page(recovers: bool) -> None:
         assert market.listing_requests == [1, 2, 1] * cached_attempts
         assert market.sleeps == [65.0] * (cached_attempts - 1)
         assert listing.slice_retries == cached_attempts - 1
+
+
+@pytest.mark.parametrize(
+    ("first_pass_date_age", "confirmation_date_age", "retries"),
+    [(0, 45, 1), (0, 1, 0), (0, 0, 0), (-4, 0, 1)],
+    ids=["stale", "http-date-precision", "fresh", "older-than-first-pass-date"],
+)
+def test_listing_confirmation_checks_date_against_first_pass(
+    first_pass_date_age: int, confirmation_date_age: int, retries: int
+) -> None:
+    market = Market()
+    tie = replace(ref("tie"), created_at=END + timedelta(minutes=3))
+    older = replace(ref("older"), created_at=START - timedelta(seconds=1))
+    market.listing_pages = {1: (tie,), 2: (tie, ref("inside"), older)}
+    market.listing_delays.extend([timedelta(), timedelta(seconds=10)])
+    market.listing_date_ages.extend(
+        timedelta(seconds=seconds) for seconds in (0, first_pass_date_age, confirmation_date_age, 0)
+    )
+
+    listing = run(Source(()), market).report.listing
+
+    assert listing.gaps == ()
+    assert listing.tolerated_boundary_ties == 1
+    assert listing.slice_retries == retries
+    assert market.sleeps == [65.0] * retries
 
 
 def test_listing_confirmation_catches_page_three_from_before_insertion() -> None:

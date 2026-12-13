@@ -1,7 +1,8 @@
 import json
-from collections.abc import Generator
+from collections import OrderedDict
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from http import HTTPStatus
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from placebo import bootstrap
-from placebo.application.use_cases.build_cohort import CohortBuilder
+from placebo.application.use_cases.build_cohort import COINGECKO_POOL_LOOKUP_ENDPOINT, CohortBuilder
 from placebo.application.use_cases.forward_evaluate import (
     ForwardCohort,
     ForwardCounts,
@@ -23,19 +24,42 @@ from placebo.application.use_cases.run_strategy import BuildInfo, SemanticsManif
 from placebo.domain.registry.payload import RegistrationPayload
 from placebo.domain.semantics.version import PLACEBO_B
 from placebo.domain.stats.multiple_testing import sidak_adjusted_p_value
-from placebo.domain.stats.verdict import conclusive_verdict, inconclusive_verdict
+from placebo.domain.stats.verdict import Verdict, conclusive_verdict, inconclusive_verdict
 from placebo.domain.universe.migration import WSOL_MINT
+from placebo.interfaces.http import registry_verification
 from placebo.interfaces.http.app import create_app
 from placebo.interfaces.http.routers import registry_browser
 from placebo.interfaces.http.schemas import RegistryDetailResponse
 from placebo.interfaces.published_forward import parse_forward, publish_forward
+from placebo.interfaces.registry_provenance import committed_spec_preimages
+from placebo.interfaces.spec_input import parse_spec_json
 from tests.application.use_cases.test_forward_evaluate import BLOCK, T0, Chain
 
 _CHECKOUT = Path(__file__).resolve().parents[4]
+_CANDLE_ENDPOINT = "/onchain/networks/solana/pools/{pool}/ohlcv/minute"
+_LISTING_ENDPOINT = "/onchain/pools/megafilter"
+_TRADE_ENDPOINT = "/onchain/networks/solana/pools/{pool}/trades/range"
+_PUBLIC_EVALUATOR = "28c8334bfbefea4bc57feeacc33e96cb853410e1"
+_SAME_SOURCE_BUILDER = "01121d507ea5b50a03211dc9b2b7255dc05968e1"
+_PUBLISHED_REGISTRATIONS = {
+    # Finalized transaction metadata from registry/README.md, independent of the forward aggregates.
+    "batch-1": (
+        "63WmHRzZiis411XF8RJQWZxPcxeuzWQDdHp2By8e4AT4NMy6QYKtMn8Fb2yDuyGKPpJsYzWc1b3CNorydb9rvBNB",
+        476980423,
+        1796302946,
+    ),
+    "batch-2": (
+        "2HGqY2Rozt7baxEz9eyxur47iuihPPoBEFSLgHDEWvYFfK5BN8mxpk8J9LSKsW4f9eo6EsDpVZqRCvZbn5D3CC3p",
+        477349226,
+        1796382016,
+    ),
+}
 
 
 @pytest.fixture
-def publication(tmp_path: Path) -> tuple[RegistrationPayload, Chain, ForwardResult, Path]:
+def publication(
+    tmp_path: Path, registered_names: dict[str, str | None]
+) -> tuple[RegistrationPayload, Chain, ForwardResult, Path]:
     raw = (_CHECKOUT / "registry/batch-2.json").read_bytes()
     payload = RegistrationPayload.from_json(raw)
     chain = Chain(payload)
@@ -61,7 +85,7 @@ def publication(tmp_path: Path) -> tuple[RegistrationPayload, Chain, ForwardResu
             payload.t_end,
             42,
             0,
-            (),
+            (_CANDLE_ENDPOINT, _LISTING_ENDPOINT),
             "coingecko",
             ("authority",),
             (),
@@ -71,7 +95,7 @@ def publication(tmp_path: Path) -> tuple[RegistrationPayload, Chain, ForwardResu
         specs=tuple(
             ForwardSpec(
                 h,
-                "A failed spec",
+                registered_names[h],
                 "failed",
                 reason="fixture failure",
                 verdict=inconclusive_verdict("The strategy could not be evaluated."),
@@ -80,6 +104,13 @@ def publication(tmp_path: Path) -> tuple[RegistrationPayload, Chain, ForwardResu
         ),
     )
     return payload, chain, result, path
+
+
+@pytest.fixture(scope="module")
+def registered_names() -> dict[str, str | None]:
+    payload = RegistrationPayload.from_json((_CHECKOUT / "registry/batch-2.json").read_bytes())
+    preimages = committed_spec_preimages(payload.git_commit, set(payload.specs), cwd=_CHECKOUT, original_blobs=True)
+    return {digest: parse_spec_json(raw.encode("utf-8")).name for digest, raw in preimages.items()}
 
 
 def _provisional(result: ForwardResult) -> ForwardResult:
@@ -126,6 +157,7 @@ def test_publish_forward_round_trips_exclusions_and_reads_legacy_results(
         result.cohort,
         pools_with_candles=195,
         no_trade_pools=3,
+        coingecko_endpoints=(COINGECKO_POOL_LOOKUP_ENDPOINT, _CANDLE_ENDPOINT, _TRADE_ENDPOINT, _LISTING_ENDPOINT),
         coingecko_unindexed_pool_ids=("1" * 32, WSOL_MINT),
         coingecko_unindexed_pool_count=2,
     )
@@ -151,6 +183,7 @@ def test_current_publication_rejects_stripped_disclosure(
     cohort = replace(
         result.cohort,
         pools_with_candles=99,
+        coingecko_endpoints=(COINGECKO_POOL_LOOKUP_ENDPOINT, _CANDLE_ENDPOINT, _LISTING_ENDPOINT),
         coingecko_unindexed_pool_ids=(WSOL_MINT,),
         coingecko_unindexed_pool_count=1,
     )
@@ -170,7 +203,7 @@ def test_publication_rejects_pool_lookup_provenance_with_zero_exclusions(
     cohort = replace(
         result.cohort,
         pools_with_candles=99,
-        coingecko_endpoints=("/onchain/networks/solana/pools/{pool}",),
+        coingecko_endpoints=(COINGECKO_POOL_LOOKUP_ENDPOINT, _CANDLE_ENDPOINT, _LISTING_ENDPOINT),
         coingecko_unindexed_pool_ids=(WSOL_MINT,),
         coingecko_unindexed_pool_count=1,
     )
@@ -206,7 +239,7 @@ def test_published_exclusion_ids_are_unique_canonical_solana_public_keys(
         parse_forward(json.dumps(document).encode())
 
 
-def test_publish_forward_refuses_dirty_and_diagnostic(
+def test_publish_forward_refuses_dirty_diagnostic_or_mismatched_builder(
     publication: tuple[RegistrationPayload, Chain, ForwardResult, Path],
 ) -> None:
     _, _, result, path = publication
@@ -214,7 +247,26 @@ def test_publish_forward_refuses_dirty_and_diagnostic(
         publish_forward(path, replace(result, provenance=replace(result.provenance, dirty=True)))
     with pytest.raises(ValueError, match="diagnostic"):
         publish_forward(path, replace(result, replicates=PLACEBO_B - 1))
+    cohort = replace(result.cohort, builder=replace(result.cohort.builder, source_sha256="9" * 64))
+    with pytest.raises(ValueError, match="builder source_sha256 differs"):
+        publish_forward(path, replace(result, cohort=cohort))
     assert not path.exists()
+
+
+def test_publish_forward_accepts_builder_at_different_commit_with_same_source(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path],
+) -> None:
+    _, _, result, path = publication
+    builder = CohortBuilder(
+        _SAME_SOURCE_BUILDER, False, bootstrap.committed_source_digest(_SAME_SOURCE_BUILDER, cwd=_CHECKOUT)
+    )
+    provenance = replace(
+        result.provenance,
+        git_sha=_PUBLIC_EVALUATOR,
+        source_sha256=bootstrap.committed_source_digest(_PUBLIC_EVALUATOR, cwd=_CHECKOUT),
+    )
+    publish_forward(path, replace(result, cohort=replace(result.cohort, builder=builder), provenance=provenance))
+    assert parse_forward(path.read_bytes()).cohort.builder.git_sha == builder.git_sha
 
 
 @pytest.fixture
@@ -232,6 +284,31 @@ def forward_client(
     monkeypatch.setattr(registry_browser, "_PAYLOADS", path.parent.parent)
     monkeypatch.setattr(registry_browser, "_FORWARD", path.parent)
     return TestClient(create_app(clock=lambda: payload.report_at + 100))
+
+
+@pytest.mark.parametrize("path", sorted((_CHECKOUT / "registry/forward").glob("*.json")), ids=lambda path: path.stem)
+def test_registry_verifies_committed_forward_publications(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = RegistrationPayload.from_json((path.parent.parent / path.name).read_bytes())
+    signature, slot, block_time = _PUBLISHED_REGISTRATIONS[payload.batch]
+    chain = Chain(payload)
+    chain.tx = replace(chain.tx, signature=signature, slot=slot, block_time=block_time)
+
+    @contextmanager
+    def registry_chain() -> Generator[Chain]:
+        yield chain
+
+    monkeypatch.setattr(bootstrap, "solana_registry_chain", registry_chain)
+    monkeypatch.setattr(registry_browser, "_PAYLOADS", path.parent.parent)
+    monkeypatch.setattr(registry_browser, "_FORWARD", path.parent)
+    document = json.loads(path.read_bytes())
+    client = TestClient(create_app(clock=lambda: max(payload.report_at, document["as_of"])))
+    response = client.get(f"/api/registry/{payload.sha256()}")
+    assert response.status_code == HTTPStatus.OK
+    data = response.json()
+    assert data["s15_verified"]
+    assert all(step["status"] == "pass" for step in data["steps"]), data["steps"]
+    assert data["forward"] == document
+    assert data["evaluator_code"] == "verified"
 
 
 @pytest.mark.parametrize("provisional", [True, False])
@@ -270,6 +347,8 @@ def test_registry_shows_matching_forward(
         ("report_at", 1797000000),
         ("t_end", 1797000000),
         ("specs.0.spec_sha256", "1" * 64),
+        ("specs.0.name", "grad-age-6-control"),
+        ("specs.0.name", None),
         ("n_trials", 1),
         ("provenance.semantics.reference_sha256", "f" * 64),
         ("cutoff_unix", 1798000200),
@@ -277,7 +356,6 @@ def test_registry_shows_matching_forward(
         ("as_of", BLOCK),
         ("cohort.migration_start_unix", BLOCK + 1),
         ("cohort.candle_provider", "fixture"),
-        ("cohort.builder.source_sha256", "9" * 64),
         ("cohort.builder.dirty", True),
         ("cohort.uncovered_authorities", ["authority"]),
     ],
@@ -303,6 +381,39 @@ def test_registry_refuses_mismatching_forward(
     step = next(s for s in data["steps"] if s["id"] == "forward")
     assert step["status"] == "fail"
     assert step["detail"] == "Published forward result does not match this registration"
+
+
+def test_registry_accepts_an_omitted_name_for_an_unnamed_committed_spec(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path],
+    forward_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, _, result, path = publication
+    blobs = bootstrap.committed_json_blobs
+    digest = payload.specs[0]
+    original = committed_spec_preimages(payload.git_commit, {digest}, cwd=_CHECKOUT, original_blobs=True)
+
+    def unnamed_blobs(
+        commit: str, pathspec: str, *, recursive: bool = False, cwd: Path | None = None
+    ) -> Iterator[bytes]:
+        for raw in blobs(commit, pathspec, recursive=recursive, cwd=cwd):
+            if pathspec == "specs/" and raw == original[digest].encode("utf-8"):
+                document = json.loads(raw)
+                del document["name"]
+                yield json.dumps(document).encode()
+            else:
+                yield raw
+
+    monkeypatch.setattr(bootstrap, "committed_json_blobs", unnamed_blobs)
+    monkeypatch.setattr(registry_verification, "_published", OrderedDict())
+    row = replace(result.specs[0], name=None)
+    publish_forward(path, replace(result, specs=(row, *result.specs[1:])))
+    document = json.loads(path.read_bytes())
+    del document["specs"][0]["name"]
+    path.write_text(json.dumps(document))
+    data = forward_client.get(f"/api/registry/{payload.sha256()}").json()
+    assert data["s15_verified"]
+    assert data["forward"]["specs"][0]["name"] is None
 
 
 def test_registry_hides_forward_for_unverified_authority(
@@ -434,29 +545,151 @@ def test_registry_marks_unknown_evaluator_code_self_reported(
     data = forward_client.get(f"/api/registry/{payload.sha256()}").json()
     assert data["s15_verified"]
     assert data["evaluator_code"] == "self_reported"
+    assert next(step for step in data["steps"] if step["id"] == "forward")["status"] == "pass"
 
 
-@pytest.mark.parametrize("matches", [True, False])
+@pytest.mark.parametrize("mutation", [None, "evaluator_digest", "evaluator_commit"])
 def test_registry_verifies_evaluator_commit_and_source_together(
-    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path], forward_client: TestClient, matches: bool
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path],
+    forward_client: TestClient,
+    mutation: str | None,
 ) -> None:
     payload, _, result, path = publication
     # Derived from the src/placebo Python files in a Git archive of the registered batch-2 commit.
-    source = "1f3dbb6dfdf0b175644c552be4e564a4aff78205172a182b69ac2b4ab557ea8b" if matches else "b" * 64
+    source = "1f3dbb6dfdf0b175644c552be4e564a4aff78205172a182b69ac2b4ab557ea8b"
     publish_forward(
         path,
         replace(
             result,
             provenance=replace(result.provenance, git_sha=payload.git_commit, source_sha256=source),
-            cohort=replace(result.cohort, builder=replace(result.cohort.builder, source_sha256=source)),
+            cohort=replace(result.cohort, builder=CohortBuilder(payload.git_commit, False, source)),
         ),
     )
+    document = json.loads(path.read_bytes())
+    if mutation == "evaluator_digest":
+        document["provenance"]["source_sha256"] = "b" * 64
+    elif mutation == "evaluator_commit":
+        document["provenance"]["git_sha"] = "39995506f02ad9ffce9f239e542ccd8b8772d434"
+    path.write_text(json.dumps(document))
     response = forward_client.get(f"/api/registry/{payload.sha256()}")
     assert response.status_code == HTTPStatus.OK
     data = response.json()
     assert data["s15_verified"]
-    assert data["evaluator_code"] == ("verified" if matches else "self_reported")
-    assert next(step for step in data["steps"] if step["id"] == "forward")["status"] == "pass"
+    step = next(step for step in data["steps"] if step["id"] == "forward")
+    matches = mutation is None
+    assert step["status"] == ("pass" if matches else "fail")
+    assert data["evaluator_code"] == ("verified" if matches else None)
+    if not matches:
+        assert data["forward"] is None
+        assert "digest does not match" in step["detail"]
+
+
+@pytest.mark.parametrize(
+    ("builder_commit", "source_override", "expected_code"),
+    [
+        (_SAME_SOURCE_BUILDER, None, "verified"),
+        ("0" * 40, None, "self_reported"),
+        (None, None, None),
+        (_PUBLIC_EVALUATOR, "9" * 64, None),
+    ],
+    ids=["same-source", "unavailable-builder", "different-source", "conflicting-digests"],
+)
+def test_registry_resolves_cohort_builder_provenance(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path],
+    forward_client: TestClient,
+    builder_commit: str | None,
+    source_override: str | None,
+    expected_code: str | None,
+) -> None:
+    payload, _, result, path = publication
+    source = bootstrap.committed_source_digest(_PUBLIC_EVALUATOR, cwd=_CHECKOUT)
+    result = replace(
+        result,
+        provenance=replace(result.provenance, git_sha=_PUBLIC_EVALUATOR, source_sha256=source),
+        cohort=replace(result.cohort, builder=CohortBuilder(_PUBLIC_EVALUATOR, False, source)),
+    )
+    publish_forward(path, result)
+    document = json.loads(path.read_bytes())
+    document["cohort"]["builder"].update(
+        git_sha=builder_commit or payload.git_commit, source_sha256=source_override or source
+    )
+    path.write_text(json.dumps(document))
+    data = forward_client.get(f"/api/registry/{payload.sha256()}").json()
+    assert data["s15_verified"]
+    step = next(step for step in data["steps"] if step["id"] == "forward")
+    assert data["evaluator_code"] == expected_code
+    if expected_code is not None:
+        assert data["forward"] == document
+        assert step["status"] == "pass"
+        return
+    assert data["forward"] is None
+    assert step["status"] == "fail"
+    assert "Cohort builder" in step["detail"]
+
+
+@pytest.mark.parametrize(
+    ("omitted_endpoint", "pool_counts", "excluded"),
+    [
+        (_LISTING_ENDPOINT, (99, 0), False),
+        (_CANDLE_ENDPOINT, (99, 0), False),
+        (_CANDLE_ENDPOINT, (0, 1), False),
+        (_TRADE_ENDPOINT, (99, 1), False),
+        (COINGECKO_POOL_LOOKUP_ENDPOINT, (99, 0), True),
+    ],
+    ids=["listing", "candles", "candles-no-trade", "trade-range", "pool-lookup"],
+)
+def test_registry_requires_coingecko_endpoints(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path],
+    forward_client: TestClient,
+    omitted_endpoint: str,
+    pool_counts: tuple[int, int],
+    excluded: bool,
+) -> None:
+    payload, _, result, path = publication
+    pools_with_candles, no_trade_pools = pool_counts
+    endpoints = (_CANDLE_ENDPOINT, _LISTING_ENDPOINT)
+    if no_trade_pools:
+        endpoints = (_TRADE_ENDPOINT, *endpoints)
+    if excluded:
+        endpoints = (COINGECKO_POOL_LOOKUP_ENDPOINT, *endpoints)
+    cohort = replace(
+        result.cohort,
+        pools_with_candles=pools_with_candles,
+        no_trade_pools=no_trade_pools,
+        coingecko_endpoints=endpoints,
+        coingecko_unindexed_pool_ids=(WSOL_MINT,) if excluded else (),
+        coingecko_unindexed_pool_count=int(excluded),
+    )
+    publish_forward(path, replace(result, cohort=cohort))
+    document = json.loads(path.read_bytes())
+    document["cohort"]["coingecko_endpoints"].remove(omitted_endpoint)
+    path.write_text(json.dumps(document))
+    data = forward_client.get(f"/api/registry/{payload.sha256()}").json()
+    assert data["s15_verified"]
+    assert data["forward"] is None
+    assert next(step for step in data["steps"] if step["id"] == "forward")["status"] == "fail"
+
+
+def test_registry_accepts_empty_forward_census_with_only_listing_endpoint(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path], forward_client: TestClient
+) -> None:
+    payload, _, result, path = publication
+    cohort = replace(result.cohort, pools_with_candles=0, coingecko_endpoints=(_LISTING_ENDPOINT,))
+    rows = tuple(
+        ForwardSpec(
+            row.spec_sha256,
+            row.name,
+            "no_signal",
+            counts=ForwardCounts(0, 0, 0, 0, 0, 0, 0),
+            collisions=0,
+            low_trades=True,
+            verdict=inconclusive_verdict("The strategy produced no uncensored attempts."),
+        )
+        for row in result.specs
+    )
+    publish_forward(path, replace(result, cohort=cohort, specs=rows))
+    data = forward_client.get(f"/api/registry/{payload.sha256()}").json()
+    assert data["forward"] == json.loads(path.read_bytes())
 
 
 @pytest.mark.parametrize(
@@ -491,15 +724,16 @@ def test_registry_recomputes_successful_forward_rows(
     value: object,
 ) -> None:
     payload, _, result, path = publication
+    p_value = 2000 / (PLACEBO_B + 1)
     stats = ForwardSpec(
         payload.specs[0],
-        "Two attempts",
+        result.specs[0].name,
         "ok",
         counts=ForwardCounts(3, 2, 1, 1, 0, 0, 1),
         t_obs=0.1,
         realistic_mean_net_return=0.1,
-        p_value=0.2,
-        adjusted_p_value=sidak_adjusted_p_value(0.2, result.n_trials),
+        p_value=p_value,
+        adjusted_p_value=sidak_adjusted_p_value(p_value, result.n_trials),
         sidak_fraction_of_notional=0.3,
         collisions=200,
         collision_rate=0.01,
@@ -511,6 +745,60 @@ def test_registry_recomputes_successful_forward_rows(
     document["specs"][0][field] = value
     path.write_text(json.dumps(document))
     data = forward_client.get(f"/api/registry/{payload.sha256()}").json()
+    assert data["s15_verified"]
+    assert data["forward"] is None
+    assert next(step for step in data["steps"] if step["id"] == "forward")["status"] == "fail"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["zero_p", "off_grid_p", "excess_decisions", "contradictory_return", "zero_fills", "all_fills_written_off"],
+)
+def test_registry_rejects_impossible_statistics_when_dependent_fields_agree(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path], forward_client: TestClient, mutation: str
+) -> None:
+    payload, _, result, path = publication
+    p_value = 1 / (PLACEBO_B + 1)
+    row = ForwardSpec(
+        payload.specs[0],
+        result.specs[0].name,
+        "ok",
+        counts=ForwardCounts(30, 30, 15, 15, 0, 15, 0),
+        t_obs=-0.1,
+        realistic_mean_net_return=-0.1,
+        p_value=p_value,
+        adjusted_p_value=sidak_adjusted_p_value(p_value, result.n_trials),
+        sidak_fraction_of_notional=0.3,
+        collisions=0,
+        collision_rate=0.0,
+        verdict=conclusive_verdict("beats_placebo_unprofitable"),
+    )
+    publish_forward(path, replace(result, specs=(row, *result.specs[1:])))
+    endpoint = f"/api/registry/{payload.sha256()}"
+    assert forward_client.get(endpoint).json()["forward"] is not None
+    document = json.loads(path.read_bytes())
+    stats = document["specs"][0]
+    if mutation == "zero_p":
+        stats.update(p_value=0, adjusted_p_value=0)
+    elif mutation == "off_grid_p":
+        stats.update(
+            p_value=0.2,
+            adjusted_p_value=sidak_adjusted_p_value(0.2, result.n_trials),
+            verdict=asdict(conclusive_verdict("indistinguishable_from_luck")),
+        )
+    elif mutation == "excess_decisions":
+        stats["counts"].update(decisions=43, censored=13)
+    elif mutation == "contradictory_return":
+        stats.update(t_obs=0.1, verdict=asdict(conclusive_verdict("edge_survives_placebo")))
+    else:
+        stats.update(
+            t_obs=0.1, realistic_mean_net_return=0.1, verdict=asdict(conclusive_verdict("edge_survives_placebo"))
+        )
+        if mutation == "zero_fills":
+            stats["counts"].update(filled=0, unfilled=0, slippage_rejected=30, written_off=0)
+            stats["status"] = "no_trades"
+    path.write_text(json.dumps(document))
+    data = forward_client.get(endpoint).json()
     assert data["s15_verified"]
     assert data["forward"] is None
     assert next(step for step in data["steps"] if step["id"] == "forward")["status"] == "fail"
@@ -544,7 +832,7 @@ def test_registry_accepts_consistent_rows_without_attempts(
     payload, _, result, path = publication
     row = ForwardSpec(
         payload.specs[0],
-        "No settled attempts",
+        result.specs[0].name,
         status,
         counts=counts,
         collisions=0,
@@ -563,7 +851,7 @@ def test_registry_accepts_no_trades_with_uncensored_unfilled_attempts(
     payload, _, result, path = publication
     row = ForwardSpec(
         payload.specs[0],
-        "Unfilled",
+        result.specs[0].name,
         "no_trades",
         counts=ForwardCounts(2, 2, 0, 1, 1, 0, 0),
         collisions=0,
@@ -578,3 +866,32 @@ def test_registry_accepts_no_trades_with_uncensored_unfilled_attempts(
     publish_forward(path, replace(result, specs=(row, *result.specs[1:])))
     data = forward_client.get(f"/api/registry/{payload.sha256()}").json()
     assert data["forward"]["specs"][0]["status"] == "no_trades"
+
+
+def test_registry_accepts_public_evaluator_zero_pnl_verdict(
+    publication: tuple[RegistrationPayload, Chain, ForwardResult, Path], forward_client: TestClient
+) -> None:
+    payload, _, result, path = publication
+    p_value = 1 / (PLACEBO_B + 1)
+    row = ForwardSpec(
+        payload.specs[0],
+        result.specs[0].name,
+        "no_trades",
+        counts=ForwardCounts(28, 28, 0, 0, 28, 0, 0),
+        t_obs=0.0,
+        realistic_mean_net_return=0.0,
+        p_value=p_value,
+        adjusted_p_value=sidak_adjusted_p_value(p_value, result.n_trials),
+        sidak_fraction_of_notional=0.3,
+        collisions=0,
+        collision_rate=0.0,
+        low_trades=True,
+        verdict=Verdict(
+            "beats_placebo_unprofitable",
+            "The strategy beats the placebo at 5% after the Šidák adjustment but still loses money.",
+        ),
+    )
+    # Submit the public evaluator's wording directly, bypassing the current publisher.
+    document = {"kind": "placebo/forward", "version": 2, **asdict(replace(result, specs=(row, *result.specs[1:])))}
+    path.write_text(json.dumps(document))
+    assert forward_client.get(f"/api/registry/{payload.sha256()}").json()["forward"] == json.loads(path.read_bytes())

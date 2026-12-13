@@ -44,7 +44,9 @@ with the job ID can read its result for up to an hour. The volume holds daily au
 attempt timestamps without wallet addresses or IPs.
 
 The service uses the client IP address to enforce rate limits with a bounded in-memory cache. Older entries
-are evicted as the cache fills. There is no time-based expiry for those entries.
+are evicted as the cache fills. There is no time-based expiry for those entries. Wallet audits use a separate
+in-memory record of each IP address’s audit requests in the last hour. A later wallet audit request removes
+entries older than an hour.
 
 Registry and search requests can populate an in-memory index of public chain data to display records and check
 registrations. The index includes payers, signatures, memo hashes, slots and block times. The snapshot is

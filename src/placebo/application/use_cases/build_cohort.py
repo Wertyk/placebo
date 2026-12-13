@@ -40,13 +40,19 @@ from placebo.domain.universe.migration import WSOL_MINT, Migration
 NETWORK = "solana"
 DEX = "pumpswap"
 DEFAULT_MAX_CALLS = 400
-_LISTING_ENDPOINT = "/onchain/pools/megafilter"
+COINGECKO_LISTING_ENDPOINT = "/onchain/pools/megafilter"
 COINGECKO_POOL_LOOKUP_ENDPOINT = "/onchain/networks/solana/pools/{pool}"
-_CHART_ENDPOINT = "/onchain/networks/solana/pools/{pool}/ohlcv/minute"
-_TRADE_ENDPOINT = "/onchain/networks/solana/pools/{pool}/trades/range"
+COINGECKO_CANDLE_ENDPOINT = "/onchain/networks/solana/pools/{pool}/ohlcv/minute"
+COINGECKO_TRADE_RANGE_ENDPOINT = "/onchain/networks/solana/pools/{pool}/trades/range"
 _SNAPSHOT_ENDPOINT = "/onchain/networks/solana/pools/multi/{addresses}"
 COINGECKO_COHORT_ENDPOINTS = frozenset(
-    (_LISTING_ENDPOINT, COINGECKO_POOL_LOOKUP_ENDPOINT, _CHART_ENDPOINT, _TRADE_ENDPOINT, _SNAPSHOT_ENDPOINT)
+    (
+        COINGECKO_LISTING_ENDPOINT,
+        COINGECKO_POOL_LOOKUP_ENDPOINT,
+        COINGECKO_CANDLE_ENDPOINT,
+        COINGECKO_TRADE_RANGE_ENDPOINT,
+        _SNAPSHOT_ENDPOINT,
+    )
 )
 # The example strategies allow age 288, hold 288 and latency 1. S8 needs one more bar.
 DEFAULT_HORIZON = timedelta(seconds=(288 + 288 + 2 * 1 + 1) * BAR_SECONDS)
@@ -396,7 +402,7 @@ def _provenance(window: CohortWindow, report: CohortCoverage, acquired: float, r
             "migration_start_unix": window.start.timestamp(),
             "migration_end_unix": window.end.timestamp(),
             "cutoff_unix": int(window.t_end.timestamp()),
-            "trade_range_checked": int(_TRADE_ENDPOINT in read.endpoints),
+            "trade_range_checked": int(COINGECKO_TRADE_RANGE_ENDPOINT in read.endpoints),
             "withdraw_authorities": _encode_strings(report.scan.authorities),
             "authority_history_verified": int(report.scan.authority_history_verified),
             "coingecko_endpoints": _encode_strings(read.endpoints),
@@ -452,7 +458,7 @@ async def _collect_pool_candles(
                 await read.request(COINGECKO_POOL_LOOKUP_ENDPOINT, read.port.fresh_pool(NETWORK, address))
             except UpstreamNotFound:
                 if (pool_origin := _negative_origin(read, window)) is not None:
-                    read.record(_CHART_ENDPOINT, chart_origin)
+                    read.record(COINGECKO_CANDLE_ENDPOINT, chart_origin)
                     read.record(COINGECKO_POOL_LOOKUP_ENDPOINT, pool_origin)
                     return "coingecko_unindexed"
             except PlaceboError as exc:
@@ -617,7 +623,7 @@ async def _candle_pages(  # noqa: PLR0913
     while before >= launch:
         required_close = _floor_bar(before) + _BAR
         page = await read.request(
-            _CHART_ENDPOINT,
+            COINGECKO_CANDLE_ENDPOINT,
             read.port.pool_ohlcv(
                 NETWORK,
                 pool.pool_address,
@@ -634,19 +640,29 @@ async def _candle_pages(  # noqa: PLR0913
         evidence.page_succeeded = True
         if page:
             evidence.data_seen = True
-        if read.observe(_CHART_ENDPOINT) < required_close.timestamp():
+        origin = read.observe(COINGECKO_CANDLE_ENDPOINT)
+        if origin < required_close.timestamp():
             raise _CoverageError("candles_acquired_before_close")
+        page_candles: dict[datetime, MarketCandle] = {}
+        invalid_grid = wrong_currency = False
+        in_window = (candle for candle in page if launch <= candle.ts < cutoff)
+        for candle in in_window:
+            if candle.currency != currency:
+                wrong_currency = True
+                continue
+            if candle.ts != _floor_bar(candle.ts):
+                invalid_grid = True
+                continue
+            invalid_grid |= candle.ts in page_candles
+            page_candles[candle.ts] = candle
+        # A mispaginated page can still contain closed bars that the retry must preserve.
+        evidence.observed_bars.update(ts for ts in page_candles if ts.timestamp() + BAR_SECONDS <= origin)
         if len(page) > _OHLCV_PAGE_LIMIT or any(candle.ts > before for candle in page):
             raise _CoverageError("invalid_candle_pagination")
-        page_candles: dict[datetime, MarketCandle] = {}
-        for candle in page:
-            if candle.ts < launch:
-                continue
-            if candle.currency != currency:
-                raise _CoverageError("non_native_prices" if currency == "token" else "invalid_usd_volume")
-            if candle.ts != _floor_bar(candle.ts) or candle.ts in page_candles:
-                raise _CoverageError("invalid_candle_grid")
-            page_candles[candle.ts] = candle
+        if wrong_currency:
+            raise _CoverageError("non_native_prices" if currency == "token" else "invalid_usd_volume")
+        if invalid_grid:
+            raise _CoverageError("invalid_candle_grid")
         if (previous := result.get(before)) is not None:
             overlap = page_candles.get(before)
             predecessor = max(
@@ -656,7 +672,6 @@ async def _candle_pages(  # noqa: PLR0913
             )
             if overlap is None or not _same_boundary_bar(previous, overlap, currency, predecessor):
                 raise _CoverageError("inconsistent_chart_pages")
-        evidence.observed_bars.update(page_candles)
         result.update(page_candles)
         oldest = min((candle.ts for candle in page), default=before)
         if oldest <= launch or oldest == before:
@@ -686,12 +701,12 @@ async def _confirm_no_trades(
     while start < cutoff:
         end = min(start + _TRADE_RANGE, cutoff)
         page = await read.request(
-            _TRADE_ENDPOINT,
+            COINGECKO_TRADE_RANGE_ENDPOINT,
             read.port.pool_trades_range(
                 NETWORK, pool, start=start, end=end - _SECOND, include_anomalous=True, required_close=end
             ),
         )
-        received = read.observe(_TRADE_ENDPOINT)
+        received = read.observe(COINGECKO_TRADE_RANGE_ENDPOINT)
         if page.items:
             evidence.trade_observed = True
             raise _CoverageError("trades_without_candles")
@@ -882,8 +897,17 @@ async def _list_slice(  # noqa: PLR0913
         # It can match the previous slice widened on the young side (a+1-1, b+1). A nonzero Age on any
         # confirmation page triggers the 65-second retry wait for the CDN copy to expire.
         # The on-chain scan remains the authoritative census and the listing is a secondary cross-check.
+        # Compare server dates when available so a local clock ahead of CoinGecko cannot reject fresh pages.
+        confirm_after = first.latest_date if first.latest_date is not None else first.latest_receipt.timestamp()
         confirmation = await _list_slice_pass(
-            read, window, bounds, clock, listed, is_canonical_pool=is_canonical_pool, young_hours=young_hours, age_pad=1
+            read,
+            window,
+            bounds,
+            clock,
+            listed,
+            is_canonical_pool=is_canonical_pool,
+            young_hours=young_hours,
+            confirm_after=confirm_after,
         )
         if first.canonical != confirmation.canonical or set(first.boundary_ties) != set(confirmation.boundary_ties):
             raise _ListingInstabilityError(
@@ -897,6 +921,7 @@ class _ListingPass:
     canonical: set[str]
     boundary_ties: list[datetime]
     latest_receipt: datetime
+    latest_date: float | None
 
 
 async def _list_slice_pass(  # noqa: PLR0913
@@ -908,7 +933,7 @@ async def _list_slice_pass(  # noqa: PLR0913
     *,
     is_canonical_pool: Callable[[PoolRef], bool],
     young_hours: int,
-    age_pad: int = 0,
+    confirm_after: float | None = None,
 ) -> _ListingPass:
     start, end = bounds
     lower = max(start, window.scan_start)
@@ -923,17 +948,18 @@ async def _list_slice_pass(  # noqa: PLR0913
     previous_creation: datetime | None = None
     widened = min(young_hours, max(0, (clock() - end) // _HOUR)) if young_hours else 0
     page_cap = _LISTING_PAGE_CAP + widened * _LISTING_EXTRA_PAGES_PER_HOUR
+    age_pad = int(confirm_after is not None)
     for page in range(1, page_cap + 1):
         sent = clock()
         # Round outward. The extra hour on the old side allows time to fetch pages.
         ages = (max(0, (sent - end) // _HOUR - young_hours), max(1, (sent - start) // _HOUR + 2) + age_pad)
         pools = await read.request(
-            _LISTING_ENDPOINT,
+            COINGECKO_LISTING_ENDPOINT,
             read.port.megafilter_pool_refs(
                 NETWORK, age_min_hours=ages[0], age_max_hours=ages[1], dex_id=DEX, page=page
             ),
         )
-        origin = datetime.fromtimestamp(read.observe(_LISTING_ENDPOINT), UTC)
+        origin = datetime.fromtimestamp(read.observe(COINGECKO_LISTING_ENDPOINT), UTC)
         arrival = read.port.last_received_at_unix
         receipt = datetime.fromtimestamp(arrival, UTC) if arrival is not None else clock()
         latest_receipt = max(latest_receipt, receipt) if latest_receipt is not None else receipt
@@ -941,13 +967,20 @@ async def _list_slice_pass(  # noqa: PLR0913
         canonical.update(listed.add(pools, window, is_canonical_pool, (lower, end)))
         date = read.port.last_response_date_unix
         cached = (age_pad > 0 or previous_receipt is not None) and read.port.last_response_age_seconds != 0
+        before_confirmation = (
+            confirm_after is not None and date is not None and date + _SECOND.total_seconds() < confirm_after
+        )
         # Compare server dates directly. Allow one second of precision only when comparing with local receipt time.
-        if cached or (
-            previous_receipt is not None
-            and date is not None
-            and (
-                (previous_date is not None and date < previous_date)
-                or date + _SECOND.total_seconds() < previous_receipt.timestamp()
+        if (
+            cached
+            or before_confirmation
+            or (
+                previous_receipt is not None
+                and date is not None
+                and (
+                    (previous_date is not None and date < previous_date)
+                    or date + _SECOND.total_seconds() < previous_receipt.timestamp()
+                )
             )
         ):
             raise _ListingInstabilityError("listing_cached_page", latest_receipt)
@@ -957,8 +990,10 @@ async def _list_slice_pass(  # noqa: PLR0913
             or (previous_origin is not None and origin < previous_origin)
         ):
             raise _ListingInstabilityError("listing_age_drift", latest_receipt)
+        if date is not None:
+            previous_date = date
         if not pools:
-            return _ListingPass(canonical, boundary_ties, latest_receipt)
+            return _ListingPass(canonical, boundary_ties, latest_receipt, previous_date)
         page_times = {pool.address: pool.created_at for pool in pools}
         if len(page_times) != len(pools):
             raise _ListingInstabilityError("listing_page_overlap", latest_receipt)
@@ -980,11 +1015,9 @@ async def _list_slice_pass(  # noqa: PLR0913
         ):
             raise _ListingInstabilityError("listing_order_changed", latest_receipt)
         if created[-1] < start:
-            return _ListingPass(canonical, boundary_ties, latest_receipt)
+            return _ListingPass(canonical, boundary_ties, latest_receipt, previous_date)
         seen.update(page_times)
         previous_ages, previous_origin, previous_receipt, previous_creation = ages, origin, receipt, created[-1]
-        if date is not None:
-            previous_date = date
     raise _CoverageError("listing_pagination_incomplete")
 
 

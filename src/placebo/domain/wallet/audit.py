@@ -47,8 +47,9 @@ EXECUTION_UNVERIFIED = "unverified (fee basis unknown)"
 UNREALIZED_REASON = "conclusion depends on unrealized positions"
 METHOD = (
     "FIFO within each pool uses the mint's integer base units. Order-dependent buy lots in tied slots "
-    "are counted and excluded. Each swap leg uses the next bar's open. The cutoff variant settles open "
-    "units at the last cohort bar's open. Both variants require observed, tradeable bars throughout each lot.",
+    "are counted and excluded. Each swap leg uses the next bar's open. The cutoff variant settles any units "
+    "still exposed under that model at the last cohort bar's open. "
+    "Both variants require observed, tradeable bars throughout each lot.",
     "Each hold models 1 SOL using the S9 to S13 opening-product curve, a 125 bp pool fee, "
     "5,000 base plus 1,000,000 priority lamports per leg, and a 1,500 bp entry slippage limit. "
     "Rejected or unfilled holds return zero.",
@@ -158,7 +159,7 @@ def _known_sol(amount: Decimal | None) -> float:
     return float(amount) if amount is not None and isfinite(amount) and amount > 0 else 0.0
 
 
-def _slot_flows(slots: list[_Slot], *, buys_first: bool) -> tuple[list[dict[int, int]], int]:
+def _slot_flows(slots: list[_Slot], cutoff: int, *, buys_first: bool) -> tuple[list[dict[int, int]], int]:
     """Bracket the cumulative FIFO consumption of each unordered block of buys."""
     inventory: deque[tuple[int, int]] = deque()
     exits: list[dict[int, int]] = [defaultdict(int) for _ in slots]
@@ -171,7 +172,9 @@ def _slot_flows(slots: list[_Slot], *, buys_first: bool) -> tuple[list[dict[int,
             while units and inventory:
                 opened, remaining = inventory.popleft()
                 matched = min(units, remaining)
-                exits[opened][slot.bar] += matched
+                # The sale consumes tape inventory immediately. Its modeled exit may be beyond the cohort.
+                if slot.bar <= cutoff:
+                    exits[opened][slot.bar] += matched
                 units -= matched
                 if remaining > matched:
                     inventory.appendleft((opened, remaining - matched))
@@ -191,9 +194,9 @@ class _PoolMatches:
 
 
 def _match_pool(slots: list[_Slot], pool: str, decimals: int, cutoff: int) -> _PoolMatches:
-    early, unmatched = _slot_flows(slots, buys_first=True)
+    early, unmatched = _slot_flows(slots, cutoff, buys_first=True)
     # When a slot is one-sided, its inventory flow is already unique.
-    late = _slot_flows(slots, buys_first=False)[0] if any(slot.buys and slot.sells for slot in slots) else early
+    late = _slot_flows(slots, cutoff, buys_first=False)[0] if any(slot.buys and slot.sells for slot in slots) else early
     rounds = []
     settlements = []
     ambiguous = ambiguous_open = 0

@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 
 from placebo import bootstrap
 from placebo.application.use_cases.read_registry import RegistryRead
-from placebo.application.use_cases.run_strategy import BuildInfo, LoadedCohort
+from placebo.application.use_cases.run_strategy import BuildInfo, LoadedCohort, SemanticsManifest
 from placebo.domain.cohort.model import Cohort
 from placebo.domain.errors import CallBudgetExceeded
 from placebo.domain.market.models import CursorPage, PoolRef, PoolSnapshot, Trade
@@ -90,14 +90,31 @@ class CliTape:
         return CursorPage((_buy(start, 0),))
 
 
-@pytest.mark.parametrize("fails", [False, True])
-def test_cli_canonical_report_and_budget(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fails: bool) -> None:
+@pytest.fixture
+def published_build() -> BuildInfo:
+    published = execution_report.REPORT_PATH
+    revision = json.loads(published.read_bytes())["provenance"]["git_sha"]
+    checkout = published.parents[2]
+    commit, manifest = bootstrap.frozen_manifest(revision, cwd=checkout)
+    return BuildInfo(
+        SemanticsManifest(**manifest), commit, False, bootstrap.committed_source_digest(commit, cwd=checkout)
+    )
+
+
+@pytest.mark.parametrize("failure", [None, "budget", "expiry"], ids=["unexpired", "budget", "expires-during-tape-read"])
+def test_cli_canonical_report_and_budget(
+    monkeypatch: pytest.MonkeyPatch, published_build: BuildInfo, failure: str | None
+) -> None:
     data = _real(make_cohort(*([FLAT] * 300), b0=10_000_000_000, decimals=8))
     tape = CliTape()
+    deadline = 300 + 24 * 60 * 60
+    monkeypatch.setattr(
+        bootstrap, "time", lambda: deadline + 1 if failure == "expiry" and tape.requests else deadline - 1
+    )
 
     def build_info(*, refresh_status: bool) -> BuildInfo:
         assert refresh_status
-        return BUILD
+        return published_build
 
     @asynccontextmanager
     async def coingecko(
@@ -106,7 +123,7 @@ def test_cli_canonical_report_and_budget(monkeypatch: pytest.MonkeyPatch, tmp_pa
         assert fresh
         assert not cache_responses
         assert max_calls == CALL_LIMIT
-        if fails:
+        if failure == "budget":
             raise CallBudgetExceeded("CoinGecko call budget exhausted")
         yield tape
 
@@ -120,7 +137,6 @@ def test_cli_canonical_report_and_budget(monkeypatch: pytest.MonkeyPatch, tmp_pa
     monkeypatch.setattr(bootstrap, "load_run_cohort", lambda _: LoadedCohort(data))
     monkeypatch.setattr(bootstrap, "read_build_info", build_info)
     monkeypatch.setenv("COINGECKO_CACHE_MODE", "live")
-    monkeypatch.chdir(tmp_path)
     destination = Path("execution-check.json")
     destination.write_text("prior report")
     result = CliRunner().invoke(
@@ -138,8 +154,10 @@ def test_cli_canonical_report_and_budget(monkeypatch: pytest.MonkeyPatch, tmp_pa
             str(destination),
         ],
     )
-    if fails:
-        assert result.exit_code == 1
+    if failure:
+        assert result.exit_code == 1, result.output
+        message = "24-hour ceiling" if failure == "expiry" else "CoinGecko call budget exhausted"
+        assert message in result.output
         assert destination.read_text() == "prior report"
         return
     assert result.exit_code == 0, (result.output, result.exception)

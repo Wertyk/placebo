@@ -13,6 +13,10 @@ media/
 .hypothesis/
 .import_linter_cache/
 data/
+docs/
+backlog/
+ops/
+**/payer*.json
 **/*.npz
 **/*keypair*
 wallet*.json

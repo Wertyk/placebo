@@ -941,13 +941,18 @@ def test_legacy_unsigned_works_with_lab_flag_disabled(
     assert "sendTransaction" not in registry_rpc.methods
 
 
-def test_legacy_unsigned_rejects_already_finalized_published_payload(registry_rpc: RegistryRpcMock) -> None:
+@pytest.mark.parametrize("expired", [False, True], ids=["open-window", "expired-window"])
+def test_legacy_unsigned_rejects_already_finalized_published_payload(
+    registry_rpc: RegistryRpcMock, monkeypatch: pytest.MonkeyPatch, expired: bool
+) -> None:
+    now = PUBLISHED.t_end + 300 if expired else NOW
+    monkeypatch.setattr(bootstrap, "time", lambda: float(now))
     payer = Keypair()
     wire = bootstrap.build_unsigned_registration(str(payer.pubkey()), str(registry_rpc.blockhash), PUBLISHED.memo())
     transaction = Transaction.from_bytes(wire)
     transaction.sign([payer], registry_rpc.blockhash)
     registry_rpc.transactions.append(transaction)
-    response = TestClient(create_app(clock=lambda: NOW)).post(
+    response = TestClient(create_app(clock=lambda: now)).post(
         f"{URL}/unsigned", json={"payer": str(payer.pubkey()), "payload": json.loads(PUBLISHED.canonical_bytes())}
     )
     assert response.status_code == HTTPStatus.CONFLICT

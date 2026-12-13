@@ -32,12 +32,11 @@ def prepare_registration(  # noqa: PLR0913
     reject_duplicates: bool = False,
     checked_through: str | None = None,
 ) -> PreparedRegistration:
-    require_forward_window(payload.t_end, floor(clock()))
     canonical = payload.canonical_bytes()
     digest = sha256(canonical).hexdigest()
     if reject_duplicates:
         require_unregistered(chain, digest, checked_through=checked_through)
-        require_forward_window(payload.t_end, floor(clock()))
+    require_forward_window(payload.t_end, floor(clock()))
     memo = memo_text(digest)
     last_valid_block_height = None
     if blockhash is None:

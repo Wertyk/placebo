@@ -34,7 +34,9 @@ rebuild, convert those timestamps to ISO 8601 UTC and pass them to `uv run place
 `--to`, and `--cutoff`, respectively.
 
 Replace `<SNAPSHOT_COMMIT>` in the printed dry-run command with the commit that contains the generated specs and
-journal.
+journal. The dry run prepares a new registration, so it needs a future report time and a valid payer; for the
+published batch-2 it fails after 2026-12-13 00:00 UTC. To check the published batch-2 registration, run
+`uv run placebo registry list` and `uv run placebo semantics manifest --commit 4ffd49fcda385557286ca9adb0409cabf230bee3`.
 
 `batch-2` commits the selected variant `b2-spike-v100000-tp10000-sl4000-h72` (spec `041c9fc6…`) with `n_trials` = 54
 and the journal head `f1824ae1…` (`registry/journals/f1824ae196e7ee059f5777d96f32df6aa52a715f11e5d72a887c8577a12ca49a.json`),
@@ -42,6 +44,9 @@ at Git commit `4ffd49fcda385557286ca9adb0409cabf230bee3`, which holds every one 
 `specs/search/batch-2/`. On the historical cohort the winner's realistic mean was −10.5% per attempt, raw placebo
 p = 0.24 and Šidák-adjusted p = 1.00 for 54 trials. Its forward cohort includes only pools that migrated strictly
 after 2026-12-04 11:00:16 UTC and cuts off at `t_end` = 2026-12-13 00:00 UTC.
+
+Powered by [CoinGecko API](https://www.coingecko.com/en/api) · On-chain data provided by
+[GeckoTerminal](https://www.geckoterminal.com)
 
 ## Source of the published results
 
@@ -91,7 +96,7 @@ reads run with up to eight in flight by default. Use `--candle-concurrency` to c
 set the CoinGecko budget, which defaults to 40,000 attempts. Use repeatable `--authority PUBKEY` options to include
 known historical withdraw authorities. The result lists the authorities scanned and requires complete coverage.
 Reuse an unexpired archive with `--cohort <fingerprint>` when its payload digest, registration signature, window,
-grid and cutoff match. CoinGecko archives expire 24 hours after acquisition.
+grid and cutoff match and its scanned authorities include every `--authority` you pass. CoinGecko archives expire 24 hours after acquisition.
 
 As a disclosed deviation from SEMANTICS_v1 S2, forward results list the IDs and count of migrations excluded after fresh
 post-cutoff HTTP 404 responses from both CoinGecko's candle and pool lookups. A successful candle page or a contradictory
@@ -100,8 +105,8 @@ migration census.
 
 Published forward results are computed from a clean checkout of the public repository so the evaluator commit
 resolves on the server. `--publish` writes `registry/forward/<batch>.json` after the full 10,000 placebo replicates.
-The cohort must use real CoinGecko candles and come from a clean builder whose package-source digest matches the
-evaluator's. Forward publication files are excluded from the checkout's dirty check.
+The cohort must use real CoinGecko candles, record every CoinGecko endpoint it used, and come from a clean builder at
+the evaluator's Git commit and package-source digest. Forward publication files are excluded from the checkout's dirty check.
 
 Version 2 uses kind `placebo/forward` and UTF-8 JSON with sorted object keys, two-space indentation, ASCII escapes and
 one trailing LF. It contains aggregate counts and statistics, cohort fingerprints, registration and code provenance,

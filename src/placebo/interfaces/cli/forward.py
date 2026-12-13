@@ -65,12 +65,13 @@ def forward(  # noqa: PLR0913
         observed = _observation_time(as_of) if as_of is not None else None
         if publish and bootstrap.read_forward_build_info().dirty:
             raise ValueError("Cannot publish a forward result from a dirty checkout.")
+        additional_authorities = tuple(authority or ())
 
         async def acquire(window: CohortWindow) -> LoadedCohort:
             built = await bootstrap.run_cohort_build(
                 window,
                 max_calls=max_calls,
-                additional_authorities=tuple(authority or ()),
+                additional_authorities=additional_authorities,
                 candle_concurrency=candle_concurrency,
                 progress=partial(_candle_progress, max_calls=max_calls),
                 scan_progress=_scan_progress,
@@ -92,7 +93,14 @@ def forward(  # noqa: PLR0913
                 chain, _verified_specs, acquire, bootstrap.load_run_cohort, bootstrap.read_forward_build_info, time
             )
             result = asyncio.run(
-                forward_evaluate(raw, ports, as_of=observed, cohort_fingerprint=cohort, for_publication=publish)
+                forward_evaluate(
+                    raw,
+                    ports,
+                    as_of=observed,
+                    cohort_fingerprint=cohort,
+                    for_publication=publish,
+                    additional_authorities=additional_authorities,
+                )
             )
         if cohort is not None:
             typer.echo("CoinGecko HTTP attempts=0 (reused cohort)")

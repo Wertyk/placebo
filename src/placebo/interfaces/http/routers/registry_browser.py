@@ -31,7 +31,6 @@ from placebo.interfaces.http.registry_input import (
     validated_journal,
 )
 from placebo.interfaces.http.registry_verification import (
-    evaluator_code,
     registration_readiness,
     require_published_provenance,
     verify_registration_steps,
@@ -294,7 +293,7 @@ def registry_detail(request: Request, memo_hash: str) -> dict[str, object]:
         "stale": snapshot.stale,
         "refreshing": snapshot.refreshing,
         "forward": verified.forward,
-        "evaluator_code": evaluator_code(verified.forward),
+        "evaluator_code": verified.evaluator_code,
         **envelope,
     }
 

@@ -13,7 +13,9 @@ from typing import TypedDict
 from placebo import bootstrap
 from placebo.domain.registry.payload import RegistrationPayload
 from placebo.domain.registry.record import RegistrationRecord, verify_registration_commitment
+from placebo.domain.spec.canonical import canonical_bytes
 from placebo.domain.spec.errors import SpecError
+from placebo.domain.spec.model import StrategySpec
 from placebo.interfaces.http.registry_input import CHECKOUT, VerifyRequest, spec_preimages, validated_journal
 from placebo.interfaces.http.schemas import EvaluatorCode, ForwardPublication, RegistryStepStatus
 from placebo.interfaces.published_forward import matches_registration, parse_forward
@@ -26,6 +28,7 @@ from placebo.interfaces.registry_provenance import (
     installed_canonicalizer_digest,
     journal_commitment,
 )
+from placebo.interfaces.spec_input import parse_spec_json
 
 _SPEC_LABEL = "Canonical spec preimages committed in Git"
 _JOURNAL_LABEL = "Trial journal committed in Git"
@@ -46,6 +49,7 @@ class Verification:
     spec_preimages: dict[str, str]
     s15_verified: bool = False
     forward: ForwardPublication | None = None
+    evaluator_code: EvaluatorCode | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +59,7 @@ class PayloadProvenance:
     specs: Step
     journal: Step
     preimages: dict[str, str]
+    committed_specs: dict[str, StrategySpec]
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +159,7 @@ def _committed_preimages(
     wanted = set(payload.specs)
     required = wanted | (journal_hashes if submitted_journal_specs is None else submitted_journal_specs)
     try:
-        available = committed_spec_preimages(payload.git_commit, required, cwd=CHECKOUT)
+        available = committed_spec_preimages(payload.git_commit, required, cwd=CHECKOUT, original_blobs=True)
     except OSError, ValueError:
         return CommittedPreimages({}, specs, journal, None, journal_missing)
     missing_specs = len(required - available.keys())
@@ -228,7 +233,9 @@ def _payload_provenance(payload: RegistrationPayload) -> PayloadProvenance:
         git_unknown=semantics["status"] == "unknown",
         canonicalizer_matches=canonicalizer["status"] == "pass",
     )
-    return PayloadProvenance(semantics, canonicalizer, committed.specs, committed.journal, committed.preimages)
+    committed_specs = {digest: parse_spec_json(raw.encode("utf-8")) for digest, raw in committed.preimages.items()}
+    preimages = {digest: canonical_bytes(spec).decode("ascii") for digest, spec in committed_specs.items()}
+    return PayloadProvenance(semantics, canonicalizer, committed.specs, committed.journal, preimages, committed_specs)
 
 
 def _published_provenance(payload: RegistrationPayload) -> PayloadProvenance:
@@ -345,11 +352,14 @@ def verify_registration_steps(  # noqa: PLR0913
         preimages, revealed = _revealed_preimages(payload, reveal)
         steps.extend(revealed)
     publication = None
+    evaluator = None
     if verified and authority is not None and forward_dir is not None:
-        published_step, publication = _published_forward(forward_dir, payload, authority, now=clock())
+        published_step, publication, evaluator = _published_forward(
+            forward_dir, payload, authority, provenance.committed_specs, now=clock()
+        )
         if published_step is not None:
             forward = published_step
-    return Verification([*steps, forward], preimages, verified, publication)
+    return Verification([*steps, forward], preimages, verified, publication, evaluator)
 
 
 def _utc(timestamp: int) -> str:
@@ -360,21 +370,48 @@ def _utc(timestamp: int) -> str:
 
 
 def _published_forward(
-    directory: Path, payload: RegistrationPayload, authority: RegistrationRecord, *, now: float
-) -> tuple[Step | None, ForwardPublication | None]:
+    directory: Path,
+    payload: RegistrationPayload,
+    authority: RegistrationRecord,
+    committed_specs: dict[str, StrategySpec],
+    *,
+    now: float,
+) -> tuple[Step | None, ForwardPublication | None, EvaluatorCode | None]:
     try:
         path = directory / batch_filename(payload.batch)
         publication = parse_forward(path.read_bytes())
-        if not matches_registration(publication, payload, authority, now=now):
+        if not matches_registration(publication, payload, authority, committed_specs, now=now):
             raise ValueError("forward result does not match the registration")
     except FileNotFoundError:
-        return None, None
+        return None, None, None
     except OSError, ValueError, OverflowError, RecursionError:
         _logger.warning("Invalid or mismatching forward publication for registry memo %s", authority.memo_hash)
         return (
             _step("forward", _FORWARD_LABEL, "fail", "Published forward result does not match this registration"),
             None,
+            None,
         )
+    provenance = publication.provenance
+    builder = publication.cohort.builder
+    if builder.source_sha256 != provenance.source_sha256:
+        detail = "Cohort builder source digest does not match the evaluator."
+        return _step("forward", _FORWARD_LABEL, "fail", detail), None, None
+    commits = [("Evaluator", provenance.git_sha)]
+    if builder.git_sha != provenance.git_sha:
+        commits.append(("Cohort builder", builder.git_sha))
+    evaluator: EvaluatorCode = "verified"
+    for role, commit in commits:
+        try:
+            actual = bootstrap.committed_source_digest(commit, cwd=CHECKOUT)
+        except bootstrap.GitCommitUnavailableError:
+            evaluator = "self_reported"
+            continue
+        except OSError, ValueError:
+            detail = f"{role} source digest could not be verified."
+            return _step("forward", _FORWARD_LABEL, "fail", detail), None, None
+        if actual != provenance.source_sha256:
+            detail = f"{role} source digest does not match the published digest."
+            return _step("forward", _FORWARD_LABEL, "fail", detail), None, None
     if publication.status == "provisional":
         detail = (
             f"Provisional forward result as of {_utc(publication.as_of)}; "
@@ -382,15 +419,4 @@ def _published_forward(
         )
     else:
         detail = f"Final forward result (cutoff {_utc(publication.cutoff_unix)})"
-    return _step("forward", _FORWARD_LABEL, "pass", detail), publication
-
-
-def evaluator_code(publication: ForwardPublication | None) -> EvaluatorCode | None:
-    if publication is None:
-        return None
-    provenance = publication.provenance
-    try:
-        actual = bootstrap.committed_source_digest(provenance.git_sha, cwd=CHECKOUT)
-    except OSError, ValueError:
-        return "self_reported"
-    return "verified" if actual == provenance.source_sha256 else "self_reported"
+    return _step("forward", _FORWARD_LABEL, "pass", detail), publication, evaluator

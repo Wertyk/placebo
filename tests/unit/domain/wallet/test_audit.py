@@ -268,6 +268,25 @@ def test_wallet_verdict_uses_adjusted_p_and_sign() -> None:
     assert wallet_statistics(evidence, 1, incomplete=True).verdict.status == "inconclusive"
 
 
+def test_zero_pnl_from_rejected_wallet_lots_is_unprofitable() -> None:
+    cohort = wallet_cohort([[1, 1, 1, 0.5]] * 32)
+    cohort = replace(
+        cohort,
+        open_q0_lamports=np.array([100_000_000] * 16 + [100_000_000_000] * 16),
+        provenance=replace(cohort.provenance, fingerprint=""),
+    )
+    tape = [
+        trade for pool in cohort.pool_ids[:16] for trade in (swap(10, 1, pool=pool), swap(610, 1, buy=False, pool=pool))
+    ]
+    matched = match_rounds(cohort, tape, dict.fromkeys(cohort.pool_ids, "base"))
+    evidence = audit_rounds(cohort, matched, "wallet")
+    statistics = wallet_statistics(evidence, 1)
+
+    assert (evidence.used, evidence.slippage_rejected, evidence.t_obs) == (16, 16, 0)
+    assert statistics.adjusted_p_value == 1 / 10001
+    assert statistics.verdict.status == "beats_placebo_unprofitable"
+
+
 def test_splitting_an_exit_into_ten_fills_keeps_one_draw_and_verdict() -> None:
     cohort = wallet_cohort([[1, 1, 1, 2]] * 16 + [[1] * 4] * 16)
     mints = dict.fromkeys(cohort.pool_ids, "base")
@@ -337,6 +356,16 @@ def test_settlement_weights_open_units_in_the_original_buy_lot() -> None:
 def test_order_dependent_open_exposure_cannot_confirm_cutoff_settlement() -> None:
     cohort = wallet_cohort([[1] * 5])
     trades = [swap(310, 1), replace(swap(310, 1, buy=False), tx_hash="other")]
+    matched = match_rounds(cohort, trades, dict.fromkeys(cohort.pool_ids, "base"))
+    evidence = audit_rounds(cohort, matched, "wallet", replicates=32, settle_at_cutoff=True)
+    assert evidence.unpriced_settlements == 1
+
+
+def test_last_bar_sale_with_missing_cutoff_price_counts_as_unpriced_settlement() -> None:
+    tradeable = np.ones((1, 4), dtype=bool)
+    tradeable[0, -1] = False
+    cohort = wallet_cohort([[1] * 4], tradeable=tradeable)
+    trades = [swap(10, 1), swap(910, 1, buy=False)]
     matched = match_rounds(cohort, trades, dict.fromkeys(cohort.pool_ids, "base"))
     evidence = audit_rounds(cohort, matched, "wallet", replicates=32, settle_at_cutoff=True)
     assert evidence.unpriced_settlements == 1

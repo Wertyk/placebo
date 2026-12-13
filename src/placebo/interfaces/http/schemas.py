@@ -327,7 +327,7 @@ class ForwardFallbackStratumResponse(ReportModel):
 
 class ForwardSpecResponse(ReportModel):
     spec_sha256: ForwardDigest
-    name: str | None
+    name: str | None = None
     status: ForwardRowStatus
     reason: str | None
     counts: ForwardCountsResponse | None

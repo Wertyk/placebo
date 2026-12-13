@@ -5,6 +5,10 @@ class PlaceboError(Exception):
     """Base for expected Placebo failures."""
 
 
+class ExpiredCoinGeckoArchiveError(ValueError):
+    """The archive has exceeded the provider's absolute acquisition age."""
+
+
 class PlanUnavailable(PlaceboError):  # noqa: N818
     """The subscription does not provide the requested feature."""
 

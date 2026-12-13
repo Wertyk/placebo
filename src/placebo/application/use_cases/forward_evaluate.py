@@ -15,7 +15,7 @@ from placebo.application.use_cases.read_registry import read_registry
 from placebo.application.use_cases.run_strategy import BuildInfo, BuildInfoReader, LoadedCohort, run_strategy
 from placebo.domain.cohort.builder import forward_cutoff, forward_grid_start
 from placebo.domain.cohort.model import BAR_SECONDS, CandleProvider
-from placebo.domain.errors import PlaceboError
+from placebo.domain.errors import ExpiredCoinGeckoArchiveError, PlaceboError
 from placebo.domain.registry.payload import RegistrationPayload
 from placebo.domain.registry.record import RegistrationRecord, verify_registration_commitment
 from placebo.domain.semantics.version import PLACEBO_B, PLACEBO_COLLISION_STATUS
@@ -163,13 +163,14 @@ class ForwardResult:
     specs: tuple[ForwardSpec, ...]
 
 
-async def forward_evaluate(
+async def forward_evaluate(  # noqa: PLR0913
     raw: bytes,
     ports: ForwardPorts,
     *,
     as_of: int | None = None,
     cohort_fingerprint: str | None = None,
     for_publication: bool = False,
+    additional_authorities: tuple[str, ...] = (),
 ) -> ForwardResult:
     """Verify chain and source commitments before acquiring data."""
     payload = _payload(raw)
@@ -212,8 +213,13 @@ async def forward_evaluate(
     params = data.provenance.params
     builder = _cohort_builder(params)
     uncovered = _authorities(params, "uncovered_authorities")
+    scanned = _authorities(params, "withdraw_authorities")
+    if cohort_fingerprint is not None and (missing := sorted(set(additional_authorities).difference(scanned))):
+        raise ForwardCohortError(f"Reused cohort is missing requested withdraw authorities: {', '.join(missing)}")
     if for_publication:
         require_publishable_builder(builder, provenance, uncovered)
+        if not loaded.coingecko_endpoints_complete:
+            raise ForwardCohortError("Cannot publish a cohort with incomplete CoinGecko endpoint history. Rebuild it.")
     cohort = ForwardCohort(
         data.provenance.fingerprint,
         data.evaluation_fingerprint,
@@ -224,19 +230,13 @@ async def forward_evaluate(
         data.provenance.no_trade_pool_count,
         loaded.coingecko_endpoints,
         data.provenance.candle_provider,
-        _authorities(params, "withdraw_authorities"),
+        scanned,
         uncovered,
         builder,
         coingecko_unindexed_pool_ids=data.provenance.coingecko_unindexed_pool_ids,
         coingecko_unindexed_pool_count=data.provenance.coingecko_unindexed_pool_count,
     )
-    try:
-        rows = tuple(
-            _evaluate(spec_hash, specs[spec_hash], loaded, provenance, payload.n_trials, provisional=cutoff.provisional)
-            for spec_hash in payload.specs
-        )
-    except (Exception, KeyboardInterrupt) as error:
-        raise ForwardEvaluationError(f"{payload.batch} evaluation aborted: {type(error).__name__}: {error}") from error
+    rows = _evaluate_rows(payload, specs, loaded, provenance, ports.clock, provisional=cutoff.provisional)
     return ForwardResult(
         batch=payload.batch,
         payload_sha256=digest,
@@ -362,6 +362,31 @@ def require_publishable_builder(builder: CohortBuilder, evaluator: BuildInfo, un
         raise ForwardCohortError(
             "Cannot publish: cohort builder source_sha256 differs from the evaluator. Rebuild with this evaluator."
         )
+
+
+def _evaluate_rows(  # noqa: PLR0913
+    payload: RegistrationPayload,
+    specs: Mapping[str, StrategySpec],
+    loaded: LoadedCohort,
+    provenance: BuildInfo,
+    clock: Callable[[], float],
+    *,
+    provisional: bool,
+) -> tuple[ForwardSpec, ...]:
+    """Check the archive's 24-hour ceiling before each spec and after the batch."""
+    rows = []
+    try:
+        for spec_hash in payload.specs:
+            loaded.cohort.provenance.require_current_coingecko(clock())
+            rows.append(
+                _evaluate(spec_hash, specs[spec_hash], loaded, provenance, payload.n_trials, provisional=provisional)
+            )
+        loaded.cohort.provenance.require_current_coingecko(clock())
+    except ExpiredCoinGeckoArchiveError as error:
+        raise ForwardCohortError(str(error)) from error
+    except (Exception, KeyboardInterrupt) as error:
+        raise ForwardEvaluationError(f"{payload.batch} evaluation aborted: {type(error).__name__}: {error}") from error
+    return tuple(rows)
 
 
 def _evaluate(  # noqa: PLR0913

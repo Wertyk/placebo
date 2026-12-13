@@ -11,6 +11,8 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
+from placebo.domain.errors import ExpiredCoinGeckoArchiveError
+
 BAR_SECONDS = 300
 COINGECKO_COHORT_MAX_AGE_SECONDS = 24 * 60 * 60
 MAX_GLOBAL_BARS = int(np.iinfo(np.int64).max)
@@ -101,6 +103,14 @@ class Provenance:
     @property
     def is_coingecko(self) -> bool:
         return self.candle_provider == "coingecko"
+
+    def is_current_coingecko(self, now: float) -> bool:
+        acquired = self.acquired_at_unix
+        return self.is_coingecko and acquired is not None and 0 <= now - acquired < COINGECKO_COHORT_MAX_AGE_SECONDS
+
+    def require_current_coingecko(self, now: float) -> None:
+        if self.is_coingecko and not self.is_current_coingecko(now):
+            raise ExpiredCoinGeckoArchiveError("invalid CoinGecko origin or archive exceeds the 24-hour ceiling")
 
     @property
     def no_trade_pool_count(self) -> int:

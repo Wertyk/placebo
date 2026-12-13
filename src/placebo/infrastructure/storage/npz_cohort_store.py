@@ -24,6 +24,7 @@ from numpy.lib import format as npy
 
 from placebo.application.use_cases.run_strategy import MAX_CALENDAR_BARS
 from placebo.domain.cohort.model import COHORT_ARRAY_FIELDS, COINGECKO_COHORT_MAX_AGE_SECONDS, Cohort, Provenance
+from placebo.domain.errors import ExpiredCoinGeckoArchiveError
 
 _FORMAT = "placebo/cohort-npz/v5"
 _PRIOR_FORMAT = "placebo/cohort-npz/v4"
@@ -54,10 +55,6 @@ _PLACEBO_FORMATS = frozenset((_FORMAT, _PRIOR_FORMAT, *_LEGACY_FORMATS))
 type _ExpiryOrigin = tuple[str | None, object]
 
 
-class ExpiredCoinGeckoArchiveError(ValueError):
-    """The archive has exceeded the provider's absolute acquisition age."""
-
-
 def _lock_file(target: Path) -> Path:
     key = sha256(target.name.casefold().encode("utf-8", errors="surrogateescape")).hexdigest()
     return target.parent.resolve() / f".placebo-npz-{key}.lock"
@@ -77,14 +74,19 @@ def _target_lock(target: Path) -> Generator[None]:
 def _writer_archive(directory: Path) -> Generator[tuple[Path, IO[bytes]]]:
     from fcntl import LOCK_EX, flock  # noqa: PLC0415
 
-    with NamedTemporaryFile(dir=directory, prefix=_TEMP_PREFIX, suffix=".npz", delete=False) as archive:
-        temporary = Path(archive.name)
-        try:
-            # Lock the inode before writing any identifiable content and keep it locked through publication.
-            flock(archive.fileno(), LOCK_EX)
-            yield temporary, archive
-        finally:
-            temporary.unlink(missing_ok=True)
+    while True:
+        with NamedTemporaryFile(dir=directory, prefix=_TEMP_PREFIX, suffix=".npz", delete=False) as archive:
+            temporary = Path(archive.name)
+            try:
+                # Lock the inode before writing any content and keep it locked through publication.
+                flock(archive.fileno(), LOCK_EX)
+                if not temporary.exists():
+                    # An all-ages purge can lock and unlink the empty file first.
+                    continue
+                yield temporary, archive
+                return
+            finally:
+                temporary.unlink(missing_ok=True)
 
 
 def save_cohort(path: str | Path, cohort: Cohort) -> None:
@@ -555,18 +557,18 @@ def purge_coingecko_archives(directory: Path, *, all_ages: bool = False) -> int:
         for name in files:
             path = root / name
             if name.startswith(_TEMP_PREFIX) and name.endswith(".npz"):
-                removed += _remove_abandoned_writer_archive(path)
+                removed += _remove_abandoned_writer_archive(path, all_ages=all_ages)
             else:
                 removed += _remove_coingecko_archive(path, clock=clock, max_metadata_bytes=_MAX_PURGE_METADATA_BYTES)
     return removed
 
 
-def _remove_abandoned_writer_archive(path: Path) -> bool:
+def _remove_abandoned_writer_archive(path: Path, *, all_ages: bool) -> bool:
     from fcntl import LOCK_EX, LOCK_NB, flock  # noqa: PLC0415
 
     try:
         before = path.lstat()
-        if not S_ISREG(before.st_mode) or time() - before.st_mtime < _TEMP_GRACE_SECONDS:
+        if not S_ISREG(before.st_mode) or (not all_ages and time() - before.st_mtime < _TEMP_GRACE_SECONDS):
             return False
         with fdopen(open_fd(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK), "rb") as stream:
             inode = fstat(stream.fileno())
@@ -574,7 +576,7 @@ def _remove_abandoned_writer_archive(path: Path) -> bool:
                 return False
             flock(stream.fileno(), LOCK_EX | LOCK_NB)
             current = path.lstat()
-            if not samestat(inode, current) or time() - current.st_mtime < _TEMP_GRACE_SECONDS:
+            if not samestat(inode, current) or (not all_ages and time() - current.st_mtime < _TEMP_GRACE_SECONDS):
                 return False
             path.unlink()
     except FileNotFoundError, BlockingIOError:

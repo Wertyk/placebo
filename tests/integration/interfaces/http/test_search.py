@@ -6,6 +6,9 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from placebo.domain.semantics.version import PLACEBO_B
+from placebo.domain.stats.multiple_testing import sidak_adjusted_p_value
+from placebo.domain.stats.verdict import verdict
 from placebo.interfaces.http.app import create_app
 from placebo.interfaces.http.limits import Limits
 from placebo.interfaces.http.rate_limit import Rate
@@ -35,6 +38,38 @@ def test_public_search_preserves_file_and_source_provenance() -> None:
         "The result is indistinguishable from luck at 5% after the Šidák adjustment."
     )
     assert body == saved
+
+
+def test_search_zero_pnl_uses_the_same_verdict_text_as_the_evaluator(tmp_path: Path) -> None:
+    saved = json.loads((ROOT / "registry/search/batch-2.json").read_bytes())
+    digest = saved["selected"]["spec_sha256"]
+    p_value = 1 / (PLACEBO_B + 1)
+    adjusted = sidak_adjusted_p_value(p_value, saved["n_trials"])
+    for row in saved["variants"]:
+        if row["spec_sha256"] == digest:
+            row.update(
+                t_obs=0.0,
+                realistic_mean_net_return=0.0,
+                p_value=p_value,
+                adjusted_p_value=adjusted,
+                verdict_status="beats_placebo_unprofitable",
+            )
+            saved["selected"] = row
+        elif row["t_obs"] is not None:
+            row["t_obs"] = -abs(row["t_obs"]) - 0.1
+    expected = verdict(
+        n_attempts=saved["selected"]["uncensored_attempts"],
+        degenerate_null=False,
+        status="ok",
+        adjusted_significance_unattainable=False,
+        adjusted_p_value=adjusted,
+        t_obs=0.0,
+    )
+    path = tmp_path / "batch-2.json"
+    path.write_text(json.dumps(saved))
+    response = TestClient(create_app(search_path=path)).get(ROUTE)
+    assert response.status_code == HTTPStatus.OK
+    assert response.json()["selected_verdict"]["text"] == expected.text
 
 
 def test_search_missing_and_rate_limited_in_the_read_group(tmp_path: Path) -> None:

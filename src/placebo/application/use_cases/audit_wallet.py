@@ -9,7 +9,7 @@ from json import loads
 from threading import Event
 
 from placebo.application.ports import WalletAuditTape
-from placebo.domain.cohort.model import COINGECKO_COHORT_MAX_AGE_SECONDS, Cohort
+from placebo.domain.cohort.model import Cohort
 from placebo.domain.errors import CallBudgetExceeded, PlaceboError
 from placebo.domain.market.models import Trade, WalletTrade, new_trades
 from placebo.domain.universe.migration import WSOL_MINT
@@ -72,12 +72,7 @@ def validate_wallet_inputs(address: str, k: int) -> None:
 
 
 def _require_real_cohort(cohort: Cohort, now: float) -> None:
-    acquired = cohort.provenance.acquired_at_unix
-    if (
-        not cohort.provenance.is_coingecko
-        or acquired is None
-        or not 0 <= now - acquired < COINGECKO_COHORT_MAX_AGE_SECONDS
-    ):
+    if not cohort.provenance.is_current_coingecko(now):
         raise ValueError(NO_DAILY_COHORT)
 
 
@@ -139,16 +134,20 @@ async def _read_mints(
     return mints, candidates <= mints.keys()
 
 
-async def _price(cohort: Cohort, matched: MatchedRounds, address: str) -> tuple[WalletEvidence, WalletEvidence]:
+async def _price(
+    cohort: Cohort, matched: MatchedRounds, address: str, clock: Callable[[], float]
+) -> tuple[WalletEvidence, WalletEvidence]:
     cancelled = Event()
 
+    def check_cancelled() -> bool:
+        _require_real_cohort(cohort, clock())
+        return cancelled.is_set()
+
     def price() -> tuple[WalletEvidence, WalletEvidence]:
-        closed = audit_rounds(cohort, matched, address, cancelled=cancelled.is_set)
-        cutoff = (
-            audit_rounds(cohort, matched, address, settle_at_cutoff=True, cancelled=cancelled.is_set)
-            if matched.settlements or matched.ambiguous_open_lots
-            else closed
-        )
+        closed = audit_rounds(cohort, matched, address, cancelled=check_cancelled)
+        cutoff = closed
+        if matched.settlements or matched.ambiguous_open_lots:
+            cutoff = audit_rounds(cohort, matched, address, settle_at_cutoff=True, cancelled=check_cancelled)
         return closed, cutoff
 
     worker = create_task(to_thread(price))
@@ -187,9 +186,11 @@ async def audit_wallet(  # noqa: PLR0913, PLR0917 - public use-case contract
     start = end - _TRADE_WINDOW
     with ports.limit_attempts(budget):
         tape, trade_issue = await _read_trades(address, ports, left, start, end)
+        _require_real_cohort(cohort, clock())
         mints, have_mints = await _read_mints(ports, cohort, tape, left)
+    _require_real_cohort(cohort, clock())
     matched = match_rounds(cohort, tape, mints)
-    evidence, settled = await _price(cohort, matched, address)
+    evidence, settled = await _price(cohort, matched, address, clock)
     issues = []
     if trade_issue is not None:
         issues.append(trade_issue)
@@ -202,6 +203,7 @@ async def audit_wallet(  # noqa: PLR0913, PLR0917 - public use-case contract
     if matched.coverage.unresolved_swaps:
         issues.append("Some returned swaps could not be classified. Coverage uses known WSOL volume.")
     statistics, settled_statistics = confirmed_wallet_statistics(evidence, settled, k, incomplete=bool(issues))
+    _require_real_cohort(cohort, clock())
     return WalletAudit(
         cohort.provenance.fingerprint,
         cohort.t0_unix,

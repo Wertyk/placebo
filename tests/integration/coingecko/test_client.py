@@ -257,6 +257,58 @@ def test_malformed_http_200_chart_blocks_exclusion_only_for_the_matched_pair(pai
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("retains_bar", [False, True], ids=["drops-bar", "retains-bar"])
+def test_paginated_candle_retry_preserves_bar_beyond_cursor(retains_bar: bool) -> None:
+    launch = int(GRID.timestamp())
+    cutoff = GRID + timedelta(minutes=75)
+    first_cursor = int(cutoff.timestamp()) - 1
+    retry_bars = (65, 60, 0) if retains_bar else (60, 0)
+    pages = iter(
+        [
+            ("token", first_cursor, (60,)),
+            ("token", launch + 60 * 60, (65, 60, 3, 0)),
+            ("token", first_cursor, retry_bars),
+            ("usd", first_cursor, retry_bars),
+        ]
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v3/onchain/pools/megafilter":
+            return httpx.Response(200, json={"data": []})
+        assert request.url.path == "/api/v3/onchain/networks/solana/pools/pool/ohlcv/minute"
+        currency, cursor, bars = next(pages)
+        assert (request.url.params["currency"], request.url.params["before_timestamp"]) == (currency, str(cursor))
+        return httpx.Response(
+            200,
+            json={
+                "meta": {"base": {"address": "mint-pool"}, "quote": {"address": WSOL_MINT}},
+                "data": {"attributes": {"ohlcv_list": [[launch + minute * 60, 1, 1, 1, 1, 1] for minute in bars]}},
+            },
+        )
+
+    async def sleep(_seconds: float) -> None:
+        pass
+
+    async def run() -> None:
+        window = CohortWindow(START - timedelta(seconds=1), cutoff, cutoff, forward=True)
+        async with CoinGeckoClient(SENTINEL, transport=httpx.MockTransport(respond), now=NOW.timestamp) as client:
+            built = await build_cohort(
+                Source(("pool",)),
+                CoinGecko(client),
+                window,
+                is_canonical_pool=lambda _: True,
+                clock=lambda: NOW,
+                sleep=sleep,
+            )
+
+        assert next(pages, None) is None
+        assert (built.cohort is not None) == retains_bar
+        assert (built.report.candle_retried, built.report.candle_recovered) == (1, int(retains_bar))
+        assert [gap.reason for gap in built.report.candle_gaps] == ([] if retains_bar else ["retry_lost_bars"])
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("status", [200, 404, 503])
 def test_plan_error_takes_precedence_over_http_status_and_freshness(status: int) -> None:
     response = httpx.Response(status, json={"status": {"error_code": 10005}}, headers={"Age": "invalid"})
@@ -409,7 +461,10 @@ def test_record_fresh_and_replay_only_unexpired_responses(tmp_path: Path, monkey
     assert requests == len(("first capture", "fresh capture"))
 
 
-@pytest.mark.parametrize(("age", "date", "origin"), [("3", None, 97), ("3", 98, 97), ("1", 96, 96), (None, 99, 99)])
+@pytest.mark.parametrize(
+    ("age", "date", "origin"),
+    [("3", None, 97), ("3", 98, 97), ("1", 96, 96), (None, 99, 99), ("0, 45", 98, 55), ("45, 0", 98, 55)],
+)
 def test_origin_is_preserved_in_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, age: str | None, date: int | None, origin: int
 ) -> None:
@@ -434,6 +489,7 @@ def test_origin_is_preserved_in_cache(
             assert client.last_receipt_unix == origin
             assert client.last_received_at_unix == clock
             assert client.last_response_date_unix == date
+            assert client.last_response_age_seconds == max(map(int, (age or "0").split(",")))
             cached = cache.lookup(request_key("GET", path, {}))
             assert cached is not None
             assert cached.stored_at == origin

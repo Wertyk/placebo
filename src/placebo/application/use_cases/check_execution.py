@@ -2,13 +2,14 @@
 
 from asyncio import to_thread
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from itertools import batched
 from math import isclose
 from random import Random
+from time import time
 from typing import Literal
 
 from placebo.application.market_origin import valid_response_origin
@@ -47,7 +48,7 @@ METHOD = (
     "Error in bp is 10,000 times (model minus actual) divided by actual. P90 uses nearest rank."
 )
 _PAGE_SIZE = 300
-_POOL_BATCH_SIZE = 50
+POOL_METADATA_BATCH_SIZE = 50
 _TOLERANCE = 1e-6
 _LAMPORTS_PER_SOL = 10**WSOL_DECIMALS
 type UnpricedStatus = Literal["no_tape", "ambiguous", "incomplete"]
@@ -80,10 +81,12 @@ async def check_execution(  # noqa: PLR0913
     seed: int = 0,
     *,
     rpc: BuyEvidenceSource,
+    clock: Callable[[], float] = time,
 ) -> ExecutionCheck:
     """Sample filled entries without replacement and compare them separately from evaluation."""
     if type(sample) is not int or sample < 1:
         raise ValueError("sample must be a positive integer")
+    cohort.provenance.require_current_coingecko(clock())
     _, strategy = strategy_fills(spec, cohort)
     entries = sorted(strategy.trades, key=lambda trade: (trade.pool_id, trade.entry_fill_bar))
     rng = Random(seed)  # noqa: S311 - reproducible statistical sampling
@@ -92,6 +95,7 @@ async def check_execution(  # noqa: PLR0913
     attempts_before = ports.attempts
     rpc_before = rpc.rpc_attempts
     base_mints = await _pool_base_mints(ports, [entry.pool_id for entry in sampled])
+    cohort.provenance.require_current_coingecko(clock())
     rows = []
     errors = []
     tape_matches: Counter[str] = Counter()
@@ -104,11 +108,13 @@ async def check_execution(  # noqa: PLR0913
             rows.append(ExecutionRow(pool, timestamp, "incomplete"))
             continue
         first = await _first_buy(ports, pool, base, datetime.fromtimestamp(timestamp, UTC))
+        cohort.provenance.require_current_coingecko(clock())
         if not isinstance(first, Trade):
             rows.append(ExecutionRow(pool, timestamp, first))
             continue
         decimals = int(cohort.base_decimals[pool_row])
         read = await to_thread(rpc.read_buy, BuyRequest(pool, base, decimals, first))
+        cohort.provenance.require_current_coingecko(clock())
         if isinstance(read, str):
             rows.append(ExecutionRow(pool, timestamp, read))
             continue
@@ -136,7 +142,7 @@ async def check_execution(  # noqa: PLR0913
 
 async def _pool_base_mints(tape: ExecutionTradeTape, pools: Sequence[str]) -> dict[str, str]:
     result = {}
-    for batch in batched(pools, _POOL_BATCH_SIZE, strict=False):
+    for batch in batched(pools, POOL_METADATA_BATCH_SIZE, strict=False):
         for snapshot in await tape.pools_multi("solana", batch):
             ref = snapshot.ref
             if ref.address in batch and ref.dex_id == "pumpswap":
@@ -151,6 +157,7 @@ async def _pool_base_mints(tape: ExecutionTradeTape, pools: Sequence[str]) -> di
 async def _first_buy(tape: ExecutionTradeTape, pool: str, base: str, start: datetime) -> Trade | UnpricedStatus:
     close = start + timedelta(seconds=BAR_SECONDS)
     first: Trade | None = None
+    unresolved: tuple[datetime, int] | None = None
     ambiguous = False
     seen: set[str] = set()
     seen_trades: set[str | Trade] = set()
@@ -170,19 +177,24 @@ async def _first_buy(tape: ExecutionTradeTape, pool: str, base: str, start: date
         cursor = page.next_cursor
         if origin is None or origin < close.timestamp() or not page.cursor_known or cursor in seen:
             return "incomplete"
-        buys = (
-            trade
-            for trade in page.items
-            if start <= trade.block_timestamp < close
-            and trade.from_token_address == WSOL_MINT
-            and trade.to_token_address == base
-        )
+        buys = []
+        for trade in page.items:
+            if not start <= trade.block_timestamp < close:
+                continue
+            source, target = trade.from_token_address, trade.to_token_address
+            if source == WSOL_MINT and target == base:
+                buys.append(trade)
+            elif source in (None, "", WSOL_MINT) and target in (None, "", base):
+                order = _order(trade)
+                unresolved = min(unresolved, order) if unresolved is not None else order
         for trade in new_trades(buys, seen_trades):
             if first is None or _order(trade) < _order(first):
                 first, ambiguous = trade, False
             elif _order(trade) == _order(first):
                 ambiguous = True
         if cursor is None:
+            if unresolved is not None and (first is None or unresolved <= _order(first)):
+                return "incomplete"
             if ambiguous:
                 return "ambiguous"
             return first if first is not None else "no_tape"

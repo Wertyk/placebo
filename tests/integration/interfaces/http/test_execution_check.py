@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from placebo.application.use_cases.check_execution import METHOD, TRADE_ENDPOINT
+from placebo.application.use_cases.check_execution import METHOD
 from placebo.domain.engine.execution_check import summarize_errors
+from placebo.interfaces.execution_report import REPORT_PATH
 from placebo.interfaces.http.app import create_app
 from placebo.interfaces.http.limits import Limits
 from placebo.interfaces.http.rate_limit import Rate
@@ -19,24 +20,13 @@ CURVE = "curve_price_error_bp"
 
 @pytest.fixture
 def document() -> dict:
+    provenance = json.loads(REPORT_PATH.read_bytes())["provenance"]
     return {
         "kind": "placebo_execution_check",
         "version": 3,
         "method": METHOD,
         "seed": 0,
-        "provenance": {
-            "run_id": "a" * 64,
-            "spec_sha256": "b" * 64,
-            "cohort_fingerprint": "c" * 64,
-            "evaluation_fingerprint": "d" * 64,
-            "git_sha": "e" * 40,
-            "dirty": False,
-            "source_sha256": "f" * 64,
-            "coingecko_endpoint": TRADE_ENDPOINT,
-            "coingecko_http_attempts": 2,
-            "rpc_http_attempts": 1,
-            "computed_at": 1_800_000_000,
-        },
+        "provenance": {**provenance, "coingecko_http_attempts": 3, "rpc_http_attempts": 1},
         "tape_sol_matches": {"gross": 1, "curve": 0, "curve_plus_lp_fee": 0, "none": 0},
         "rows": [
             {
@@ -132,6 +122,27 @@ def test_execution_check_rejects_bad_schema_or_inconsistent_summary(
 def test_execution_check_rejects_repeated_pool_with_different_fill_bar(tmp_path: Path, document: dict) -> None:
     path = tmp_path / "execution.json"
     document["rows"][1].update(pool_id=document["rows"][0]["pool_id"], fill_bar_time=900)
+    path.write_text(json.dumps(document))
+    with TestClient(create_app(execution_check_path=path)) as client:
+        assert client.get("/api/execution-check").status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+
+
+def test_execution_check_accepts_published_snapshot() -> None:
+    with TestClient(create_app(execution_check_path=REPORT_PATH)) as client:
+        response = client.get("/api/execution-check")
+    assert response.status_code == HTTPStatus.OK
+    assert response.json()["available"]
+    expected = json.loads(REPORT_PATH.read_bytes())
+    assert response.json()["summary"] == expected["summary"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("run_id", "0" * 64), ("source_sha256", "0" * 64), ("coingecko_http_attempts", 0)]
+)
+def test_execution_check_rejects_impossible_published_provenance(tmp_path: Path, field: str, value: str | int) -> None:
+    path = tmp_path / "execution.json"
+    document = json.loads(REPORT_PATH.read_bytes())
+    document["provenance"][field] = value
     path.write_text(json.dumps(document))
     with TestClient(create_app(execution_check_path=path)) as client:
         assert client.get("/api/execution-check").status_code == HTTPStatus.INTERNAL_SERVER_ERROR

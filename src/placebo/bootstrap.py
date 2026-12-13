@@ -475,7 +475,7 @@ async def run_execution_check(  # noqa: PLR0913
             max_calls=max_rpc,
         )
         async with coingecko(config, fresh=True, max_calls=max_calls, cache_responses=False) as tape:
-            result = await check_execution(spec, cohort, tape, sample, seed, rpc=SolanaBuyEvidence(rpc))
+            result = await check_execution(spec, cohort, tape, sample, seed, rpc=SolanaBuyEvidence(rpc), clock=time)
     if read_build_info(refresh_status=True) != build:
         raise ValueError("checkout changed during the execution check")
     return identity, result

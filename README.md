@@ -29,15 +29,16 @@ Volume-spike panel from the 54-variant batch-2 search, with the rule-selected wi
 Journal head `f1824ae196e7ee059f5777d96f32df6aa52a715f11e5d72a887c8577a12ca49a`.
 Cohort `68eb48d57a99c2324987f5e863a1d769c480e8d3a0cc4f2beacf3d6d283bb36e`.
 
-![Registry page showing verification of batch 1](media/registry.png)
+![Registry page showing the final forward result of batch 1](media/registry.png)
 
-Registry. Verification of `batch-1`. Payload `1bc09db8adf7fe97d96697e368d5ef8fea945bd722cf1342a04c425c7615de93`.
+Registry. Final forward result of `batch-1` at the registered cutoff, with verified evaluator code and the verdict for each strategy. Payload
+`1bc09db8adf7fe97d96697e368d5ef8fea945bd722cf1342a04c425c7615de93`.
 Transaction `63WmHRzZiis411XF8RJQWZxPcxeuzWQDdHp2By8e4AT4NMy6QYKtMn8Fb2yDuyGKPpJsYzWc1b3CNorydb9rvBNB`.
 
-Every chart built from market data carries CoinGecko and GeckoTerminal attribution, visible in the landing, lab
-and search screenshots.
+Every chart and result built from market data carries CoinGecko and GeckoTerminal attribution, visible in all four
+screenshots.
 
-Powered by [CoinGecko](https://www.coingecko.com/en/api) · On-chain data provided by
+Powered by [CoinGecko API](https://www.coingecko.com/en/api) · On-chain data provided by
 [GeckoTerminal](https://www.geckoterminal.com)
 
 ## Quick start
@@ -323,7 +324,7 @@ payload’s named commit. [Published payloads](registry/README.md)
 
 ## Results so far
 
-Powered by [CoinGecko](https://www.coingecko.com/en/api) · On-chain data provided by
+Powered by [CoinGecko API](https://www.coingecko.com/en/api) · On-chain data provided by
 [GeckoTerminal](https://www.geckoterminal.com)
 
 - **Recorded demo.** `grad-vol-spike` evaluated 1,964 pools with candles and made 944 uncensored attempts on the
@@ -502,8 +503,9 @@ The report gives **verified on-chain of sampled model-accepted entries** and cou
 excluded from sampling. The check sorts model-accepted fills, including entries later written off, by pool and
 fill bar, then samples without replacement using the seed. It finds the earliest buy by timestamp and block that
 spends WSOL for the pool token during the sampled five-minute bar. Each trade page must originate at or after bar
-close, and the final page must explicitly end pagination. The denominator includes bars without a buy, ambiguous
-first buys with tied timestamps and blocks, and incomplete tape reads.
+close, and the final page must explicitly end pagination. A trade in that bar with a missing mint that could be the
+first buy or tie it makes the entry incomplete. The denominator includes bars without a buy, ambiguous first buys
+with tied timestamps and blocks, and incomplete tape reads.
 
 Each candidate buy requires one finalized Solana `getTransaction` read in the ordinary case. Reads run sequentially
 using the configured RPC pacing. The RPC limit defaults to twice the sample size, so 50 candidate buys typically
@@ -573,7 +575,8 @@ preparing another.
 Set `PLACEBO_WALLET_REGISTRATION=true` to enable the lab's `POST /api/registry/payload` on a clean checkout with the
 frozen v1 manifest. The default is `false`. The legacy `POST /api/registry/unsigned` used by the spike still prepares the
 DEMO payload and exact canonical payloads published as `registry/*.json` with preimages committed in Git.
-It returns HTTP 409 for a published payload that already has a finalized registration.
+It returns HTTP 409 for a published payload that already has a finalized registration, even after its report
+time, and HTTP 422 for an unregistered payload whose report time has passed.
 Submit custom registrations through the gated `POST /api/registry/payload` route. Use a finalized Solana mainnet
 RPC with registry history back to the activation slot.
 
@@ -629,9 +632,6 @@ unexpired chart and trade responses with an origin at or after the relevant clos
 ceiling uses its earliest CoinGecko origin. The origin is the request-send time minus HTTP `Age`, capped at
 `Date` when present. CoinGecko's call cap counts HTTP attempts, including retries. The census includes those counts.
 CoinGecko v4 archives require a rebuild. Synthetic v4 archives retain their original fingerprints.
-
-A past build on 2 December 2026 of the quick-start window found 19 canonical pools with candles and zero
-chain, listing or candle coverage gaps.
 
 Both candle requests specify the migrated mint and verify the returned base and WSOL quote. Empty trade-tape
 intervals require one trade-range request per interval of up to 30 days. Every candle row runs through the common

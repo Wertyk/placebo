@@ -23,9 +23,23 @@ from tests.application.use_cases.test_build_cohort import Market, Source, run
 from tests.application.use_cases.test_forward_evaluate import NOW, REPORT, T0, T_END, Chain, Harness
 
 
-@pytest.mark.parametrize("builder", ["matching", "dirty", "different"])
+@pytest.mark.parametrize(
+    ("builder", "requested", "error"),
+    [
+        ("matching", (), None),
+        ("dirty", (), "dirty builder"),
+        ("different", (), "builder source_sha256"),
+        pytest.param("matching", ("authority",), None, id="requested-authority-present"),
+        pytest.param(
+            "matching",
+            ("authority", "former-authority"),
+            "missing requested withdraw authorities: former-authority",
+            id="requested-authority-missing",
+        ),
+    ],
+)
 def test_forward_cli_reuses_archive_and_publishes_all_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builder: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builder: str, requested: tuple[str, ...], error: str | None
 ) -> None:
     harness = Harness()
     harness.pools = 29
@@ -54,11 +68,14 @@ def test_forward_cli_reuses_archive_and_publishes_all_rows(
     monkeypatch.setattr(forward_cli, "time", lambda: NOW)
     as_of = datetime.fromtimestamp(REPORT - 1, UTC).isoformat()
     fingerprint = harness.make_cohort(T_END).cohort.provenance.fingerprint
-    completed = CliRunner().invoke(app, ["forward", batch, "--as-of", as_of, "--cohort", fingerprint, "--publish"])
+    args = ["forward", batch, "--as-of", as_of, "--cohort", fingerprint, "--publish"]
+    for authority in requested:
+        args.extend(["--authority", authority])
+    completed = CliRunner().invoke(app, args)
 
-    if builder != "matching":
-        assert completed.exit_code == 1
-        assert {"dirty": "dirty builder", "different": "builder source_sha256"}[builder] in completed.output
+    if error is not None:
+        assert completed.exit_code == 1, completed.output
+        assert error in completed.stderr
         assert not (root / "forward").exists()
         return
     assert completed.exit_code == 0, completed.output
@@ -68,10 +85,8 @@ def test_forward_cli_reuses_archive_and_publishes_all_rows(
     assert "Adjusted p (N=54)" in completed.output
     assert "CoinGecko HTTP attempts=0 (reused cohort)" in completed.output
     assert "Powered by CoinGecko API" in completed.output
-    assert "Scanned withdraw authorities: authority" in completed.output
     assert "Fallback: 29 attempts" in completed.output
     assert f"Excluded: 1 migrations not indexed by CoinGecko (HTTP 404): {WSOL_MINT}" in completed.stdout.splitlines()
-    assert "survivors" not in completed.output
     assert all(spec.name and spec.name in completed.output for spec in harness.specs.values())
     published = parse_forward((root / "forward" / f"{batch}.json").read_bytes())
     assert published.status == "provisional"

@@ -409,24 +409,25 @@ def _recompute_journal(
     return JournalReport(tuple(reports), tuple(recomputed.values()), len(eligible - covered))
 
 
-def _provenance(  # noqa: PLR0913
-    loaded: LoadedCohort,
+def compute_run_id(  # noqa: PLR0913
     build_version: BuildInfo,
     spec_hash: str,
-    head: JournalHead | None,
-    journal_spec_hashes: tuple[str, ...],
+    cohort_fingerprint: str,
+    evaluation_fingerprint: str,
     *,
-    replicates: int,
-    diagnostic: bool,
-    submitted_head: JournalHead | None,
-    journal_anchor: JournalAnchor,
-    verified_n_trials: int | None,
-) -> RunProvenance:
-    metadata = loaded.cohort.provenance
+    head: JournalHead | None = None,
+    journal_spec_hashes: tuple[str, ...] = (),
+    replicates: int = PLACEBO_B,
+    diagnostic: bool = False,
+    submitted_head: JournalHead | None = None,
+    journal_anchor: JournalAnchor = JournalAnchor("none"),
+    verified_n_trials: int | None = None,
+) -> str:
+    """Hash a run identity, with defaults for an ordinary unjournaled run."""
     identity = {
         "spec_sha256": spec_hash,
-        "cohort_fingerprint": metadata.fingerprint,
-        "evaluation_fingerprint": loaded.cohort.evaluation_fingerprint,
+        "cohort_fingerprint": cohort_fingerprint,
+        "evaluation_fingerprint": evaluation_fingerprint,
         "journal_anchor": journal_anchor.label,
         "journal_anchor_reason": journal_anchor.reason,
         "diagnostic": diagnostic,
@@ -441,11 +442,40 @@ def _provenance(  # noqa: PLR0913
     if verified_n_trials is not None:
         identity["verified_n_trials"] = verified_n_trials
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return sha256(encoded.encode("ascii")).hexdigest()
+
+
+def _provenance(  # noqa: PLR0913
+    loaded: LoadedCohort,
+    build_version: BuildInfo,
+    spec_hash: str,
+    head: JournalHead | None,
+    journal_spec_hashes: tuple[str, ...],
+    *,
+    replicates: int,
+    diagnostic: bool,
+    submitted_head: JournalHead | None,
+    journal_anchor: JournalAnchor,
+    verified_n_trials: int | None,
+) -> RunProvenance:
+    metadata = loaded.cohort.provenance
     fetched_at = metadata.acquired_at_unix
     return RunProvenance(
         # Only CoinGecko-sourced archives are real market data; fixtures and generated cohorts never are.
         label="real" if metadata.is_coingecko and not metadata.synthetic else "synthetic",
-        run_id=sha256(encoded.encode("ascii")).hexdigest(),
+        run_id=compute_run_id(
+            build_version,
+            spec_hash,
+            metadata.fingerprint,
+            loaded.cohort.evaluation_fingerprint,
+            head=head,
+            journal_spec_hashes=journal_spec_hashes,
+            replicates=replicates,
+            diagnostic=diagnostic,
+            submitted_head=submitted_head,
+            journal_anchor=journal_anchor,
+            verified_n_trials=verified_n_trials,
+        ),
         spec_sha256=spec_hash,
         cohort_fingerprint=metadata.fingerprint,
         semantics=build_version.semantics,

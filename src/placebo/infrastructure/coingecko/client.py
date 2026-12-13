@@ -403,10 +403,10 @@ class CoinGeckoClient:
 
     @staticmethod
     def _response_age(response: httpx.Response) -> int:
-        age = response.headers.get("Age", "0").split(",", 1)[0].strip()
-        if not age.isascii() or not age.isdecimal():
+        ages = [age.strip() for age in response.headers.get("Age", "0").split(",")]
+        if any(not age.isascii() or not age.isdecimal() for age in ages):
             raise ValueError("invalid Age header")
-        return int(age)
+        return max(map(int, ages))
 
     @staticmethod
     def _response_date(response: httpx.Response) -> float | None:

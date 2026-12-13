@@ -170,6 +170,9 @@
                 <details>
                   <summary x-text="detail.forward.exclusion"></summary>
                   <p x-text="detail.forward.excludedPoolIds"></p>
+                  <p>A pool is excluded only after fresh post-cutoff HTTP 404 responses from both CoinGecko lookups
+                    (candles and pool), with no successful candle page or contradicting listing, and the build is
+                    incomplete if exclusions exceed 1%.</p>
                 </details>
               </template>
               <div class="table-scroll" tabindex="0" aria-label="Forward strategy results">
@@ -185,7 +188,6 @@
                       <th scope="col">Adjusted p · N</th>
                       <th scope="col">Smallest detectable edge adjusted for N</th>
                       <th scope="col">Warnings</th>
-                      <th scope="col" x-show="!detail.forward.provisional">Verdict</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -200,12 +202,24 @@
                         <td x-text="row.adjustedP"></td>
                         <td x-text="row.mde"></td>
                         <td x-text="row.warnings"></td>
-                        <td x-show="!detail.forward.provisional" x-text="row.verdict"></td>
                       </tr>
                     </template>
                   </tbody>
                 </table>
               </div>
+              <template x-if="!detail.forward.provisional">
+                <ul>
+                  <template x-for="row in detail.forward.rows" x-bind:key="row.key">
+                    <li>
+                      <p><strong x-text="row.name"></strong> — <span x-text="row.verdict"></span></p>
+                    </li>
+                  </template>
+                </ul>
+              </template>
+              <p>The evaluator publishes these aggregates, and the page checks the registration, evaluator code and
+                internal consistency of the numbers. <code>uv run placebo forward &lt;batch&gt;</code> requires a
+                CoinGecko API key with Analyst or higher access. For a provisional result, pass its observation time to
+                <code>--as-of</code> in ISO 8601 UTC (e.g. <code>2026-12-11T22:20:00Z</code>).</p>
               <figcaption class="credit">
                 <span>Data powered by
                   <a href="https://www.coingecko.com/en/api" target="_blank" rel="noopener noreferrer"><img src="/assets/coingecko-api-logo-on-dark.svg" alt="CoinGecko API" width="121" height="22"></a> · On-chain data provided by

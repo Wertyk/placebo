@@ -10,7 +10,13 @@ import pytest
 from placebo.application.ports_registry import MemoV2, RegistrySignature, RegistryTransaction, SystemTransfer
 from placebo.application.use_cases import forward_evaluate as forward_use_case
 from placebo.application.use_cases import run_strategy as strategy_use_case
-from placebo.application.use_cases.build_cohort import CohortWindow
+from placebo.application.use_cases.build_cohort import (
+    COINGECKO_CANDLE_ENDPOINT,
+    COINGECKO_LISTING_ENDPOINT,
+    COINGECKO_POOL_LOOKUP_ENDPOINT,
+    COINGECKO_TRADE_RANGE_ENDPOINT,
+    CohortWindow,
+)
 from placebo.application.use_cases.forward_evaluate import (
     ForwardAuthorityError,
     ForwardCohortError,
@@ -22,7 +28,7 @@ from placebo.application.use_cases.forward_evaluate import (
     forward_evaluate,
 )
 from placebo.application.use_cases.run_strategy import BuildInfo, LoadedCohort, SemanticsManifest
-from placebo.domain.cohort.model import Cohort
+from placebo.domain.cohort.model import COINGECKO_COHORT_MAX_AGE_SECONDS, Cohort
 from placebo.domain.engine.outcomes import OutcomeTable
 from placebo.domain.registry.payload import REGISTRY_ACTIVATION_SLOT, REGISTRY_ADDRESS, RegistrationPayload
 from placebo.domain.semantics.reference_v1 import ReferenceResult
@@ -31,6 +37,7 @@ from placebo.domain.spec.canonical import spec_sha256
 from placebo.domain.spec.model import Condition, StrategySpec
 from placebo.domain.stats.multiple_testing import sidak_adjusted_p_value
 from placebo.domain.stats.placebo import PlaceboResult
+from placebo.infrastructure.storage.run_cohort_loader import describe_run_cohort
 from placebo.infrastructure.synthetic.generator import SyntheticParams, generate_cohort
 from placebo.interfaces.spec_input import parse_spec_json
 
@@ -145,7 +152,12 @@ class Harness:
                 **self.archive_overrides,
             },
         )
-        return LoadedCohort(replace(cohort, provenance=metadata), ("chart",))
+        endpoints = [COINGECKO_CANDLE_ENDPOINT, COINGECKO_LISTING_ENDPOINT]
+        if self.no_trade_pool_ids:
+            endpoints.append(COINGECKO_TRADE_RANGE_ENDPOINT)
+        if self.unindexed_pool_ids:
+            endpoints.append(COINGECKO_POOL_LOOKUP_ENDPOINT)
+        return LoadedCohort(replace(cohort, provenance=metadata), tuple(sorted(endpoints)))
 
     async def build(self, window: CohortWindow) -> LoadedCohort:
         self.market_calls += 1
@@ -158,15 +170,47 @@ class Harness:
         assert fingerprint == loaded.cohort.provenance.fingerprint or self.archive_delta
         return loaded
 
-    def run(self, *, as_of: int | None = None, cohort_fingerprint: str | None = None) -> ForwardResult:
+    def run(
+        self, *, as_of: int | None = None, cohort_fingerprint: str | None = None, for_publication: bool = False
+    ) -> ForwardResult:
         return asyncio.run(
             forward_evaluate(
                 self.payload.canonical_bytes(),
                 ForwardPorts(self.chain, self.preimages, self.build, self.load, lambda: self.info, lambda: self.now),
                 as_of=as_of,
                 cohort_fingerprint=cohort_fingerprint,
+                for_publication=for_publication,
             )
         )
+
+
+def test_forward_cohort_expires_while_awaiting_market(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = Harness()
+    build = harness.build
+
+    async def delayed_build(window: CohortWindow) -> LoadedCohort:
+        loaded = await build(window)
+        harness.now = NOW + COINGECKO_COHORT_MAX_AGE_SECONDS + 1
+        return loaded
+
+    monkeypatch.setattr(harness, "build", delayed_build)
+    with pytest.raises(ForwardCohortError, match="24-hour ceiling"):
+        harness.run()
+
+
+def test_forward_cohort_expires_during_last_spec(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = Harness()
+    evaluate = Mock(wraps=forward_use_case._evaluate)
+    monkeypatch.setattr(forward_use_case, "_evaluate", evaluate)
+    deadline = NOW + COINGECKO_COHORT_MAX_AGE_SECONDS
+
+    def clock() -> float:
+        return deadline + 1 if evaluate.call_count == len(harness.specs) else deadline - 1
+
+    ports = ForwardPorts(harness.chain, harness.preimages, harness.build, harness.load, lambda: harness.info, clock)
+    with pytest.raises(ForwardCohortError, match="24-hour ceiling"):
+        asyncio.run(forward_evaluate(harness.payload.canonical_bytes(), ports, as_of=REPORT))
+    assert evaluate.call_count == len(harness.specs)
 
 
 def test_forward_checkout_semantics_guard_precedes_market() -> None:
@@ -220,6 +264,19 @@ def test_forward_archive_requires_exact_migration_bounds() -> None:
     harness.archive_delta = 1
     with pytest.raises(ForwardCohortError, match="migration_end_unix"):
         harness.run(as_of=REPORT, cohort_fingerprint=fingerprint)
+
+
+def test_forward_refuses_publication_with_incomplete_endpoint_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = Harness()
+    archive = harness.make_cohort(T_END).cohort
+    loaded = describe_run_cohort(archive)
+    assert loaded.coingecko_endpoints == ()
+    assert not loaded.coingecko_endpoints_complete
+    monkeypatch.setattr(harness, "load", lambda _: loaded)
+    fingerprint = archive.provenance.fingerprint
+    assert harness.run(as_of=REPORT, cohort_fingerprint=fingerprint).status == "final"
+    with pytest.raises(ForwardCohortError, match="incomplete CoinGecko endpoint history"):
+        harness.run(as_of=REPORT, cohort_fingerprint=fingerprint, for_publication=True)
     assert harness.market_calls == 0
 
 

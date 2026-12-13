@@ -2,19 +2,27 @@
 
 import json
 from dataclasses import asdict
+from functools import lru_cache
+from math import ceil
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, FiniteFloat, NonNegativeInt, model_validator
 
 from placebo import bootstrap
-from placebo.application.use_cases.check_execution import METHOD, TRADE_ENDPOINT, ExecutionCheck
-from placebo.application.use_cases.run_strategy import RunProvenance
+from placebo.application.use_cases.check_execution import (
+    METHOD,
+    POOL_METADATA_BATCH_SIZE,
+    TRADE_ENDPOINT,
+    ExecutionCheck,
+)
+from placebo.application.use_cases.run_strategy import BuildInfo, RunProvenance, SemanticsManifest, compute_run_id
 from placebo.domain.cohort.model import BAR_SECONDS
 from placebo.domain.engine.execution_check import SampleStatus, summarize_errors
 from placebo.interfaces.http.schemas import ReportModel, Sha256, unique_report_fields
 
-REPORT_PATH = Path(__file__).resolve().parents[3] / "registry" / "checks" / "execution.json"
+_CHECKOUT = Path(__file__).resolve().parents[3]
+REPORT_PATH = _CHECKOUT / "registry" / "checks" / "execution.json"
 MAX_REPORT_BYTES = 4 * 1024**2
 _KIND = "placebo_execution_check"
 _VERSION = 3
@@ -112,6 +120,11 @@ class ExecutionReport(ReportModel):
         statuses = [row.status for row in self.rows]
         if self.summary.model_dump() != asdict(summarize_errors(statuses, errors, self.summary.n_slippage_rejected)):
             raise ValueError("execution check summary does not match the sampled rows")
+        # A missing pool mint can produce an incomplete row without a tape read.
+        metadata_calls = ceil(len(self.rows) / POOL_METADATA_BATCH_SIZE)
+        tape_reads = len(self.rows) - statuses.count("incomplete")
+        if self.provenance.coingecko_http_attempts < metadata_calls + tape_reads:
+            raise ValueError("execution check rows require CoinGecko attempts")
         reads = sum(statuses.count(status) for status in ("verified", "unreadable", "undecodable", "token_mismatch"))
         if self.provenance.rpc_http_attempts < reads:
             raise ValueError("execution check rows require RPC attempts")
@@ -168,4 +181,21 @@ def read_execution_report(path: Path) -> ExecutionReport:
         raw = stream.read(MAX_REPORT_BYTES + 1)
     if len(raw) > MAX_REPORT_BYTES:
         raise ValueError("execution check report exceeds 4 MiB")
-    return ExecutionReport.model_validate(json.loads(raw, object_pairs_hook=unique_report_fields))
+    report = ExecutionReport.model_validate(json.loads(raw, object_pairs_hook=unique_report_fields))
+    provenance = report.provenance
+    build = _committed_build(provenance.git_sha)
+    if build.source_sha256 != provenance.source_sha256:
+        raise ValueError("execution check source digest does not match its commit")
+    if provenance.run_id != compute_run_id(
+        build, provenance.spec_sha256, provenance.cohort_fingerprint, provenance.evaluation_fingerprint
+    ):
+        raise ValueError("execution check run ID does not match its provenance")
+    return report
+
+
+@lru_cache(maxsize=128)
+def _committed_build(revision: str) -> BuildInfo:
+    commit, manifest = bootstrap.frozen_manifest(revision, cwd=_CHECKOUT)
+    return BuildInfo(
+        SemanticsManifest(**manifest), commit, False, bootstrap.committed_source_digest(commit, cwd=_CHECKOUT)
+    )

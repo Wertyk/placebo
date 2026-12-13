@@ -4,13 +4,17 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
-from placebo.application.use_cases.audit_wallet import audit_wallet
-from placebo.domain.cohort.model import Cohort, Provenance
+from placebo.application.use_cases import audit_wallet as wallet_use_case
+from placebo.application.use_cases.audit_wallet import NO_DAILY_COHORT, audit_wallet
+from placebo.domain.cohort.model import COINGECKO_COHORT_MAX_AGE_SECONDS, Cohort, Provenance
 from placebo.domain.market.models import CursorPage, PoolRef, PoolSnapshot, WalletTrade
 from placebo.domain.universe.migration import WSOL_MINT
+from placebo.domain.wallet import audit as wallet_model
 from tests.unit.domain.wallet.test_audit import swap, wallet_cohort
 
 ADDRESS = "1" * 32
@@ -111,7 +115,8 @@ def test_unresolved_swap_contributes_known_sol_to_flagged_coverage() -> None:
     assert report.incomplete
 
 
-def test_disposition_effect_requires_the_cutoff_settlement_to_confirm_the_edge() -> None:
+@pytest.mark.parametrize("final_bar_sales", [False, True], ids=["open", "sold-at-910"])
+def test_disposition_effect_requires_the_cutoff_settlement_to_confirm_the_edge(final_bar_sales: bool) -> None:
     fixture = wallet_cohort([[1, 1, 1.5, 1.5]] * 16 + [[1, 1, 0.5, 0.5]] * 16)
     opens = fixture.close[:, [0, 0, 1, 2]]
     mints = json.dumps(dict.fromkeys(fixture.pool_ids, "base"))
@@ -122,14 +127,11 @@ def test_disposition_effect_requires_the_cutoff_settlement_to_confirm_the_edge()
         high=np.maximum(opens, fixture.close),
         provenance=replace(real_cohort().provenance, fingerprint="", params={"wallet_pool_mints": mints}),
     )
-    tape = Tape(
-        {
-            None: CursorPage(
-                tuple(swap(10, 1, pool=pool) for pool in fixture.pool_ids)
-                + tuple(swap(610, 1, buy=False, pool=pool) for pool in fixture.pool_ids[:16])
-            )
-        }
-    )
+    trades = [swap(10, 1, pool=pool) for pool in fixture.pool_ids]
+    trades.extend(swap(610, 1, buy=False, pool=pool) for pool in fixture.pool_ids[:16])
+    if final_bar_sales:
+        trades.extend(swap(910, 1, buy=False, pool=pool) for pool in fixture.pool_ids[16:])
+    tape = Tape({None: CursorPage(tuple(trades))})
     report = asyncio.run(audit_wallet(ADDRESS, 1, cohort, tape, 2, lambda: 3100))
     assert (report.evidence.used, report.censored, report.settled_evidence.used) == (16, 16, 32)
     alpha = 0.05
@@ -143,3 +145,40 @@ def test_disposition_effect_requires_the_cutoff_settlement_to_confirm_the_edge()
     assert report.statistics.verdict.reason == "conclusion depends on unrealized positions"
     k = 2
     assert report.for_k(k).settled_statistics.k == k
+
+
+@pytest.mark.parametrize("delayed_attempt", [1, 2], ids=["trade-page", "pool-metadata"])
+def test_wallet_audit_rechecks_expiry_after_network_wait(delayed_attempt: int) -> None:
+    current = real_cohort()
+    acquired = 3000
+    cohort = replace(current, provenance=replace(current.provenance, fingerprint="", params={}))
+    pool = PoolRef("solana", "pool-0", "pumpswap", WSOL_MINT, "base", datetime.fromtimestamp(300, UTC))
+    tape = Tape({None: CursorPage((swap(301, 1), swap(901, 1, buy=False)))}, (PoolSnapshot(pool),))
+    deadline = acquired + COINGECKO_COHORT_MAX_AGE_SECONDS
+
+    def clock() -> float:
+        return deadline + 1 if tape.task_attempts >= delayed_attempt else deadline - 1
+
+    with pytest.raises(ValueError, match=NO_DAILY_COHORT):
+        asyncio.run(audit_wallet(ADDRESS, 1, cohort, tape, 2, clock))
+
+
+@pytest.mark.parametrize("expire_during", ["pricing", "statistics"])
+def test_wallet_audit_rejects_archive_expiring_before_report(
+    expire_during: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = real_cohort()
+    tape = Tape({None: CursorPage((swap(301, 1), swap(901, 1, buy=False), swap(1201, 1), swap(1801, 1, buy=False)))})
+    group = Mock(wraps=wallet_model._group)
+    statistics = Mock(wraps=wallet_use_case.confirmed_wallet_statistics)
+    monkeypatch.setattr(wallet_model, "_group", group)
+    monkeypatch.setattr(wallet_use_case, "confirmed_wallet_statistics", statistics)
+    deadline = 3000 + COINGECKO_COHORT_MAX_AGE_SECONDS
+
+    def clock() -> float:
+        trigger = group if expire_during == "pricing" else statistics
+        return deadline + 1 if trigger.called else deadline - 1
+
+    with pytest.raises(ValueError, match=NO_DAILY_COHORT):
+        asyncio.run(audit_wallet(ADDRESS, 1, cohort, tape, 2, clock))
+    assert group.call_count == (1 if expire_during == "pricing" else 2)

@@ -8,6 +8,12 @@ from os import open as open_fd
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from placebo.application.use_cases.build_cohort import (
+    COINGECKO_CANDLE_ENDPOINT,
+    COINGECKO_LISTING_ENDPOINT,
+    COINGECKO_POOL_LOOKUP_ENDPOINT,
+    COINGECKO_TRADE_RANGE_ENDPOINT,
+)
 from placebo.application.use_cases.forward_evaluate import (
     MAX_FORWARD_FALLBACK_STRATA,
     MIN_FORWARD_ATTEMPTS,
@@ -19,6 +25,7 @@ from placebo.domain.cohort.builder import forward_cutoff, forward_grid_start
 from placebo.domain.registry.payload import RegistrationPayload, report_cutoff
 from placebo.domain.registry.record import RegistrationRecord
 from placebo.domain.semantics.version import PLACEBO_B, PLACEBO_COLLISION_LIMIT_PERCENT, PLACEBO_COLLISION_STATUS
+from placebo.domain.spec.model import StrategySpec
 from placebo.domain.stats.multiple_testing import sidak_adjusted_p_value
 from placebo.domain.stats.verdict import Verdict, inconclusive_verdict, verdict
 from placebo.interfaces.http.schemas import (
@@ -43,8 +50,18 @@ def _document(raw: bytes) -> object:
 def parse_forward(raw: bytes) -> ForwardPublication:
     """Parse UTF-8 JSON with unique keys, a strict schema and internally consistent rows."""
     result = ForwardPublication.model_validate(_document(raw))
+    cohort = result.cohort
+    endpoints = cohort.coingecko_endpoints
+    migration_count = cohort.pools_with_candles + cohort.no_trade_pools + cohort.coingecko_unindexed_pool_count
+    if (
+        COINGECKO_LISTING_ENDPOINT not in endpoints
+        or (migration_count and COINGECKO_CANDLE_ENDPOINT not in endpoints)
+        or (cohort.no_trade_pools and COINGECKO_TRADE_RANGE_ENDPOINT not in endpoints)
+        or (cohort.coingecko_unindexed_pool_ids and COINGECKO_POOL_LOOKUP_ENDPOINT not in endpoints)
+    ):
+        raise ValueError("Forward cohort is missing required CoinGecko endpoints")
     for row in result.specs:
-        expected = _row_verdict(row, result.n_trials, result.replicates)
+        expected = _row_verdict(row, result.n_trials, result.replicates, cohort.pools_with_candles)
         expected_document = asdict(expected) if result.status == "final" else None
         actual = row.verdict.model_dump() if row.verdict is not None else None
         if actual != expected_document:
@@ -52,7 +69,7 @@ def parse_forward(raw: bytes) -> ForwardPublication:
     return result
 
 
-def _row_verdict(row: ForwardSpecResponse, n_trials: int, replicates: int) -> Verdict:
+def _row_verdict(row: ForwardSpecResponse, n_trials: int, replicates: int, pools_with_candles: int) -> Verdict:
     statistics = (row.t_obs, row.realistic_mean_net_return, row.p_value, row.adjusted_p_value, row.collision_rate)
     counts = row.counts
     if row.status == "failed":
@@ -71,6 +88,7 @@ def _row_verdict(row: ForwardSpecResponse, n_trials: int, replicates: int) -> Ve
     if (
         counts is None
         or row.reason is not None
+        or counts.decisions > pools_with_candles
         or counts.attempts != counts.filled + counts.unfilled + counts.slippage_rejected
         or counts.decisions != counts.attempts + counts.censored
         or counts.written_off > counts.filled
@@ -82,13 +100,24 @@ def _row_verdict(row: ForwardSpecResponse, n_trials: int, replicates: int) -> Ve
     adjusted = None
     if counts.attempts:
         if (
-            any(value is None for value in statistics)
+            row.t_obs is None
+            or row.realistic_mean_net_return is None
             or row.collisions is None
             or row.collision_rate is None
             or row.p_value is None
             or row.adjusted_p_value is None
         ):
             raise ValueError("Uncensored attempts require placebo statistics")
+        if not counts.filled and (row.t_obs != 0 or row.realistic_mean_net_return != 0):
+            raise ValueError("Forward rows without fills must report zero observed PnL and return")
+        if counts.filled and counts.written_off == counts.filled and row.t_obs >= 0:
+            raise ValueError("Forward rows with only written-off fills must report negative observed PnL")
+        denominator = replicates + 1
+        tail_count = round(row.p_value * denominator)
+        if not 1 <= tail_count <= denominator or not isclose(
+            row.p_value, tail_count / denominator, rel_tol=_RELATIVE_TOLERANCE
+        ):
+            raise ValueError("Forward p-value is outside the Monte Carlo grid")
         n_draws = counts.attempts * replicates
         adjusted = sidak_adjusted_p_value(row.p_value, n_trials)
         rate = row.collisions / n_draws
@@ -129,7 +158,12 @@ def _validate_fallback(row: ForwardSpecResponse, attempts: int) -> None:
 
 
 def matches_registration(
-    result: ForwardPublication, payload: RegistrationPayload, authority: RegistrationRecord, *, now: float
+    result: ForwardPublication,
+    payload: RegistrationPayload,
+    authority: RegistrationRecord,
+    committed_specs: dict[str, StrategySpec],
+    *,
+    now: float,
 ) -> bool:
     registration = result.registration
     return (
@@ -144,7 +178,23 @@ def matches_registration(
         and result.provenance.semantics.model_dump() == payload.semantics
         and result.cohort.candle_provider == "coingecko"
         and _valid_snapshot(result)
+        and _matches_registered_specs(result, committed_specs)
     )
+
+
+def _matches_registered_specs(result: ForwardPublication, committed_specs: dict[str, StrategySpec]) -> bool:
+    for row in result.specs:
+        spec = committed_specs[row.spec_sha256]
+        if row.name != spec.name:
+            return False
+        if row.t_obs is None:
+            continue
+        expected = row.t_obs / (spec.size.notional_lamports / 1e9)
+        if row.realistic_mean_net_return is None or not isclose(
+            row.realistic_mean_net_return, expected, rel_tol=_RELATIVE_TOLERANCE
+        ):
+            return False
+    return True
 
 
 def _valid_snapshot(result: ForwardPublication) -> bool:
@@ -154,7 +204,6 @@ def _valid_snapshot(result: ForwardPublication) -> bool:
     return (
         not result.provenance.dirty
         and not cohort.builder.dirty
-        and cohort.builder.source_sha256 == result.provenance.source_sha256
         and not cohort.uncovered_authorities
         and (result.status == "provisional") == cutoff.provisional
         and all((row.verdict is None) == cutoff.provisional for row in result.specs)

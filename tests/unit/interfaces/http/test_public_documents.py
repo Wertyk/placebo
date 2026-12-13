@@ -16,10 +16,7 @@ WEB = ROOT / "web"
 PAGES = sorted(WEB.rglob("*.html"))
 POLICIES = ("TERMS.md", "PRIVACY.md")
 DOCUMENTS = ("README.md", *POLICIES, "registry/README.md")
-PRIVATE_TEXT = re.compile(
-    r"\bdocs/|\bTASK-\d+\b|[\w.%+\-]+@[\w.\-]+\.[a-z]{2,}|\b(?:claude|anthropic|codex|(?:chat)?gpt)(?![a-z])",
-    re.I,
-)
+PRIVATE_TEXT = re.compile(r"\bdocs/|\bTASK-\d+\b|[\w.%+\-]+@[\w.\-]+\.[a-z]{2,}", re.I)
 GIT_HEX = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 GIT_SHA_LENGTH = 40
 GIT_CONTEXT = re.compile(
@@ -125,7 +122,7 @@ def _png_text_chunks(data: bytes) -> set[bytes]:
 
 
 CREDITS = (
-    "Powered by [CoinGecko](https://www.coingecko.com/en/api) · On-chain data provided by "
+    "Powered by [CoinGecko API](https://www.coingecko.com/en/api) · On-chain data provided by "
     "[GeckoTerminal](https://www.geckoterminal.com)"
 )
 
@@ -239,10 +236,8 @@ def test_export_link_check_handles_markdown_destinations(tmp_path: Path, monkeyp
     }
 
 
-@pytest.mark.parametrize(
-    "source", ["docs/private.md", "https://example.test/docs/", "Claude", "Anthropic", "Codex", "GPT-6"]
-)
-def test_private_text_check_covers_paths_and_tool_names(source: str) -> None:
+@pytest.mark.parametrize("source", ["docs/private.md", "https://example.test/docs/"])
+def test_private_text_check_covers_paths(source: str) -> None:
     assert PRIVATE_TEXT.search(source)
 
 

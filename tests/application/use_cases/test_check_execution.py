@@ -200,6 +200,24 @@ def test_same_slot_first_buy_is_ambiguous_across_pages(reverse: bool) -> None:
     assert report.summary.n_verified == 0
 
 
+@pytest.mark.parametrize(
+    ("offset", "include_buy", "expected"),
+    [(-30, True, "incomplete"), (0, True, "incomplete"), (30, True, "verified"), (-30, False, "incomplete")],
+)
+def test_missing_counter_mint_cannot_hide_the_first_buy(offset: int, include_buy: bool, expected: str) -> None:
+    later = FILLED_AT + timedelta(seconds=30)
+    buy = _buy(later, 120)
+    unresolved = replace(_buy(later + timedelta(seconds=offset), 0), to_token_address=None, tx_hash="unresolved-swap")
+    tape = Tape(
+        {
+            ("pool-0", None): CursorPage((buy,) if include_buy else (), "next"),
+            ("pool-0", "next"): CursorPage((unresolved,)),
+        }
+    )
+    report = asyncio.run(check_execution(SPEC, _cohort(1), tape, rpc=tape))
+    assert report.rows[0].status == expected
+
+
 def test_repeated_tape_row_does_not_create_a_tie() -> None:
     buy = replace(_buy(FILLED_AT, 0), upstream_id="same-swap")
     tape = Tape({("pool-0", None): CursorPage((buy,), "next"), ("pool-0", "next"): CursorPage((buy,))})

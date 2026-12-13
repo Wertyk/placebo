@@ -44,7 +44,7 @@ export function forwardResultView(result, verified, evaluatorCode) {
     excludedPoolIds: excluded ? result.cohort.coingecko_unindexed_pool_ids.join(", ") : "",
     evaluator: evaluatorCode === "verified"
       ? `Evaluator code: verified at ${result.provenance.git_sha}`
-      : "Evaluator code: self-reported — commit not in this repository",
+      : "Evaluator code is self-reported because the evaluator or cohort builder commit is unavailable on this server",
     rows: result.specs.map(row => {
       const warnings = [];
       const counts = row.counts;

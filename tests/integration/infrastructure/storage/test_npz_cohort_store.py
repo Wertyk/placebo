@@ -528,7 +528,30 @@ def test_purge_reclaims_abandoned_writer_temporaries_only_after_grace(
         assert all(path.exists() for path in (active, cohort_file, corrupt, fresh))
 
 
-def test_purge_rechecks_the_writer_temp_inode_before_unlinking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_purge_all_removes_fresh_abandoned_archive_but_keeps_locked_writer(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_800_000_000.0
+    monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
+    cohort = replace(
+        load_cohort(cohort_file), provenance=Provenance(False, "CoinGecko", None, {}, "coingecko", acquired_at_unix=now)
+    )
+    abandoned = cohort_file.parent / ".placebo-npz-tmp-abandoned.npz"
+    save_cohort(abandoned, cohort)
+    utime(abandoned, (now - 1, now - 1))
+    with npz_cohort_store._writer_archive(cohort_file.parent) as (active, stream):
+        stream.write(abandoned.read_bytes())
+        stream.flush()
+        utime(active, (now - 1, now - 1))
+        assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent, all_ages=True) == 1
+        assert not abandoned.exists()
+        assert active.exists()
+
+
+@pytest.mark.parametrize("all_ages", [False, True])
+def test_purge_rechecks_the_writer_temp_inode_before_unlinking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, all_ages: bool
+) -> None:
     now = 1_800_000_000
     old = now - 3601
     partial = tmp_path / ".placebo-npz-tmp-race.npz"
@@ -545,8 +568,28 @@ def test_purge_rechecks_the_writer_temp_inode_before_unlinking(tmp_path: Path, m
 
     monkeypatch.setattr(npz_cohort_store, "time", lambda: now)
     monkeypatch.setattr(fcntl, "flock", replace_before_recheck)
-    assert npz_cohort_store.purge_coingecko_archives(tmp_path) == 0
+    assert npz_cohort_store.purge_coingecko_archives(tmp_path, all_ages=all_ages) == 0
     assert partial.read_bytes() == b"replacement inode"
+
+
+def test_writer_retries_if_purge_all_unlinks_the_temp_before_locking(
+    cohort_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = load_cohort(cohort_file)
+    flock = fcntl.flock
+    purged = False
+
+    def purge_before_lock(fd: int, operation: int) -> None:
+        nonlocal purged
+        if operation == fcntl.LOCK_EX and not purged:
+            purged = True
+            assert npz_cohort_store.purge_coingecko_archives(cohort_file.parent, all_ages=True) == 1
+        flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", purge_before_lock)
+    save_cohort(cohort_file, cohort)
+    assert purged
+    assert load_cohort(cohort_file).provenance.fingerprint == cohort.provenance.fingerprint
 
 
 def test_failed_replace_cleans_up_named_writer_temp(cohort_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
