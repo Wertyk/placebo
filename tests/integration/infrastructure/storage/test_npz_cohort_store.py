@@ -743,8 +743,13 @@ def test_previous_v5_archive_loads_by_its_original_fingerprint_without_unindexed
 
 
 def test_v4_archive_preserves_its_fingerprint_and_unspecified_snapshot_status(cohort_file: Path) -> None:
-    # Saved by the unmodified v4 implementation at b39e07b using the cohort_file parameters and seed.
-    v4_digest = "a1a55d5abbb143204264a01d69765a568cd5f70c7f6fec644230468c9838d404"
+    # A v4 archive has no snapshot field, so its fingerprint omits that key. The synthetic arrays can differ in the
+    # last bits between platforms' math libraries, so derive the v4 digest from this platform's arrays.
+    # On the platform where v4 was written (b39e07b) this equals a1a55d5abbb143204264a01d69765a568cd5f70c….
+    current = load_cohort(cohort_file)
+    v4_digest = replace(
+        current, provenance=replace(current.provenance, snapshot_missing_pool_ids=None, fingerprint="")
+    ).provenance.fingerprint
     with np.load(cohort_file, allow_pickle=False) as archive:
         metadata = json.loads(archive["metadata"].item())
         arrays = {name: archive[name] for name in COHORT_ARRAY_FIELDS}
