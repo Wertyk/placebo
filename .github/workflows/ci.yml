@@ -1,8 +1,7 @@
 name: CI
 
-# Manual only: GitHub Actions minutes are limited for this private repository, and every check runs locally
-# (pre-commit hooks plus the orchestrator's full run before each merge). Start it from the Actions tab or with
-# `gh workflow run CI --ref main`.
+# Manual only: every check also runs locally, through the pre-commit hooks and a full test run before each change
+# is merged. Start it from the Actions tab or with `gh workflow run CI --ref main`.
 on:
   workflow_dispatch:
 

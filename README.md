@@ -10,6 +10,11 @@ launches. Placebo is for traders and researchers who build these rules and judge
 
 [Open the live lab](https://placebo-edge-or-luck.fly.dev) for the recorded demo, a daily real PumpSwap cohort rebuilt from CoinGecko, synthetic seeds, the Solana registry and browser registration. The daily cohort appears after its first successful build.
 
+[Watch the demo video](https://youtu.be/YWLXSPtKNCM) (2:17, English subtitles). It covers the honesty ladder, the
+placebo test, the 54-variant search, the Solana registration and the final forward results.
+The same video is in this repository as [demo.mp4](demo.mp4), with English subtitles in [demo.srt](demo.srt). The
+pitch deck is available as [PDF](placebo-deck.pdf) and [PPTX](placebo-deck.pptx).
+
 ## Screenshots
 
 ![Landing page showing the recorded strategy](media/landing.png)
